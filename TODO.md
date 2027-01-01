@@ -3710,7 +3710,7 @@ claim without evidence. Keep classifications honest and the authority razor-thin
   `input:kb_layout` and `input:kb_variant`, both implemented (Q23/Q24);
   unknown input option names remain rejected. **D259 exhaustive dynamic census
   and dispatch closure:** the independent inventory now has **107 consumer
-  contracts** (`Q01`..`Q107`): **52 Implemented / 13 Partial / 42 Missing**
+  contracts** (`Q01`..`Q107`): **53 Implemented / 13 Partial / 41 Missing**
   (3 also Environment blocked), 0 Verified parity. Newly enumerated from the
   concrete dynamic/fallback call sites: legacy `focuswindow`, `resizewindowpixel`,
   `movewindowpixel`, `togglefloating`, `resizeactive`, `moveactive`,
@@ -3726,7 +3726,7 @@ claim without evidence. Keep classifications honest and the authority razor-thin
   (field-less mouse resize rejected); Q50 kept Partial (pid:/class: selectors).
   D259 implemented omitted-window `hl.dsp.window.close()`/workspace move and
   legacy `togglefloating`/`centerwindow`/`pin`/`alterzorder`/`tagwindow`
-  address-form aliases through existing typed actions (`Q69`, `Q72`..`Q75`,
+  address-form aliases through existing typed actions (`Q69`, `Q72`..`Q75`, `Q90`,
   `Q103`, `Q105` now Implemented). `lab/ipc_consumer_audit.sh` now requires
   **every** citation on a row to establish the expected request token (not
   merely one), verifies evidence symbol presence in its file, verifies the

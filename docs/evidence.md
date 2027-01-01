@@ -19987,3 +19987,15 @@ no host devices, no Python). Artifacts are fresh under `lab/artifacts/`.
   churn over many frames; remaining global gates (pending captures, pending
   target/scene/override, pending removes, retired workers, lock) and full
   accelerated-path concurrency remain open.
+
+## D263 — `hl.dsp.window.bring_to_top()` zero-argument dispatch closure
+
+- **Validation actually run.** `pikes-compat-hypr` 32/0 with new unit mapping
+  `"hl.dsp.window.bring_to_top()" -> "omarchy-alter-zorder 26 top"`;
+  `./lab/run shell -- sh /pikes/lab/ipc_consumer_audit.sh` PASS (`shell-1798805429`);
+  full `./lab/run test` PASS (`test-1798805433`, 69 s, peak 594,370,560 B,
+  oom_kill 0) 1,028/0/61; `./lab/run budget` PASS (adapter Rust 13,445/13,450,
+  deployment 72,725/72,800, authority 52,378/52,400).
+- **Non-claims.** Live Hyprland differential behavior of bring_to_top is not
+  separately observed; the adapter maps it to the already-tested authority
+  AlterZorder top operation.

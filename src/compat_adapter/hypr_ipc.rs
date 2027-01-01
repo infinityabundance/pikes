@@ -1595,12 +1595,15 @@ pub fn parse_dispatch(
     parser.skip_spaces();
     parser.expect("(")?;
     let path: Vec<&str> = path.iter().map(String::as_str).collect();
-    if path.as_slice() == ["window", "close"] && parser.peek() == Some(b')') {
+    if parser.peek() == Some(b')') {
         parser.pos += 1;
         parser.finish()?;
-        return Ok(DispatchAction::CloseWindow(
-            focus_window_id(snapshot).ok_or(ERR_UNSUPPORTED)?,
-        ));
+        let window = focus_window_id(snapshot).ok_or(ERR_UNSUPPORTED)?;
+        return match path.as_slice() {
+            ["window", "close"] => Ok(DispatchAction::CloseWindow(window)),
+            ["window", "bring_to_top"] => Ok(DispatchAction::AlterZorder { window, top: true }),
+            _ => Err(ERR_UNSUPPORTED),
+        };
     }
     if path.as_slice() == ["workspace", "toggle_special"] {
         parser.skip_spaces();
@@ -2804,6 +2807,10 @@ mod tests {
                 Some("omarchy-close-window 26"),
             ),
             ("hl.dsp.window.close()", Some("omarchy-close-window 26")),
+            (
+                "hl.dsp.window.bring_to_top()",
+                Some("omarchy-alter-zorder 26 top"),
+            ),
             (
                 "hl.dsp.window.move({ workspace = \"2\" })",
                 Some("omarchy-move-window 26 2 follow"),

@@ -21163,3 +21163,22 @@ Omarchy edit, no diagnose schema change (`field_count=76`), no minification.
   PASS (`shell-1798805352`); prior full suite `test-1798805217` 1,028/0/61.
 - **Reverse if:** later concurrent-snapshot changes reintroduce full-window
   reads/copies for unrelated busy surfaces.
+
+## D263 — `hl.dsp.window.bring_to_top()` zero-argument dispatch closure
+
+- **Decision.** Map the pinned Lua bind dispatch `hl.dsp.window.bring_to_top()`
+  (Q90) through the existing typed `AlterZorder { top: true }` authority action
+  for the focused window, sharing the zero-argument path parsing with
+  `hl.dsp.window.close()`. No new authority primitive, no no-op and no
+  phrase-specific parser; the expression omits `{}` exactly like the pinned
+  `default/hypr/bindings/tiling.lua:62` bind.
+- **Alternatives.** Accepting `bring_to_top({})` only (rejected: pinned bind has
+  no argument table); adding a separate authority command (rejected: existing
+  AlterZorder already provides the exact top-zorder operation).
+- **Acceptance.** `pikes-compat-hypr` 32/0 (unit case maps exact
+  `omarchy-alter-zorder 26 top`), `ipc_consumer_audit.sh` PASS, full
+  `./lab/run test` 1,028/0/61, budget PASS (adapter 13,445/13,450, deployment
+  72,725/72,800). Inventory counts now 53 Implemented / 13 Partial / 41 Missing.
+- **Reverse if:** pinned Hyprland treats `bring_to_top()` differently from a
+  top z-order change (e.g. ungrouping or focus side effects) under live
+  differential testing.
