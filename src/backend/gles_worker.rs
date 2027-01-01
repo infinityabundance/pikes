@@ -1022,7 +1022,8 @@ impl GlesWorker {
         reused: bool,
         damage_hint: &[IpcRect],
     ) -> WorkerResult<Option<String>> {
-        let reused_layers = u32::from(reused);
+        // Retained unchanged layers reuse their textures; `reused` covers this layer.
+        let reused_layers = (self.layers.len().saturating_sub(1) + usize::from(reused)) as u32;
         if !self.initialized || order_changed {
             let outcome = self.render_full()?;
             let stats = self.completion_stats(reused_layers, &outcome);

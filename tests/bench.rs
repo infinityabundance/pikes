@@ -3560,7 +3560,10 @@ fn run_w9_case(mode: WmBenchMode) -> WmMetrics {
         }
         WmBenchMode::SplitCopy => {
             assert_eq!(metrics.ipc_messages, frames as u64);
-            assert_eq!(metrics.ipc_fds_passed, frames as u64 * 2);
+            assert_eq!(
+                metrics.ipc_fds_passed, frames as u64,
+                "single-layer Present sends only the changed layer"
+            );
         }
     }
     sess.quit();
@@ -3683,7 +3686,10 @@ fn run_w10_case(mode: WmBenchMode) -> WmMetrics {
         }
         WmBenchMode::SplitCopy => {
             assert_eq!(metrics.ipc_messages, total as u64);
-            assert_eq!(metrics.ipc_fds_passed, total as u64 * 3);
+            assert_eq!(
+                metrics.ipc_fds_passed, total as u64,
+                "single-layer Present sends only the changed layer"
+            );
         }
     }
     sess.quit();
@@ -4000,7 +4006,10 @@ fn run_w12_case(mode: WmBenchMode) -> WmMetrics {
         }
         WmBenchMode::SplitCopy => {
             assert_eq!(metrics.ipc_messages, frames as u64);
-            assert_eq!(metrics.ipc_fds_passed, frames as u64 * 2);
+            assert_eq!(
+                metrics.ipc_fds_passed, frames as u64,
+                "single-layer Present sends only the changed layer"
+            );
         }
     }
     sess.quit();

@@ -825,7 +825,8 @@ impl Worker {
         reused: bool,
         damage_hint: &[IpcRect],
     ) -> WorkerResult<Option<String>> {
-        let reused_layers = u32::from(reused);
+        // Retained unchanged layers are reused too; `reused` covers the update.
+        let reused_layers = (self.layers.len().saturating_sub(1) + usize::from(reused)) as u32;
         if !self.composer.initialized || order_changed {
             let publication = self.compose_full()?;
             let mut stats = PresentedStats::full_for(self.width, self.height);
@@ -2583,7 +2584,7 @@ mod tests {
             .expect("identical present");
         let stats = recv_presented(&peer);
         assert!(stats.skipped_compose);
-        assert_eq!(stats.reused_layers, 1);
+        assert_eq!(stats.reused_layers, 2, "both layers retain their imports");
         let (hdr_after, pixels_after) = output_frame(&worker);
         assert_eq!(hdr_after.seq, hdr_before.seq);
         assert_eq!(pixels_after, pixels_before);

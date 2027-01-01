@@ -3735,6 +3735,15 @@ claim without evidence. Keep classifications honest and the authority razor-thin
   budget PASS with deployment 72,600/72,600 (funded by simplifying the
   snapshot byte-length computation). Remaining global gates: captures,
   pending_target/scene/override, pending removes, retired workers and lock.
+  **D257 single-layer Present reuse accounting:** the content-only
+  `Present`/`PresentArena` path (in `worker.rs`, `gles_worker.rs` and the
+  in-process control) now reports all retained unchanged layers as reused,
+  matching `Scene`/`Hello` semantics, instead of only the updated layer; the
+  in-process skip decision keys on content equality rather than the reuse
+  count. `tests/bench.rs` SplitCopy now asserts one fd per frame (single-layer
+  Present sends only the changed layer): w9/w10/w12/w15 reused and fd
+  expectations updated to the retained-layer accounting. Full bench 20/0 and
+  full `./lab/run test` PASS (1027 passed, 0 failed, 61 ignored).
 - [ ] **Fault-injection court for renderer stall timeout.** Prove a genuinely
   stalled worker is fenced and recovered, a slow-but-progressing worker is not
   unnecessarily fenced, input/authority stay responsive during stalls, and

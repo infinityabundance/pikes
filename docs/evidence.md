@@ -19685,3 +19685,24 @@ no host devices, no Python). Artifacts are fresh under `lab/artifacts/`.
 - **Non-claims.** Retired-worker quarantine still uses its bounded poll timer
   while a quarantined worker is unreaped; the fallback 50 ms timer remains for
   pidfd-less kernels; no new latency measurement claim.
+
+## D257 — single-layer Present reuse accounting and fd transport
+
+- **What changed.** `Worker::finish_single_update` and
+  `GlesWorker::finish_single_update` count every retained unchanged layer
+  (`self.layers.len() - 1 + updated_reuse`) as reused, matching `Scene`/`Hello`;
+  the in-process `Present` control uses `in_process_reused_layers` and keys
+  its skipped-compose decision on content equality. Bench SplitCopy assertions
+  now require one fd per frame for content-only updates.
+- **Validation actually run.** `./lab/run shell -- cargo test --locked --offline
+  --features lab-hooks --test bench` PASS 20/0 (artifact
+  `shell-1798797329`); full `./lab/run test` PASS 1027 passed / 0 failed /
+  61 ignored (artifact `test-1798797349`, 115 s, peak 3,416,776,704 B,
+  oom_kill 0); `--lib backend::worker` 9/0. Reuse and fd assertions in
+  w9/w10/w12/w15 (`monolithic`, `split_arena`, `split_copy`) all pass.
+  `./lab/run budget` PASS (`budget-1798797613`): authority SLOC 52,378/52,400,
+  renderer 2,397/2,400, deployment 72,618/72,800, deployment stripped
+  6,427,080/6,650,000 B, 25 perf trials all targets ok.
+- **Non-claims.** No new differential or latency measurement; remaining
+  global snapshot rewrite gates (captures, targets, scene/override, removes,
+  retired workers, lock) are unchanged.

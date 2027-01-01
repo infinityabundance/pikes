@@ -20851,3 +20851,23 @@ Omarchy edit, no diagnose schema change (`field_count=76`), no minification.
 - **Reverse if:** the fallback path becomes the normal path, child exits stop
   reaping promptly, pidfds leak across spawn/reap, or the budget revision is
   used to absorb unrelated growth.
+
+## D257 — single-layer Present reuse accounting matches Scene/Hello
+
+- **Decision.** A content-only `Present`/`PresentArena` retains every other
+  worker layer untouched, so `finish_single_update` reports the retained
+  unchanged layers plus the updated layer's own reuse as `reused_layers`. The
+  in-process benchmark control computes reuse with
+  `in_process_reused_layers` and decides the skip case from content equality
+  instead of the reuse count. The single-layer Present transport already sends
+  one fd per frame for the changed layer; benchmarks assert that directly.
+- **Alternatives.** Keeping the old `u32::from(reused)` counter (rejected: it
+  under-reported retained layers and diverged from `Scene`/`Hello`, breaking
+  w9/w10/w12/w15 reuse assertions); reporting all layers on every update
+  (rejected: would hide partial import work in benchmarks); reverting to full
+  Scene presentation (rejected: would resend unchanged layers and fds).
+- **Acceptance.** `--test bench` 20/20 PASS; `--test wm` 30/30 including
+  `wm_single_window_update_reuses_layers_and_limits_damage_recomposition`;
+  full `./lab/run test` PASS (1027 passed, 0 failed, 61 ignored).
+- **Reverse if:** any renderer path re-imports an unchanged layer, or the reuse
+  counter stops distinguishing retained imports from newly imported layers.

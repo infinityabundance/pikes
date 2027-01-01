@@ -188,11 +188,10 @@ impl SessionState {
                             .iter()
                             .position(|meta| meta.surface == layer.surface);
                         let new_meta = new_index.map(|index| new_metas[index]);
-                        let reused = u32::from(
-                            old_meta
-                                .zip(new_meta)
-                                .is_some_and(|(old, new)| in_process_meta_eq(&old, &new)),
-                        );
+                        let same_content = old_meta
+                            .zip(new_meta)
+                            .is_some_and(|(old, new)| in_process_meta_eq(&old, &new));
+                        let reused = in_process_reused_layers(&old_metas, &new_metas);
                         let order_changed = old_index
                             .zip(new_index)
                             .is_some_and(|(old, new)| old != new);
@@ -200,7 +199,7 @@ impl SessionState {
                             ok = composer.full(width, height, &views);
                             stats = PresentedStats::full_for(width, height);
                             stats.reused_layers = reused;
-                        } else if reused == 1 {
+                        } else if same_content {
                             publish = false;
                             stats = PresentedStats::skipped(reused);
                         } else {

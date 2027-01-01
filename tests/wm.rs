@@ -3184,10 +3184,10 @@ fn wm_single_window_update_reuses_layers_and_limits_damage_recomposition() {
         );
         assert_eq!(
             u64_status(&st, "worker_reused_layers"),
-            reused_before,
-            "single-layer Present does not re-send unchanged layers ({transport})"
+            reused_before + 1,
+            "single-layer Present retains the unchanged layer without re-sending it ({transport})"
         );
-        assert_eq!(st["worker_last_reused_layers"], "0");
+        assert_eq!(st["worker_last_reused_layers"], "1");
         assert_eq!(st["worker_last_composed_pixels"], "38400");
         assert_eq!(
             u64_status(&st, "worker_composed_pixels"),
