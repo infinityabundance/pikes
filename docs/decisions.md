@@ -21182,3 +21182,19 @@ Omarchy edit, no diagnose schema change (`field_count=76`), no minification.
 - **Reverse if:** pinned Hyprland treats `bring_to_top()` differently from a
   top z-order change (e.g. ungrouping or focus side effects) under live
   differential testing.
+
+## D264 — Measured adapter consolidation (field validation, window lookup, classification)
+
+- **Decision.** Consolidate `src/compat_adapter/hypr_ipc.rs` without behavior or
+  API changes: introduce `fields_ok` (required + allowed field-set predicate)
+  replacing hand-rolled length/contains/only_fields chains, `window_entry` for
+  repeated window lookups, `window_ref_hex` shared by validation/parsing,
+  unify the `window.resize` relative/absolute field validation, and flatten
+  `classify_request` prefix handling into early returns. Recovers 50 SLOC of
+  budget headroom for subsequent protocol/dispatch work instead of compressing
+  code or revising ceilings.
+- **Acceptance.** `pikes-compat-hypr` 32/0; `hypr_ipc_adapter` 34/0; full
+  `./lab/run test` 1,028/0/61 (subagent-verified, independently rerun focused);
+  budget adapter SLOC 13,395/13,450, deployment 72,675/72,800.
+- **Reverse if:** any field-set acceptance or classification ordering differs
+  from the previous behavior.

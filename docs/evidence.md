@@ -19999,3 +19999,14 @@ no host devices, no Python). Artifacts are fresh under `lab/artifacts/`.
 - **Non-claims.** Live Hyprland differential behavior of bring_to_top is not
   separately observed; the adapter maps it to the already-tested authority
   AlterZorder top operation.
+
+## D264 — Measured adapter consolidation (field validation, window lookup, classification)
+
+- **Validation actually run.** Independent rerun after subagent consolidation:
+  `./lab/run shell -- cargo test --locked --offline --features lab-hooks --bin
+  pikes-compat-hypr && cargo test --locked --offline --features lab-hooks --test
+  hypr_ipc_adapter` PASS (32/0, 34/0); full `./lab/run test` PASS 1,028/0/61;
+  `./lab/run budget` PASS with `budget_adapter_rust_sloc=13395/13450` (was
+  13,445), `budget_deployment_sloc=72675/72800`.
+- **Non-claims.** No behavior change intended or claimed beyond the
+  consolidation; no new dispatch contracts in this commit.

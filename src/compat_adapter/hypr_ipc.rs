@@ -578,6 +578,10 @@ fn focused_window(snapshot: &Snapshot) -> Option<&WindowEntry> {
     snapshot.windows.iter().find(|entry| entry.key == key)
 }
 
+fn window_entry(snapshot: &Snapshot, id: u64) -> Option<&WindowEntry> {
+    snapshot.windows.iter().find(|entry| entry.id == id)
+}
+
 /// Plain `activewindow` text response with the fields pinned Omarchy scripts
 /// read (notably `pid:` and window/workspace identity).
 pub fn active_window_plain(snapshot: &Snapshot) -> String {
@@ -846,11 +850,7 @@ pub fn getprop_response(
         return Err(ERR_UNSUPPORTED);
     }
     let id = parse_window_ref(window_ref, snapshot)?;
-    let window = snapshot
-        .windows
-        .iter()
-        .find(|window| window.id == id)
-        .ok_or(ERR_UNSUPPORTED)?;
+    let window = window_entry(snapshot, id).ok_or(ERR_UNSUPPORTED)?;
     let milli = match prop {
         GetPropKind::Opacity => window.opacity_active_milli,
         GetPropKind::OpacityInactive => window.opacity_inactive_milli,
@@ -1097,6 +1097,29 @@ pub fn classify_request(bytes: &[u8]) -> Request {
     if text.is_empty() || text.chars().any(char::is_control) {
         return Request::Invalid;
     }
+    if let Some(name) = text.strip_prefix("j/getoption ") {
+        return if name.is_empty() {
+            Request::Unknown
+        } else {
+            Request::GetOption(name.to_string())
+        };
+    }
+    if let Some(expression) = text.strip_prefix("dispatch ") {
+        return Request::Dispatch(expression.to_string());
+    }
+    if let Some(rest) = text.strip_prefix("getprop ") {
+        let mut parts = rest.split_whitespace();
+        let (Some(window), Some(prop), None) = (parts.next(), parts.next(), parts.next()) else {
+            return Request::Unknown;
+        };
+        return match GetPropKind::parse(prop) {
+            Some(prop) if valid_window_ref_token(window) => Request::GetProp {
+                window: window.to_string(),
+                prop,
+            },
+            _ => Request::Unknown,
+        };
+    }
     match text {
         "j/status" => Request::Status,
         "j/monitors" | "j/monitors all" => Request::Monitors,
@@ -1119,31 +1142,7 @@ pub fn classify_request(bytes: &[u8]) -> Request {
         "locked" => Request::Locked { json: false },
         "reload" => Request::Reload,
         "configerrors" => Request::ConfigErrors,
-        _ => match text.strip_prefix("j/getoption ") {
-            Some(name) if !name.is_empty() => Request::GetOption(name.to_string()),
-            Some(_) => Request::Unknown,
-            None => match text.strip_prefix("dispatch ") {
-                Some(expression) => Request::Dispatch(expression.to_string()),
-                None => match text.strip_prefix("getprop ") {
-                    Some(rest) => {
-                        let mut parts = rest.split_whitespace();
-                        let (Some(window), Some(prop), None) =
-                            (parts.next(), parts.next(), parts.next())
-                        else {
-                            return Request::Unknown;
-                        };
-                        match GetPropKind::parse(prop) {
-                            Some(prop) if valid_window_ref_token(window) => Request::GetProp {
-                                window: window.to_string(),
-                                prop,
-                            },
-                            _ => Request::Unknown,
-                        }
-                    }
-                    None => Request::Unknown,
-                },
-            },
-        },
+        _ => Request::Unknown,
     }
 }
 
@@ -1342,29 +1341,23 @@ fn parse_workspace_arg(value: &str, snapshot: &Snapshot) -> Result<u32, &'static
     Ok(workspace)
 }
 
-fn valid_window_ref_token(value: &str) -> bool {
-    if value.len() > 80 {
-        return false;
-    }
-    let Some(raw) = value.strip_prefix("address:") else {
-        return false;
-    };
+/// Address hex of a syntactically valid bounded window reference token.
+fn window_ref_hex(value: &str) -> Option<&str> {
+    let raw = value.strip_prefix("address:")?;
     let hex = raw
         .strip_prefix("0x")
         .or_else(|| raw.strip_prefix("0X"))
         .unwrap_or(raw);
-    !hex.is_empty() && hex.len() <= 16 && hex.bytes().all(|byte| byte.is_ascii_hexdigit())
+    (!hex.is_empty() && hex.len() <= 16 && hex.bytes().all(|byte| byte.is_ascii_hexdigit()))
+        .then_some(hex)
+}
+
+fn valid_window_ref_token(value: &str) -> bool {
+    value.len() <= 80 && window_ref_hex(value).is_some()
 }
 
 fn parse_window_ref(value: &str, snapshot: &Snapshot) -> Result<u64, &'static str> {
-    let raw = value.strip_prefix("address:").ok_or(ERR_UNSUPPORTED)?;
-    let hex = raw
-        .strip_prefix("0x")
-        .or_else(|| raw.strip_prefix("0X"))
-        .unwrap_or(raw);
-    if hex.is_empty() || hex.len() > 16 || !hex.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-        return Err(ERR_UNSUPPORTED);
-    }
+    let hex = window_ref_hex(value).ok_or(ERR_UNSUPPORTED)?;
     let id = u64::from_str_radix(hex, 16).map_err(|_| ERR_UNSUPPORTED)?;
     if id == 0 || !snapshot.windows.iter().any(|window| window.id == id) {
         return Err(ERR_UNSUPPORTED);
@@ -1401,8 +1394,10 @@ fn expect_int(value: &FieldValue) -> Result<i32, &'static str> {
     }
 }
 
-fn only_fields(fields: &BTreeMap<String, FieldValue>, allowed: &[&str]) -> bool {
-    fields.keys().all(|key| allowed.contains(&key.as_str()))
+/// Bound field set: every required key present and no unknown keys.
+fn fields_ok(fields: &BTreeMap<String, FieldValue>, required: &[&str], allowed: &[&str]) -> bool {
+    required.iter().all(|key| fields.contains_key(*key))
+        && fields.keys().all(|key| allowed.contains(&key.as_str()))
 }
 
 fn parse_window_field(value: &FieldValue, snapshot: &Snapshot) -> Result<u64, &'static str> {
@@ -1652,11 +1647,11 @@ pub fn parse_dispatch(
             }
         }
         ["window", "set_prop"] => {
-            if fields.len() != 3
-                || !fields.contains_key("prop")
-                || !fields.contains_key("value")
-                || !fields.contains_key("window")
-            {
+            if !fields_ok(
+                &fields,
+                &["prop", "value", "window"],
+                &["prop", "value", "window"],
+            ) {
                 return Err(ERR_UNSUPPORTED);
             }
             let window = parse_window_field(&fields["window"], snapshot)?;
@@ -1679,7 +1674,7 @@ pub fn parse_dispatch(
         }
         ["window", "move"] => {
             if fields.contains_key("workspace") {
-                if fields.len() > 3 || !only_fields(&fields, &["workspace", "window", "follow"]) {
+                if !fields_ok(&fields, &["workspace"], &["workspace", "window", "follow"]) {
                     return Err(ERR_UNSUPPORTED);
                 }
                 let workspace_arg = expect_str(&fields["workspace"])?;
@@ -1710,12 +1705,7 @@ pub fn parse_dispatch(
                     .map(expect_bool)
                     .transpose()?
                     .unwrap_or(false);
-                if fields.len() < 2
-                    || fields.len() > 4
-                    || !fields.contains_key("x")
-                    || !fields.contains_key("y")
-                    || !only_fields(&fields, &["x", "y", "relative", "window"])
-                {
+                if !fields_ok(&fields, &["x", "y"], &["x", "y", "relative", "window"]) {
                     return Err(ERR_UNSUPPORTED);
                 }
                 let x = expect_int(&fields["x"])?;
@@ -1736,10 +1726,7 @@ pub fn parse_dispatch(
             }
         }
         ["window", "tag"] => {
-            if fields.len() > 2
-                || !fields.contains_key("tag")
-                || !only_fields(&fields, &["tag", "window"])
-            {
+            if !fields_ok(&fields, &["tag"], &["tag", "window"]) {
                 return Err(ERR_UNSUPPORTED);
             }
             let raw = expect_str(&fields["tag"])?;
@@ -1759,7 +1746,7 @@ pub fn parse_dispatch(
             })
         }
         ["window", "close"] => {
-            if fields.len() > 1 || !only_fields(&fields, &["window"]) {
+            if !fields_ok(&fields, &[], &["window"]) {
                 return Err(ERR_UNSUPPORTED);
             }
             Ok(DispatchAction::CloseWindow(resolve_window_field(
@@ -1767,20 +1754,14 @@ pub fn parse_dispatch(
             )?))
         }
         ["window", "float"] => {
-            if fields.len() > 2
-                || !fields.contains_key("action")
-                || !only_fields(&fields, &["action", "window"])
-            {
+            if !fields_ok(&fields, &["action"], &["action", "window"]) {
                 return Err(ERR_UNSUPPORTED);
             }
             let action = expect_str(&fields["action"])?;
             let window = resolve_window_field(&fields, snapshot)?;
-            let floating = snapshot
-                .windows
-                .iter()
-                .find(|entry| entry.id == window)
-                .map(|entry| entry.floating)
-                .ok_or(ERR_UNSUPPORTED)?;
+            let floating = window_entry(snapshot, window)
+                .ok_or(ERR_UNSUPPORTED)?
+                .floating;
             match action {
                 "toggle" => Ok(DispatchAction::ToggleFloat(window)),
                 "on" if floating => Ok(DispatchAction::Noop),
@@ -1790,10 +1771,7 @@ pub fn parse_dispatch(
             }
         }
         ["window", "fullscreen"] => {
-            if fields.len() > 3
-                || !fields.contains_key("mode")
-                || !only_fields(&fields, &["mode", "window", "action"])
-            {
+            if !fields_ok(&fields, &["mode"], &["mode", "window", "action"]) {
                 return Err(ERR_UNSUPPORTED);
             }
             let mode = expect_str(&fields["mode"])?;
@@ -1802,12 +1780,9 @@ pub fn parse_dispatch(
             if action.is_none() && mode == "fullscreen" {
                 return Ok(DispatchAction::ToggleFullscreen(window));
             }
-            let current = snapshot
-                .windows
-                .iter()
-                .find(|entry| entry.id == window)
-                .map(|entry| entry.fullscreen)
-                .ok_or(ERR_UNSUPPORTED)?;
+            let current = window_entry(snapshot, window)
+                .ok_or(ERR_UNSUPPORTED)?
+                .fullscreen;
             let target = match mode {
                 "fullscreen" => 2u8,
                 "maximized" => 1u8,
@@ -1828,12 +1803,11 @@ pub fn parse_dispatch(
             Ok(DispatchAction::SetFullscreen { window, mode })
         }
         ["window", "fullscreen_state"] => {
-            if fields.len() < 2
-                || fields.len() > 3
-                || !fields.contains_key("internal")
-                || !fields.contains_key("client")
-                || !only_fields(&fields, &["internal", "client", "window"])
-            {
+            if !fields_ok(
+                &fields,
+                &["internal", "client"],
+                &["internal", "client", "window"],
+            ) {
                 return Err(ERR_UNSUPPORTED);
             }
             if expect_int(&fields["internal"])? != 0 {
@@ -1849,17 +1823,12 @@ pub fn parse_dispatch(
                 .map(expect_bool)
                 .transpose()?
                 .unwrap_or(false);
+            if !fields_ok(&fields, &["x", "y"], &["x", "y", "relative", "window"]) {
+                return Err(ERR_UNSUPPORTED);
+            }
+            let x = expect_int(&fields["x"])?;
+            let y = expect_int(&fields["y"])?;
             if relative {
-                if fields.len() < 3
-                    || fields.len() > 4
-                    || !fields.contains_key("x")
-                    || !fields.contains_key("y")
-                    || !only_fields(&fields, &["x", "y", "relative", "window"])
-                {
-                    return Err(ERR_UNSUPPORTED);
-                }
-                let x = expect_int(&fields["x"])?;
-                let y = expect_int(&fields["y"])?;
                 if (x == 0 && y == 0)
                     || x.unsigned_abs() > MAX_REL_STEP as u32
                     || y.unsigned_abs() > MAX_REL_STEP as u32
@@ -1870,31 +1839,20 @@ pub fn parse_dispatch(
                 if focus_window_id(snapshot) != Some(window) {
                     return Err(ERR_UNSUPPORTED);
                 }
-                Ok(DispatchAction::ResizeWindow { window, x, y })
-            } else {
-                if fields.len() < 2
-                    || fields.len() > 4
-                    || !fields.contains_key("x")
-                    || !fields.contains_key("y")
-                    || !only_fields(&fields, &["x", "y", "relative", "window"])
-                {
-                    return Err(ERR_UNSUPPORTED);
-                }
-                let width = expect_int(&fields["x"])?;
-                let height = expect_int(&fields["y"])?;
-                if width <= 0 || height <= 0 || width as u32 > MAX_DIM || height as u32 > MAX_DIM {
-                    return Err(ERR_UNSUPPORTED);
-                }
-                let window = resolve_window_field(&fields, snapshot)?;
-                Ok(DispatchAction::ResizeFloat {
-                    window,
-                    width: width as u32,
-                    height: height as u32,
-                })
+                return Ok(DispatchAction::ResizeWindow { window, x, y });
             }
+            if x <= 0 || y <= 0 || x as u32 > MAX_DIM || y as u32 > MAX_DIM {
+                return Err(ERR_UNSUPPORTED);
+            }
+            let window = resolve_window_field(&fields, snapshot)?;
+            Ok(DispatchAction::ResizeFloat {
+                window,
+                width: x as u32,
+                height: y as u32,
+            })
         }
         ["window", "pin"] => {
-            if fields.len() > 2 || !only_fields(&fields, &["action", "window"]) {
+            if !fields_ok(&fields, &[], &["action", "window"]) {
                 return Err(ERR_UNSUPPORTED);
             }
             let pinned = match fields.get("action") {
@@ -1910,18 +1868,14 @@ pub fn parse_dispatch(
             Ok(DispatchAction::PinWindow { window, pinned })
         }
         ["window", "center"] => {
-            if fields.len() > 1 || !only_fields(&fields, &["window"]) {
+            if !fields_ok(&fields, &[], &["window"]) {
                 return Err(ERR_UNSUPPORTED);
             }
             let window = resolve_window_field(&fields, snapshot)?;
             Ok(DispatchAction::CenterFloat(window))
         }
         ["window", "alter_zorder"] => {
-            if fields.is_empty()
-                || fields.len() > 2
-                || !fields.contains_key("mode")
-                || !only_fields(&fields, &["mode", "window"])
-            {
+            if !fields_ok(&fields, &["mode"], &["mode", "window"]) {
                 return Err(ERR_UNSUPPORTED);
             }
             let top = match expect_str(&fields["mode"])? {
