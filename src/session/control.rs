@@ -68,6 +68,22 @@ fn parse_workspace(value: &str) -> Result<usize, ControlDispatch> {
     Ok(workspace)
 }
 
+fn parse_workspace_relative(value: &str) -> Result<i32, ControlDispatch> {
+    let (negative, digits) = match value.as_bytes().first() {
+        Some(b'-') => (true, &value[1..]),
+        Some(b'+') => (false, &value[1..]),
+        _ => (false, value),
+    };
+    let magnitude = match digits.as_bytes() {
+        [digit @ b'1'..=b'9'] => i32::from(digit - b'0'),
+        _ => return Err("err invalid workspace delta\n".into()),
+    };
+    if magnitude >= WORKSPACE_COUNT as i32 {
+        return Err("err workspace delta out of range\n".into());
+    }
+    Ok(if negative { -magnitude } else { magnitude })
+}
+
 impl SessionState {
     fn wm_control_ready(&self) -> Result<(), ControlDispatch> {
         if !self.config.wm_enabled {
@@ -312,6 +328,23 @@ impl SessionState {
                 self.wm_control_ready()?;
                 self.wm_handle_command(WmCommand::SwitchWorkspace(workspace - 1));
                 format!("ok wm-workspace {workspace}\n")
+            }
+            Some("omarchy-workspace-relative") => {
+                let Some([value]) = exact_args::<1>(&mut parts) else {
+                    return Err("err usage: omarchy-workspace-relative +|-N\n".into());
+                };
+                let delta = parse_workspace_relative(value)?;
+                self.wm_control_ready()?;
+                self.wm_handle_command(WmCommand::SwitchWorkspaceRelative(delta));
+                format!("ok wm-workspace-relative {delta:+}\n")
+            }
+            Some("omarchy-workspace-previous") => {
+                if parts.next().is_some() {
+                    return Err("err usage: omarchy-workspace-previous\n".into());
+                }
+                self.wm_control_ready()?;
+                self.wm_handle_command(WmCommand::SwitchWorkspacePrevious);
+                "ok wm-workspace-previous\n".to_string()
             }
             Some("omarchy-focus") => {
                 let Some([direction]) = exact_args::<1>(&mut parts) else {

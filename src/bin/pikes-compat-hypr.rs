@@ -1698,6 +1698,33 @@ fn shim_request_text(path: &Path, request: &str) -> Result<String, &'static str>
     shim_request_bounded(path, request, CTL_TIMEOUT, true)
 }
 
+fn shim_reject(label: &str, response: &str) -> String {
+    format!("{label} rejected: {}", hyprctl::bounded_text(response, 160))
+}
+
+fn shim_checked<F: FnOnce(&str) -> bool>(
+    path: &Path,
+    request: &str,
+    label: &str,
+    accept: F,
+) -> Result<String, String> {
+    let response = shim_request(path, request).map_err(|code| code.to_string())?;
+    if accept(&response) {
+        Ok(response)
+    } else {
+        Err(shim_reject(label, &response))
+    }
+}
+
+fn shim_eval_ok(path: &Path, request: &str) -> Result<String, String> {
+    let response = shim_eval_request(path, request).map_err(|code| code.to_string())?;
+    if response == "ok" {
+        Ok(String::new())
+    } else {
+        Err(shim_reject("eval", &response))
+    }
+}
+
 fn shim_uses_adapter(instance: Option<&str>) -> bool {
     instance.is_some() || env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_some()
 }
@@ -1719,15 +1746,9 @@ fn shim_getoption(path: Option<&Path>, option: hyprctl::OptionName) -> Result<St
             .map_err(|code| code.to_string());
     };
     let request = format!("j/getoption {}", option.canonical());
-    let response = shim_request(path, &request).map_err(|code| code.to_string())?;
-    if response.starts_with('{') && response.ends_with('}') {
-        Ok(response)
-    } else {
-        Err(format!(
-            "getoption rejected: {}",
-            hyprctl::bounded_text(&response, 160)
-        ))
-    }
+    shim_checked(path, &request, "getoption", |response| {
+        response.starts_with('{') && response.ends_with('}')
+    })
 }
 
 fn shim_devices(instance: Option<&str>, plain: bool) -> Result<String, String> {
@@ -1736,15 +1757,9 @@ fn shim_devices(instance: Option<&str>, plain: bool) -> Result<String, String> {
         if plain {
             shim_request_text(&path, "devices").map_err(|code| code.to_string())
         } else {
-            let response = shim_request(&path, "j/devices").map_err(|code| code.to_string())?;
-            if response.starts_with('{') && response.ends_with('}') {
-                Ok(response)
-            } else {
-                Err(format!(
-                    "devices rejected: {}",
-                    hyprctl::bounded_text(&response, 160)
-                ))
-            }
+            shim_checked(&path, "j/devices", "devices", |response| {
+                response.starts_with('{') && response.ends_with('}')
+            })
         }
     } else {
         let snapshot = shim_authority_snapshot()?;
@@ -1832,15 +1847,12 @@ fn execute_shim(command: hyprctl::Command, instance: Option<&str>) -> Result<Str
         hyprctl::Command::GetProp { window, prop } => {
             let path = resolve(false)?;
             let request = format!("getprop {window} {}", prop.token());
-            let response = shim_request(&path, &request).map_err(|code| code.to_string())?;
-            if hyprctl::opacity_prop_response_ok(&response) {
-                Ok(response)
-            } else {
-                Err(format!(
-                    "getprop rejected: {}",
-                    hyprctl::bounded_text(&response, 160)
-                ))
-            }
+            shim_checked(
+                &path,
+                &request,
+                "getprop",
+                hyprctl::opacity_prop_response_ok,
+            )
         }
         hyprctl::Command::Devices => shim_devices(instance, false),
         hyprctl::Command::DevicesPlain => shim_devices(instance, true),
@@ -1856,84 +1868,40 @@ fn execute_shim(command: hyprctl::Command, instance: Option<&str>) -> Result<Str
         hyprctl::Command::MonitorsAll { json } => {
             let path = resolve(false)?;
             if json {
-                let response =
-                    shim_request(&path, "j/monitors all").map_err(|code| code.to_string())?;
-                if response.starts_with('[') {
-                    Ok(response)
-                } else {
-                    Err(format!(
-                        "query rejected: {}",
-                        hyprctl::bounded_text(&response, 160)
-                    ))
-                }
+                shim_checked(&path, "j/monitors all", "query", |response| {
+                    response.starts_with('[')
+                })
             } else {
                 shim_request_text(&path, "monitors all").map_err(|code| code.to_string())
             }
         }
         hyprctl::Command::Query(query) => {
             let path = resolve(matches!(query, hyprctl::Query::Instances))?;
-            let response =
-                shim_request(&path, query.socket_request()).map_err(|code| code.to_string())?;
-            if response.starts_with('{') || response.starts_with('[') {
-                Ok(response)
-            } else {
-                Err(format!(
-                    "query rejected: {}",
-                    hyprctl::bounded_text(&response, 160)
-                ))
-            }
+            shim_checked(&path, query.socket_request(), "query", |response| {
+                response.starts_with('{') || response.starts_with('[')
+            })
         }
         hyprctl::Command::CursorPos { json } => {
             let path = resolve(false)?;
             let request = if json { "j/cursorpos" } else { "cursorpos" };
-            let response = shim_request(&path, request).map_err(|code| code.to_string())?;
-            if hyprctl::cursorpos_response_ok(&response, json) {
-                Ok(response)
-            } else {
-                Err(format!(
-                    "cursorpos rejected: {}",
-                    hyprctl::bounded_text(&response, 160)
-                ))
-            }
+            shim_checked(&path, request, "cursorpos", |response| {
+                hyprctl::cursorpos_response_ok(response, json)
+            })
         }
         hyprctl::Command::Dispatch(expression) => {
             let path = resolve(false)?;
             let request = format!("dispatch {expression}");
-            let response = shim_request(&path, &request).map_err(|code| code.to_string())?;
-            if response == "ok" {
-                Ok(response)
-            } else {
-                Err(format!(
-                    "dispatch rejected: {}",
-                    hyprctl::bounded_text(&response, 160)
-                ))
-            }
+            shim_checked(&path, &request, "dispatch", |response| response == "ok")
         }
         hyprctl::Command::WorkspaceMode { workspace, mode } => {
             let path = shim_eval_socket_path().map_err(|code| code.to_string())?;
             let request = format!("workspace_mode {workspace} {}\n", mode.as_str());
-            let response = shim_eval_request(&path, &request).map_err(|code| code.to_string())?;
-            if response == "ok" {
-                Ok(String::new())
-            } else {
-                Err(format!(
-                    "eval rejected: {}",
-                    hyprctl::bounded_text(&response, 160)
-                ))
-            }
+            shim_eval_ok(&path, &request)
         }
         hyprctl::Command::EvalEnv { name, value } => {
             let path = shim_eval_socket_path().map_err(|code| code.to_string())?;
             let request = format!("{}\n", hyprctl::env_eval_request(&name, &value));
-            let response = shim_eval_request(&path, &request).map_err(|code| code.to_string())?;
-            if response == "ok" {
-                Ok(String::new())
-            } else {
-                Err(format!(
-                    "eval rejected: {}",
-                    hyprctl::bounded_text(&response, 160)
-                ))
-            }
+            shim_eval_ok(&path, &request)
         }
         hyprctl::Command::Reload => {
             let path = resolve(false)?;
@@ -1949,10 +1917,7 @@ fn execute_shim(command: hyprctl::Command, instance: Option<&str>) -> Result<Str
                 if reason == "committed_activation_failed" {
                     Err("reload committed_activation_failed".to_string())
                 } else {
-                    Err(format!(
-                        "reload rejected: {}",
-                        hyprctl::bounded_text(reason, 160)
-                    ))
+                    Err(shim_reject("reload", reason))
                 }
             }
         }
@@ -1961,10 +1926,7 @@ fn execute_shim(command: hyprctl::Command, instance: Option<&str>) -> Result<Str
             let response =
                 shim_request_text(&path, "configerrors").map_err(|code| code.to_string())?;
             if let Some(rest) = response.strip_prefix("err ") {
-                Err(format!(
-                    "configerrors rejected: {}",
-                    hyprctl::bounded_text(rest, 160)
-                ))
+                Err(shim_reject("configerrors", rest))
             } else {
                 Ok(response)
             }

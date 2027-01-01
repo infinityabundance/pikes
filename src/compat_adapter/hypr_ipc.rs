@@ -19,9 +19,21 @@
 //! `locked` reports authority lock state. Only the following closed dispatch
 //! expressions are accepted and each maps to exactly one typed authority
 //! control command:
-//! * `o.workspaces.focus(<slot>, "<monitor>")`
+//! * `o.workspaces.focus(<slot>[, "<monitor>"])`
+//! * `o.workspaces.move_window(<slot>[, false])` (focused window; no focused
+//!   window is a truthful no-op matching the pinned Lua callback's early
+//!   return; reuses `omarchy-move-window <id> <slot> follow|nofollow`)
+//! * `o.workspaces.move_to_monitor("l"|"r"|"u"|"d")` and
+//!   `o.workspaces.move_window_to_monitor("l"|"r"|"u"|"d")` (single
+//!   output has no monitor in any direction -> ok no-op, matching the pinned
+//!   Lua `hl.get_monitor(direction)` early return)
 //! * `hl.dsp.focus({ workspace = "<N>" })`
-//! * `hl.dsp.focus({ monitor = "<name>" })` (single output: matching name is ok)
+//! * `hl.dsp.focus({ workspace = "m+1"|"m-1" })` -> authority
+//!   `omarchy-workspace-relative +1|-1`
+//! * `hl.dsp.focus({ workspace = "previous_per_monitor" })` -> authority
+//!   `omarchy-workspace-previous`
+//! * `hl.dsp.focus({ monitor = "<name>"|"+1"|"-1" })` (single output:
+//!   matching name and next/previous monitor are the identity ok no-op)
 //! * `hl.dsp.focus({ window = "address:<hex>" })` and
 //!   `hl.dsp.focus({ window = hl.get_window("address:<hex>") })`
 //! * `hl.dsp.focus({ direction = "l"|"r"|"u"|"d" })`
@@ -76,8 +88,10 @@
 //!
 //! `<window ref>` is `"address:<hex>"` (optional `0x`, 1..=16 hex digits) or
 //! `hl.get_window("address:<hex>")`. Everything else is rejected explicitly:
-//! relative/named workspaces (`special:<name>` is accepted only by the two
-//! commands above; `hl.dsp.focus` still rejects it), `maximized` as a
+//! relative/named workspaces (only the pinned `m+1`, `m-1` and
+//! `previous_per_monitor` focus selectors are accepted; `special:<name>` is
+//! accepted only by the two commands above; `hl.dsp.focus` still rejects it),
+//! `maximized` as a
 //! `fullscreen` mode, unknown/extra/duplicate fields, malformed/overflowing
 //! integers, escapes, control characters, multiline Lua functions, other
 //! `hl.dsp.layout` actions, `hl.dsp.global`, `hl.dsp.exec_cmd` option objects,
@@ -192,6 +206,8 @@ pub enum Request {
 pub enum DispatchAction {
     Noop,
     Workspace(u32),
+    WorkspaceRelative(i32),
+    WorkspacePrevious,
     FocusDirection(Direction),
     FocusWindow(u64),
     FocusCycle(bool),
@@ -271,6 +287,10 @@ impl DispatchAction {
         match self {
             DispatchAction::Noop => None,
             DispatchAction::Workspace(n) => Some(format!("omarchy-workspace {n}")),
+            DispatchAction::WorkspaceRelative(delta) => {
+                Some(format!("omarchy-workspace-relative {delta:+}"))
+            }
+            DispatchAction::WorkspacePrevious => Some("omarchy-workspace-previous".to_string()),
             DispatchAction::FocusDirection(direction) => {
                 Some(format!("omarchy-focus-direction {}", direction.label()))
             }
@@ -1432,15 +1452,19 @@ fn short_direction(value: &str) -> Result<Direction, &'static str> {
     }
 }
 
+fn finish_call(parser: &mut ExprParser<'_>) -> Result<(), &'static str> {
+    parser.skip_spaces();
+    parser.expect(")")?;
+    parser.finish()
+}
+
 fn single_string_action(
     parser: &mut ExprParser<'_>,
     accept: impl FnOnce(&str) -> bool,
 ) -> Result<String, &'static str> {
     parser.skip_spaces();
     let value = parser.parse_string()?;
-    parser.skip_spaces();
-    parser.expect(")")?;
-    parser.finish()?;
+    finish_call(parser)?;
     accept(&value).then_some(value).ok_or(ERR_UNSUPPORTED)
 }
 
@@ -1516,9 +1540,7 @@ pub fn parse_dispatch(
         let mut parser = ExprParser::new(rest.as_bytes());
         parser.skip_spaces();
         let command = parser.parse_string()?;
-        parser.skip_spaces();
-        parser.expect(")")?;
-        parser.finish()?;
+        finish_call(&mut parser)?;
         return checked_exec_command(&command);
     }
     if let Some(rest) = trimmed.strip_prefix("workspace ") {
@@ -1585,36 +1607,62 @@ pub fn parse_dispatch(
         let window = focus_window_id(snapshot).ok_or(ERR_UNSUPPORTED)?;
         return fullscreen_state_action(window, client);
     }
-    let mut parser = ExprParser::new(trimmed.as_bytes());
-    if parser.starts_with("o.workspaces.focus") {
-        parser.expect("o.workspaces.focus")?;
+    if let Some(rest) = trimmed.strip_prefix("o.workspaces.") {
+        let mut parser = ExprParser::new(rest.as_bytes());
+        let method = parser.parse_ident()?;
         parser.skip_spaces();
         parser.expect("(")?;
-        parser.skip_spaces();
-        let start = parser.pos;
-        while parser.peek().is_some_and(|byte| byte.is_ascii_digit()) {
-            parser.pos += 1;
-        }
-        let slot_text =
-            std::str::from_utf8(&parser.bytes[start..parser.pos]).map_err(|_| ERR_UNSUPPORTED)?;
-        let slot = parse_workspace_arg(slot_text, snapshot)?;
-        parser.skip_spaces();
-        if parser.peek() == Some(b',') {
-            parser.pos += 1;
-            parser.skip_spaces();
-            let monitor = parser.parse_string()?;
-            parser.skip_spaces();
-            parser.expect(")")?;
-            parser.finish()?;
-            if monitor != snapshot.output_name {
-                return Err(ERR_UNSUPPORTED);
+        let action = match method.as_str() {
+            "focus" | "move_window" => {
+                parser.skip_spaces();
+                let start = parser.pos;
+                while parser.peek().is_some_and(|byte| byte.is_ascii_digit()) {
+                    parser.pos += 1;
+                }
+                let slot_text = std::str::from_utf8(&parser.bytes[start..parser.pos])
+                    .map_err(|_| ERR_UNSUPPORTED)?;
+                let workspace = parse_workspace_arg(slot_text, snapshot)?;
+                parser.skip_spaces();
+                let extra = parser.peek() == Some(b',');
+                if extra {
+                    parser.pos += 1;
+                    parser.skip_spaces();
+                }
+                if method == "focus" {
+                    if extra && parser.parse_string()? != snapshot.output_name {
+                        return Err(ERR_UNSUPPORTED);
+                    }
+                    finish_call(&mut parser)?;
+                    DispatchAction::Workspace(workspace)
+                } else {
+                    let follow = if extra {
+                        if parser.parse_keyword_bool()? {
+                            return Err(ERR_UNSUPPORTED);
+                        }
+                        false
+                    } else {
+                        true
+                    };
+                    finish_call(&mut parser)?;
+                    match focus_window_id(snapshot) {
+                        Some(window) => DispatchAction::MoveWindow {
+                            window,
+                            workspace,
+                            follow,
+                        },
+                        None => DispatchAction::Noop,
+                    }
+                }
             }
-        } else {
-            parser.expect(")")?;
-            parser.finish()?;
-        }
-        return Ok(DispatchAction::Workspace(slot));
+            "move_to_monitor" | "move_window_to_monitor" => {
+                single_string_action(&mut parser, |value| short_direction(value).is_ok())?;
+                DispatchAction::Noop
+            }
+            _ => return Err(ERR_UNSUPPORTED),
+        };
+        return Ok(action);
     }
+    let mut parser = ExprParser::new(trimmed.as_bytes());
     if !parser.starts_with("hl.dsp.") {
         return Err(ERR_UNSUPPORTED);
     }
@@ -1657,9 +1705,7 @@ pub fn parse_dispatch(
         return Ok(DispatchAction::ToggleSplit);
     }
     let fields = parser.parse_fields()?;
-    parser.skip_spaces();
-    parser.expect(")")?;
-    parser.finish()?;
+    finish_call(&mut parser)?;
     match path.as_slice() {
         ["focus"] => {
             if fields.len() != 1 {
@@ -1667,12 +1713,17 @@ pub fn parse_dispatch(
             }
             let (key, value) = fields.iter().next().ok_or(ERR_UNSUPPORTED)?;
             match key.as_str() {
-                "workspace" => Ok(DispatchAction::Workspace(parse_workspace_arg(
-                    expect_str(value)?,
-                    snapshot,
-                )?)),
+                "workspace" => match expect_str(value)? {
+                    "m+1" => Ok(DispatchAction::WorkspaceRelative(1)),
+                    "m-1" => Ok(DispatchAction::WorkspaceRelative(-1)),
+                    "previous_per_monitor" => Ok(DispatchAction::WorkspacePrevious),
+                    other => Ok(DispatchAction::Workspace(parse_workspace_arg(
+                        other, snapshot,
+                    )?)),
+                },
                 "monitor" => {
-                    if expect_str(value)? == snapshot.output_name {
+                    let monitor = expect_str(value)?;
+                    if monitor == snapshot.output_name || matches!(monitor, "+1" | "-1") {
                         Ok(DispatchAction::Noop)
                     } else {
                         Err(ERR_UNSUPPORTED)
@@ -3045,6 +3096,120 @@ mod tests {
     }
 
     #[test]
+    fn dispatch_pinned_workspace_replay_forms_map_and_reject() {
+        let mut alpha = win(0x1a, "1:10", 1, "pikes.alpha", "alpha", false, false);
+        alpha.focused = true;
+        let snapshot = snap("s1", 1, Some("1:10"), vec![alpha.clone()]);
+        for (expression, expected) in [
+            (
+                "o.workspaces.move_window(3)",
+                Some("omarchy-move-window 26 3 follow"),
+            ),
+            (
+                "o.workspaces.move_window(3, false)",
+                Some("omarchy-move-window 26 3 nofollow"),
+            ),
+            (
+                "o.workspaces.move_window( 3 , false )",
+                Some("omarchy-move-window 26 3 nofollow"),
+            ),
+            (
+                "hl.dsp.focus({ workspace = \"m+1\" })",
+                Some("omarchy-workspace-relative +1"),
+            ),
+            (
+                "hl.dsp.focus({ workspace = \"m-1\" })",
+                Some("omarchy-workspace-relative -1"),
+            ),
+            (
+                "hl.dsp.focus({ workspace = \"previous_per_monitor\" })",
+                Some("omarchy-workspace-previous"),
+            ),
+            ("hl.dsp.focus({ monitor = \"+1\" })", None),
+            ("hl.dsp.focus({ monitor = \"-1\" })", None),
+        ] {
+            let action = parse_dispatch(expression, &snapshot)
+                .unwrap_or_else(|err| panic!("{expression:?} rejected: {err}"));
+            assert_eq!(
+                action.authority_line().as_deref(),
+                expected,
+                "{expression:?}"
+            );
+        }
+        for expression in [
+            "o.workspaces.move_to_monitor(\"l\")",
+            "o.workspaces.move_to_monitor(\"r\")",
+            "o.workspaces.move_to_monitor(\"u\")",
+            "o.workspaces.move_to_monitor(\"d\")",
+            "o.workspaces.move_window_to_monitor(\"l\")",
+            "o.workspaces.move_window_to_monitor(\"r\")",
+            "o.workspaces.move_window_to_monitor(\"u\")",
+            "o.workspaces.move_window_to_monitor(\"d\")",
+        ] {
+            assert_eq!(
+                parse_dispatch(expression, &snapshot).expect("single-output no-op"),
+                DispatchAction::Noop,
+                "{expression:?}"
+            );
+        }
+        let no_focus = snap("s1", 1, None, vec![alpha]);
+        assert_eq!(
+            parse_dispatch("o.workspaces.move_window(3)", &no_focus),
+            Ok(DispatchAction::Noop)
+        );
+        let rejected = [
+            "o.workspaces.move_window()",
+            "o.workspaces.move_window(0)",
+            "o.workspaces.move_window(11)",
+            "o.workspaces.move_window(03)",
+            "o.workspaces.move_window(-1)",
+            "o.workspaces.move_window(3, true)",
+            "o.workspaces.move_window(3, 4)",
+            "o.workspaces.move_window(3, \"false\")",
+            "o.workspaces.move_window(3, false, extra)",
+            "o.workspaces.move_window(3,)",
+            "o.workspaces.move_window(3) extra",
+            "o.workspaces.move_window(3, false) extra",
+            "o.workspaces.move_window(3, false",
+            "o.workspaces.move_window3",
+            "o.workspaces.focus(2, \"HEADLESS-1\", 1)",
+            "o.workspaces.focus(2, \"HEADLESS-1\"",
+            "o.workspaces.move_to_monitor()",
+            "o.workspaces.move_to_monitor(\"x\")",
+            "o.workspaces.move_to_monitor(\"left\")",
+            "o.workspaces.move_to_monitor(\"l\", \"r\")",
+            "o.workspaces.move_to_monitor(\"l\") extra",
+            "o.workspaces.move_to_monitor(l)",
+            "o.workspaces.move_to_monitor('l')",
+            "o.workspaces.move_to_monitor(true)",
+            "o.workspaces.move_window_to_monitor()",
+            "o.workspaces.move_window_to_monitor(\"x\")",
+            "o.workspaces.move_window_to_monitor(\"l\"",
+            "o.workspaces.unknown(1)",
+            "hl.dsp.focus({ workspace = \"m+2\" })",
+            "hl.dsp.focus({ workspace = \"m-2\" })",
+            "hl.dsp.focus({ workspace = \"e+1\" })",
+            "hl.dsp.focus({ workspace = \"r-1\" })",
+            "hl.dsp.focus({ workspace = \"m+0\" })",
+            "hl.dsp.focus({ workspace = \"m\" })",
+            "hl.dsp.focus({ workspace = \"previous\" })",
+            "hl.dsp.focus({ workspace = \"previous_per_monitor \" })",
+            "hl.dsp.focus({ monitor = \"+2\" })",
+            "hl.dsp.focus({ monitor = \"-2\" })",
+            "hl.dsp.focus({ monitor = \"1\" })",
+            "hl.dsp.focus({ monitor = \"next\" })",
+            "hl.dsp.focus({ monitor = +1 })",
+            "hl.dsp.focus({ workspace = \"m+1\", monitor = \"HEADLESS-1\" })",
+        ];
+        for expression in rejected {
+            assert!(
+                parse_dispatch(expression, &snapshot).is_err(),
+                "expression must be rejected: {expression:?}"
+            );
+        }
+    }
+
+    #[test]
     fn dispatch_focused_omission_integer_bounds_and_target_rules() {
         let mut alpha = win(0x1a, "1:10", 1, "pikes.alpha", "alpha", false, false);
         alpha.focused = true;
@@ -3153,7 +3318,7 @@ mod tests {
         let rejected = [
             "",
             "hyprctl dispatch workspace 2",
-            "hl.dsp.focus({ workspace = \"m+1\" })",
+            "hl.dsp.focus({ workspace = \"m+2\" })",
             "hl.dsp.focus({ workspace = \"r-1\" })",
             "hl.dsp.focus({ workspace = \"special:scratchpad\" })",
             "hl.dsp.workspace.toggle_special(\"\")",

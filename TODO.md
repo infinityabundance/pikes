@@ -3710,7 +3710,7 @@ claim without evidence. Keep classifications honest and the authority razor-thin
   `input:kb_layout` and `input:kb_variant`, both implemented (Q23/Q24);
   unknown input option names remain rejected. **D259 exhaustive dynamic census
   and dispatch closure:** the independent inventory now has **107 consumer
-  contracts** (`Q01`..`Q107`): **61 Implemented / 13 Partial / 33 Missing**
+  contracts** (`Q01`..`Q107`): **63 Implemented / 16 Partial / 28 Missing**
   (3 also Environment blocked), 0 Verified parity. D269 implemented pinned
   `hl.dsp.layout("togglesplit")` (Q87) and
   `hl.dsp.window.swap({ direction = "l|r|u|d" })` (Q88) via bounded
@@ -3739,8 +3739,16 @@ claim without evidence. Keep classifications honest and the authority razor-thin
   `hyprsunset` companion lines with the census gate **on by default**:
   `rows=107 citations=188 content_matches=107 citation_matches=188
   evidence_symbols=46 dynamic_lines=65 companion_lines=21 uncovered_dynamic=0
-  uncovered_companion=0 pinned_quickshell=0.3.2 verdict=PASS`. Q19 `binds`
-  and the 33 Missing / 13 Partial contracts remain open.
+  uncovered_companion=0 pinned_quickshell=0.3.2 verdict=PASS`. **D270
+  keybinding-replay closure:** Q98 `o.workspaces.move_window` and Q101
+  `hl.dsp.focus` m+1/m-1/previous_per_monitor are now Implemented via existing
+  `WmCommand::MoveToWorkspace`/`SwitchWorkspaceRelative`/`SwitchWorkspacePrevious`
+  (`omarchy-move-window`, new bounded `omarchy-workspace-relative` and
+  `omarchy-workspace-previous`); Q99/Q100/Q102 are Partial: the exact pinned
+  `l|r|u|d` and monitor `+1|-1` forms map to truthful single-output ok no-ops,
+  while multi-output semantics remain unmodelled. Inventory now
+  **63 Implemented / 16 Partial / 28 Missing**, 0 Verified parity. Q19 `binds`
+  and the remaining 28 Missing / 16 Partial contracts remain open.
 - [ ] **Full-resolution real applications and capture.** Prove at 1440p, 4K and
   5K with real full-screen GTK, Qt, Chromium, wallpaper layer surfaces and
   multiple tiled/overlapping windows, plus capture, resizing, renderer recovery

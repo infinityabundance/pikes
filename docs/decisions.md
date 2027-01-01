@@ -21324,3 +21324,40 @@ Omarchy edit, no diagnose schema change (`field_count=76`), no minification.
 - **Reverse if:** live differential shows Hyprland's `layout togglesplit` or
   `swapwindow` semantics differ from the tested Pikes tree model; adapter
   budget growth requires measured consolidation before further mappings.
+
+## D270 — Pinned keybinding-replay workspace and monitor dispatch closure
+
+- **Decision.** Close the pinned Omarchy keybinding-menu replay expressions in
+  `src/compat_adapter/hypr_ipc.rs::parse_dispatch`:
+  `o.workspaces.move_window(<slot>[, false])` (Q98) maps to the existing
+  `omarchy-move-window <focused> <slot> follow|nofollow` (no focused window is a
+  truthful ok no-op matching the pinned Lua callback's early return);
+  `hl.dsp.focus({ workspace = "m+1"|"m-1" })` and `previous_per_monitor` (Q101)
+  map to new bounded authority control commands `omarchy-workspace-relative
+  +|-N` and `omarchy-workspace-previous` reusing existing
+  `WmCommand::SwitchWorkspaceRelative`/`SwitchWorkspacePrevious`. The exact
+  pinned single-output identity cases `hl.dsp.focus({ monitor = "+1"|"-1" })`
+  (Q102), `o.workspaces.move_to_monitor("l|r|u|d")` (Q99) and
+  `o.workspaces.move_window_to_monitor("l|r|u|d")` (Q100) map to documented ok
+  no-ops matching pinned `hl.get_monitor(direction)` early return on one
+  output; multi-output semantics remain unmodelled and those rows stay Partial.
+  `o.workspaces.*` parsing is one shared branch with a `finish_call` helper;
+  duplicated shim response checking in `src/bin/pikes-compat-hypr.rs` was
+  consolidated (`shim_checked`/`shim_eval_ok`/`shim_reject`) to stay inside the
+  adapter SLOC ceiling without behaviour change.
+- **Alternatives.** Mapping Q99/Q100/Q102 to Implemented (rejected: multi-output
+  behaviour is not modelled); accepting `, true` in `move_window` (rejected: the
+  pinned expression generator emits only `, false`); adding new authority WM
+  commands (rejected: existing switch/move primitives already cover the
+  semantics).
+- **Acceptance.** Adapter unit mapping/rejection tables; `tests/hypr_ipc_adapter.rs`
+  end-to-end move/follow/nofollow, relative/previous switch and single-output
+  identity dispatch; `tests/omarchy_commands.rs` bounded control command/effect/
+  error coverage and no-WM/locked refusal; `ipc_consumer_audit.sh` PASS
+  (`rows=107 citations=188 ... verdict=PASS`); full `./lab/run test`
+  1,032/0/61; budget PASS: authority 52,281/52,400, adapter Rust
+  13,442/13,450, deployment 72,625/72,800.
+- **Reverse if:** pinned keybinding replay forms are rejected or accept
+  unverified forms; relative/previous switching diverges from the existing
+  asserted `SwitchWorkspaceRelative`/`SwitchWorkspacePrevious` reducer
+  semantics; adapter SLOC exceeds its ceiling.

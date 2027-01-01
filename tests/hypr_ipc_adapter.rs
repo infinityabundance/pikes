@@ -826,7 +826,7 @@ fn hypr_ipc_serves_state_dispatch_events_and_refusals() {
     let oversized = "a".repeat(4097);
     assert_eq!(adapter.request(&oversized, false), "invalid request");
     let rejected_dispatch = [
-        "hl.dsp.focus({ workspace = \"m+1\" })".to_string(),
+        "hl.dsp.focus({ workspace = \"m+2\" })".to_string(),
         "hl.dsp.focus({ workspace = \"special:scratchpad\" })".to_string(),
         "hl.dsp.focus({ workspace = \"0\" })".to_string(),
         "hl.dsp.focus({ workspace = \"11\" })".to_string(),
@@ -5872,6 +5872,91 @@ fn hypr_ipc_plain_queries_plugin_locked_and_extended_dispatch() {
         "legacy focuswindow",
     );
 
+    adapter.kill();
+    sess.quit();
+}
+
+#[test]
+fn hypr_ipc_workspace_move_relative_and_single_output_replay() {
+    let mut sess = SessionProc::launch_wm(1000, 3000, None);
+    sess.wait_epoch_running(1, T);
+    let xdg = create_private_xdg(&sess);
+    let signature = format!("hypr-q98-{}", std::process::id());
+    let mut adapter = AdapterProc::spawn(&sess, &xdg, &signature);
+
+    let mut alpha = WmFixtureClient::connect(&sess.socket_path, true).expect("connect alpha");
+    alpha.set_title("alpha-title");
+    alpha.set_app_id("pikes.alpha");
+    alpha
+        .commit_solid(COL_A, 320, 240, T)
+        .expect("commit alpha");
+    let (_, wins) = wait_authority(
+        &sess,
+        |_, windows| windows.len() == 1 && windows[0].visible,
+        "one mapped window",
+    );
+    let id_a = wins[0].id;
+    assert!(id_a > 0);
+
+    assert_eq!(adapter.dispatch("o.workspaces.move_window(2)"), "ok");
+    wait_workspace(&sess, "2", "move_window follow switches workspace 2");
+    wait_authority(
+        &sess,
+        |map, windows| {
+            map.get("workspace").is_some_and(|value| value == "2")
+                && windows
+                    .iter()
+                    .any(|window| window.id == id_a && window.workspace == 2 && window.visible)
+        },
+        "window moved following to workspace 2",
+    );
+    assert_eq!(adapter.dispatch("o.workspaces.move_window(1, false)"), "ok");
+    wait_authority(
+        &sess,
+        |map, windows| {
+            map.get("workspace").is_some_and(|value| value == "2")
+                && windows
+                    .iter()
+                    .any(|window| window.id == id_a && window.workspace == 1 && !window.visible)
+        },
+        "window moved silently to workspace 1",
+    );
+
+    assert_eq!(
+        adapter.dispatch("hl.dsp.focus({ workspace = \"m-1\" })"),
+        "ok"
+    );
+    wait_workspace(&sess, "1", "m-1 switches to workspace 1");
+    assert_eq!(
+        adapter.dispatch("hl.dsp.focus({ workspace = \"m+1\" })"),
+        "ok"
+    );
+    wait_workspace(&sess, "2", "m+1 switches to workspace 2");
+    assert_eq!(
+        adapter.dispatch("hl.dsp.focus({ workspace = \"previous_per_monitor\" })"),
+        "ok"
+    );
+    wait_workspace(&sess, "1", "previous_per_monitor returns to workspace 1");
+
+    for expression in [
+        "hl.dsp.focus({ monitor = \"+1\" })",
+        "hl.dsp.focus({ monitor = \"-1\" })",
+        "o.workspaces.move_to_monitor(\"l\")",
+        "o.workspaces.move_to_monitor(\"r\")",
+        "o.workspaces.move_to_monitor(\"u\")",
+        "o.workspaces.move_to_monitor(\"d\")",
+        "o.workspaces.move_window_to_monitor(\"l\")",
+        "o.workspaces.move_window_to_monitor(\"r\")",
+        "o.workspaces.move_window_to_monitor(\"u\")",
+        "o.workspaces.move_window_to_monitor(\"d\")",
+    ] {
+        assert_eq!(
+            adapter.dispatch(expression),
+            "ok",
+            "single-output identity dispatch {expression:?}"
+        );
+    }
+    wait_workspace(&sess, "1", "single-output identity leaves workspace 1");
     adapter.kill();
     sess.quit();
 }

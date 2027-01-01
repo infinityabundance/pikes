@@ -970,6 +970,78 @@ fn omarchy_window_opaque_toggle_reports_effective_state_and_is_bounded() {
 }
 
 #[test]
+fn omarchy_workspace_relative_and_previous_commands_are_bounded() {
+    let sess = SessionProc::launch_wm(1000, 3000, None);
+    sess.wait_epoch_running(1, T);
+    ctl_ok(&sess, "omarchy-workspace 2");
+    wait_workspace(&sess, "2", "workspace 2");
+    assert_eq!(
+        ctl_ok(&sess, "omarchy-workspace-previous").trim_end(),
+        "ok wm-workspace-previous"
+    );
+    wait_workspace(&sess, "1", "previous returns workspace 1");
+    assert_eq!(
+        ctl_ok(&sess, "omarchy-workspace-relative +1").trim_end(),
+        "ok wm-workspace-relative +1"
+    );
+    wait_workspace(&sess, "2", "relative +1 moves workspace 2");
+    assert_eq!(
+        ctl_ok(&sess, "omarchy-workspace-relative -1").trim_end(),
+        "ok wm-workspace-relative -1"
+    );
+    wait_workspace(&sess, "1", "relative -1 returns workspace 1");
+    assert_eq!(
+        ctl_ok(&sess, "omarchy-workspace-relative 1").trim_end(),
+        "ok wm-workspace-relative +1"
+    );
+    wait_workspace(&sess, "2", "bare relative 1 accepted");
+    let baseline_state = sess.ctl("omarchy-state");
+    let baseline_workspace = sess.status()["workspace"].clone();
+    for (command, expected) in [
+        (
+            "omarchy-workspace-relative",
+            "err usage: omarchy-workspace-relative +|-N",
+        ),
+        (
+            "omarchy-workspace-relative +1 extra",
+            "err usage: omarchy-workspace-relative +|-N",
+        ),
+        (
+            "omarchy-workspace-relative 0",
+            "err invalid workspace delta",
+        ),
+        (
+            "omarchy-workspace-relative +0",
+            "err invalid workspace delta",
+        ),
+        (
+            "omarchy-workspace-relative +10",
+            "err invalid workspace delta",
+        ),
+        (
+            "omarchy-workspace-relative m+1",
+            "err invalid workspace delta",
+        ),
+        (
+            "omarchy-workspace-relative ++1",
+            "err invalid workspace delta",
+        ),
+        (
+            "omarchy-workspace-relative -",
+            "err invalid workspace delta",
+        ),
+        (
+            "omarchy-workspace-previous extra",
+            "err usage: omarchy-workspace-previous",
+        ),
+    ] {
+        assert_eq!(sess.ctl(command).trim_end(), expected, "ctl {command:?}");
+    }
+    assert_eq!(sess.ctl("omarchy-state"), baseline_state);
+    assert_eq!(sess.status()["workspace"], baseline_workspace);
+}
+
+#[test]
 fn omarchy_window_commands_fail_closed_without_wm() {
     let sess = SessionProc::launch(1000, 3000, None);
     sess.wait_epoch_running(1, T);
@@ -979,6 +1051,8 @@ fn omarchy_window_commands_fail_closed_without_wm() {
     for command in [
         "omarchy-focus-window 1",
         "omarchy-focus-direction right",
+        "omarchy-workspace-relative +1",
+        "omarchy-workspace-previous",
         "omarchy-move-window 1 2 follow",
         "omarchy-tag-window 1 +omarchy-minimized-from-1",
         "omarchy-close-window 1",
@@ -1035,6 +1109,8 @@ fn omarchy_window_commands_reject_while_locked() {
     for command in [
         format!("omarchy-focus-window {id}"),
         "omarchy-focus-direction right".to_string(),
+        "omarchy-workspace-relative +1".to_string(),
+        "omarchy-workspace-previous".to_string(),
         format!("omarchy-move-window {id} 2 follow"),
         format!("omarchy-tag-window {id} +omarchy-minimized-from-1"),
         format!("omarchy-close-window {id}"),

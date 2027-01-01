@@ -20085,3 +20085,22 @@ no host devices, no Python). Artifacts are fresh under `lab/artifacts/`.
 - **Non-claims.** No live differential observation of `togglesplit` or
   `swapwindow` against the pinned Hyprland oracle; inventory remains
   61 Implemented / 13 Partial / 33 Missing with 0 Verified parity.
+
+## D270 — Pinned keybinding-replay workspace and monitor dispatch closure
+
+- **Validation actually run.** Subagent change independently reviewed and
+  re-verified: `./lab/run fmt` exit 0; lab shell focused targets
+  `pikes-compat-hypr` 33/0, `hypr_ipc_adapter` 35/0, `omarchy_commands` 12/0,
+  `wm` 31/0 and `sh /pikes/lab/ipc_consumer_audit.sh`: `rows=107
+  citations=188 content_matches=107 citation_matches=188 evidence_symbols=46
+  uncovered_dynamic=0 uncovered_companion=0 pinned_quickshell=0.3.2
+  verdict=PASS`; full `./lab/run test` PASS (`test-1798808625`, 66 s,
+  peak 539,017,216 B, oom_kill 0) 1,032/0/61; `./lab/run budget` PASS:
+  authority 52,281/52,400, adapter Rust 13,442/13,450, lua shim 2,201/2,250,
+  renderer 2,397/2,400, deployment 72,625/72,800, `budget_verdict=PASS`
+  (`budget-1798808693`).
+- **Non-claims.** No live differential observation against the pinned Hyprland
+  oracle; Q99/Q100/Q102 remain Partial (single-output identity only); full
+  clippy still reports pre-existing unrelated `unusual_byte_groupings` errors
+  in `src/session/adapter_ipc.rs` test literals (changed targets clippy-clean);
+  inventory now 63 Implemented / 16 Partial / 28 Missing, 0 Verified parity.
