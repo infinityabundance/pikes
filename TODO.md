@@ -4193,9 +4193,12 @@ claim without evidence. Keep classifications honest and the authority razor-thin
   fit an arbitrary ceiling, and never knowingly weaken correctness. Keep
   Hyprland syntax, Lua, policy and presentation outside the authority.
 
-## D267 — Authority budget at exact ceiling (follow-up)
+## D267 — Authority budget at exact ceiling (resolved by D268)
 
-- [ ] Measured authority consolidation is required before any further
+- [x] Measured authority consolidation is required before any further
   authority-side feature (protocol globals, commands, rendering gates):
   `budget_source_total_sloc=52400/52400`. Consolidate duplicated behavior and
   re-measure; do not revise ceilings or compress code.
+  **D268 resolved:** `session/control.rs` consolidation reduced authority SLOC
+  to 52,227/52,400 (173 lines headroom) with full suite 1,028/0/61 and budget
+  PASS; no ceilings revised.

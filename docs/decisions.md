@@ -21272,3 +21272,25 @@ Omarchy edit, no diagnose schema change (`field_count=76`), no minification.
 - **Reverse if:** live differential shows Hyprland group move semantics or
   direction meaning differ from Pikes' tested group model; authority growth
   beyond this point requires measured consolidation before new authority code.
+
+## D268 — Measured authority consolidation (`session/control.rs`)
+
+- **Decision.** Consolidate `src/session/control.rs` without changing any
+  accepted command syntax, reply string, validation order or guard semantics:
+  private `dispatch_control` Result wrapper with `From<&'static str>/From<String>`
+  reply conversions, `exact_args::<N>` for exact positional arguments,
+  `parse_window_id`/`parse_workspace`, `wm_control_ready` returning
+  `Result<(), ControlDispatch>` using the existing `control_locked()` predicate,
+  and shared `ready_wm_window`/`float_wm_window` helpers for the repeated
+  WM-ready → window-resolution → float/fullscreen checks. Optional-argument
+  commands keep their original token shapes. Recovers authority budget headroom
+  by eliminating duplication rather than revising ceilings or compressing code.
+- **Alternatives.** Revising the 52,400 authority ceiling (rejected); leaving
+  the authority at 52,400/52,400 so no further protocol/renderer feature could
+  be added (rejected).
+- **Acceptance.** `omarchy_commands` 11/0, `wm` 30/0, `hypr_ipc_adapter` 34/0;
+  full `./lab/run test` 1,028/0/61 (`test-1798807021`); budget PASS with
+  `budget_source_total_sloc=52227/52400`, deployment 72,574/72,800, adapter
+  13,445/13,450.
+- **Reverse if:** any control command accepts/rejects different argument counts,
+  returns a different reply string, or changes validation/guard ordering.

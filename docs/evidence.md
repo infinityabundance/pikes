@@ -20057,3 +20057,14 @@ no host devices, no Python). Artifacts are fresh under `lab/artifacts/`.
 - **Non-claims.** No live differential group-move observation; authority is at
   its exact SLOC ceiling, so further authority features require measured
   consolidation first.
+
+## D268 — Measured authority consolidation (`session/control.rs`)
+
+- **Validation actually run.** Subagent consolidation independently reviewed;
+  full `./lab/run test` PASS (`test-1798807021`, 67 s, peak 537,763,840 B,
+  oom_kill 0) 1,028/0/61; `./lab/run budget` PASS:
+  `budget_source_total_sloc=52227/52400` (was 52,400),
+  `budget_deployment_sloc=72574/72800`, `budget_adapter_rust_sloc=13445/13450`,
+  `budget_verdict=PASS`.
+- **Non-claims.** No behavior change intended or claimed; 173 authority SLOC of
+  headroom created for protocol/renderer work, not yet spent.

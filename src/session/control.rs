@@ -24,20 +24,78 @@ pub(super) enum ControlDispatch {
     },
 }
 
+impl From<&'static str> for ControlDispatch {
+    fn from(reply: &'static str) -> Self {
+        Self::Reply(reply.to_string())
+    }
+}
+
+impl From<String> for ControlDispatch {
+    fn from(reply: String) -> Self {
+        Self::Reply(reply)
+    }
+}
+
+/// Exact positional arguments for a control command: `N` required tokens with
+/// no trailing tokens. Missing or extra arguments return `None` so callers
+/// keep their existing usage-error ordering.
+fn exact_args<'a, const N: usize>(
+    parts: &mut std::str::SplitWhitespace<'a>,
+) -> Option<[&'a str; N]> {
+    let mut args = [""; N];
+    for arg in &mut args {
+        *arg = parts.next()?;
+    }
+    if parts.next().is_some() {
+        return None;
+    }
+    Some(args)
+}
+
+fn parse_window_id(value: &str) -> Result<u64, ControlDispatch> {
+    value
+        .parse::<u64>()
+        .map_err(|_| "err invalid window id\n".into())
+}
+
+fn parse_workspace(value: &str) -> Result<usize, ControlDispatch> {
+    let Ok(workspace) = value.parse::<usize>() else {
+        return Err("err invalid workspace\n".into());
+    };
+    if workspace == 0 || workspace > WORKSPACE_COUNT {
+        return Err("err workspace out of range\n".into());
+    }
+    Ok(workspace)
+}
+
 impl SessionState {
-    fn wm_control_ready(&self) -> Option<&'static str> {
+    fn wm_control_ready(&self) -> Result<(), ControlDispatch> {
         if !self.config.wm_enabled {
-            return Some("err wm disabled\n");
+            return Err("err wm disabled\n".into());
         }
-        if self.core.lock_active() || self.lock_phase != SessionLockPhase::Unlocked {
-            return Some("err locked\n");
+        if self.control_locked() {
+            return Err("err locked\n".into());
         }
-        None
+        Ok(())
     }
 
     fn resolved_wm_window(&self, id: u64) -> Option<SurfaceKey> {
         self.resolve_window_id(id)
             .filter(|key| self.wm.contains(*key))
+    }
+
+    fn ready_wm_window(&self, id: u64) -> Result<SurfaceKey, ControlDispatch> {
+        self.wm_control_ready()?;
+        let Some(key) = self.resolved_wm_window(id) else {
+            return Err("err unknown window\n".into());
+        };
+        Ok(key)
+    }
+
+    fn float_wm_window(&self, id: u64) -> Result<SurfaceKey, ControlDispatch> {
+        let key = self.ready_wm_window(id)?;
+        self.require_float_window(key)?;
+        Ok(key)
     }
 
     fn wm_special_capacity_ok(&self, special: SpecialWorkspaceName) -> bool {
@@ -50,21 +108,12 @@ impl SessionState {
         mut parts: std::str::SplitWhitespace<'_>,
         usage: &'static str,
         command: impl FnOnce(SurfaceKey) -> WmCommand,
-    ) -> Result<u64, &'static str> {
-        let value = parts.next();
-        let extra = parts.next();
-        let (Some(value), None) = (value, extra) else {
-            return Err(usage);
+    ) -> Result<u64, ControlDispatch> {
+        let Some([value]) = exact_args::<1>(&mut parts) else {
+            return Err(usage.into());
         };
-        let Ok(id) = value.parse::<u64>() else {
-            return Err("err invalid window id\n");
-        };
-        if let Some(err) = self.wm_control_ready() {
-            return Err(err);
-        }
-        let Some(key) = self.resolved_wm_window(id) else {
-            return Err("err unknown window\n");
-        };
+        let id = parse_window_id(value)?;
+        let key = self.ready_wm_window(id)?;
         self.wm_handle_command(command(key));
         Ok(id)
     }
@@ -84,15 +133,26 @@ impl SessionState {
         command: &str,
         peer: Option<ControlPeer>,
     ) -> ControlDispatch {
+        match self.dispatch_control(command, peer) {
+            Ok(dispatch) => dispatch,
+            Err(dispatch) => dispatch,
+        }
+    }
+
+    fn dispatch_control(
+        &mut self,
+        command: &str,
+        peer: Option<ControlPeer>,
+    ) -> Result<ControlDispatch, ControlDispatch> {
         #[cfg(feature = "lab-hooks")]
         if let Some(response) = self.execute_hook_control(command, peer) {
-            return ControlDispatch::Reply(response);
+            return Ok(ControlDispatch::Reply(response));
         }
         if command == "control" {
-            return self.execute_control_request("", peer);
+            return Ok(self.execute_control_request("", peer));
         }
         if let Some(rest) = command.strip_prefix("control ") {
-            return self.execute_control_request(rest.trim(), peer);
+            return Ok(self.execute_control_request(rest.trim(), peer));
         }
         let mut parts = command.split_whitespace();
         let response = match parts.next() {
@@ -135,7 +195,7 @@ impl SessionState {
                     Err("usage") => "err exec usage\n".to_string(),
                     Err(_) => "err exec invalid\n".to_string(),
                 };
-                return ControlDispatch::Reply(response);
+                return Ok(response.into());
             }
             Some("session-env") => {
                 let tokens: Vec<&str> = parts.collect();
@@ -149,7 +209,7 @@ impl SessionState {
                     }
                     Err(_) => "err env invalid\n".to_string(),
                 };
-                return ControlDispatch::Reply(response);
+                return Ok(response.into());
             }
             Some("session-identity") => {
                 let tokens: Vec<&str> = parts.collect();
@@ -162,12 +222,12 @@ impl SessionState {
                     Err("invalid") => "err identity invalid\n".to_string(),
                     Err(_) => "err identity usage\n".to_string(),
                 };
-                return ControlDispatch::Reply(response);
+                return Ok(response.into());
             }
             Some("status") => {
                 #[cfg(feature = "lab-hooks")]
                 if !self.note_test_status_request() {
-                    return ControlDispatch::Reply(String::new());
+                    return Ok(ControlDispatch::Reply(String::new()));
                 }
                 let response = format!("ok\n{}end\n", self.status_text());
                 #[cfg(feature = "lab-hooks")]
@@ -189,13 +249,8 @@ impl SessionState {
                 }
             }
             Some("omarchy-watch") => {
-                let known = parts.next();
-                let timeout = parts.next();
-                let extra = parts.next();
-                let (Some(known), Some(timeout), None) = (known, timeout, extra) else {
-                    return ControlDispatch::Reply(
-                        "err usage: omarchy-watch GENERATION TIMEOUT_MS\n".to_string(),
-                    );
+                let Some([known, timeout]) = exact_args::<2>(&mut parts) else {
+                    return Err("err usage: omarchy-watch GENERATION TIMEOUT_MS\n".into());
                 };
                 let known_generation = if known.len() <= 20
                     && !known.is_empty()
@@ -217,30 +272,26 @@ impl SessionState {
                     (Some(known_generation), Some(timeout_ms))
                         if (50..=2000).contains(&timeout_ms) =>
                     {
-                        return ControlDispatch::WatchPending {
+                        return Ok(ControlDispatch::WatchPending {
                             known_generation,
                             timeout_ms,
-                        };
+                        });
                     }
-                    (None, _) => {
-                        return ControlDispatch::Reply("err invalid generation\n".to_string())
-                    }
-                    _ => return ControlDispatch::Reply("err invalid timeout\n".to_string()),
+                    (None, _) => return Err("err invalid generation\n".into()),
+                    _ => return Err("err invalid timeout\n".into()),
                 }
             }
             Some("omarchy-reload") => {
                 if parts.next().is_some() {
-                    return ControlDispatch::Reply("err usage: omarchy-reload\n".to_string());
+                    return Err("err usage: omarchy-reload\n".into());
                 }
-                if self.core.lock_active() || self.lock_phase != SessionLockPhase::Unlocked {
+                if self.control_locked() {
                     self.adapter.note_reload_rejected("locked");
-                    return ControlDispatch::Reply("err reload locked\n".to_string());
+                    return Err("err reload locked\n".into());
                 }
                 match self.adapter.begin_reload(std::time::Instant::now()) {
-                    Ok(token) => return ControlDispatch::ReloadPending(token),
-                    Err(reason) => {
-                        return ControlDispatch::Reply(format!("err reload {reason}\n"));
-                    }
+                    Ok(token) => return Ok(ControlDispatch::ReloadPending(token)),
+                    Err(reason) => return Err(format!("err reload {reason}\n").into()),
                 }
             }
             Some("omarchy-configerrors") => {
@@ -254,41 +305,24 @@ impl SessionState {
                 }
             }
             Some("omarchy-workspace") => {
-                let value = parts.next();
-                let extra = parts.next();
-                let (Some(value), None) = (value, extra) else {
-                    return ControlDispatch::Reply("err usage: omarchy-workspace N\n".to_string());
+                let Some([value]) = exact_args::<1>(&mut parts) else {
+                    return Err("err usage: omarchy-workspace N\n".into());
                 };
-                let Ok(workspace) = value.parse::<usize>() else {
-                    return ControlDispatch::Reply("err invalid workspace\n".to_string());
-                };
-                if workspace == 0 || workspace > WORKSPACE_COUNT {
-                    return ControlDispatch::Reply("err workspace out of range\n".to_string());
-                }
-                if let Some(err) = self.wm_control_ready() {
-                    return ControlDispatch::Reply(err.to_string());
-                }
+                let workspace = parse_workspace(value)?;
+                self.wm_control_ready()?;
                 self.wm_handle_command(WmCommand::SwitchWorkspace(workspace - 1));
                 format!("ok wm-workspace {workspace}\n")
             }
             Some("omarchy-focus") => {
-                let direction = parts.next();
-                let extra = parts.next();
-                let (Some(direction), None) = (direction, extra) else {
-                    return ControlDispatch::Reply(
-                        "err usage: omarchy-focus next|prev\n".to_string(),
-                    );
+                let Some([direction]) = exact_args::<1>(&mut parts) else {
+                    return Err("err usage: omarchy-focus next|prev\n".into());
                 };
                 let command = match direction {
                     "next" => WmCommand::FocusNext,
                     "prev" => WmCommand::FocusPrev,
-                    _ => {
-                        return ControlDispatch::Reply("err invalid focus direction\n".to_string())
-                    }
+                    _ => return Err("err invalid focus direction\n".into()),
                 };
-                if let Some(err) = self.wm_control_ready() {
-                    return ControlDispatch::Reply(err.to_string());
-                }
+                self.wm_control_ready()?;
                 self.wm_handle_command(command);
                 format!("ok wm-focus {direction}\n")
             }
@@ -301,68 +335,48 @@ impl SessionState {
                     (Some("move-out"), None, None) => WmCommand::GroupMoveOut,
                     (Some("move-into"), Some(raw), None) => {
                         let Some(direction) = Direction::from_label(raw) else {
-                            return ControlDispatch::Reply("err invalid group\n".to_string());
+                            return Err("err invalid group\n".into());
                         };
                         WmCommand::MoveIntoGroup(direction)
                     }
                     (Some("active"), Some(raw), None) => match raw.parse::<usize>() {
                         Ok(index @ 1..=MAX_GROUP_MEMBERS) => WmCommand::GroupActive(index - 1),
-                        _ => return ControlDispatch::Reply("err invalid group\n".to_string()),
+                        _ => return Err("err invalid group\n".into()),
                     },
-                    _ => return ControlDispatch::Reply("err invalid group\n".to_string()),
+                    _ => return Err("err invalid group\n".into()),
                 };
-                if let Some(err) = self.wm_control_ready() {
-                    return ControlDispatch::Reply(err.to_string());
-                }
+                self.wm_control_ready()?;
                 self.wm_handle_command(command);
                 "ok wm-group\n".to_string()
             }
-            Some("omarchy-focus-window") => match self.dispatch_window_command(
-                parts,
-                "err usage: omarchy-focus-window WINDOW_ID\n",
-                WmCommand::FocusWindow,
-            ) {
-                Ok(id) => format!("ok wm-focus-window {id}\n"),
-                Err(err) => return ControlDispatch::Reply(err.to_string()),
-            },
+            Some("omarchy-focus-window") => {
+                let id = self.dispatch_window_command(
+                    parts,
+                    "err usage: omarchy-focus-window WINDOW_ID\n",
+                    WmCommand::FocusWindow,
+                )?;
+                format!("ok wm-focus-window {id}\n")
+            }
             Some("omarchy-focus-direction") => {
-                let direction = parts.next();
-                let extra = parts.next();
-                let (Some(label), None) = (direction, extra) else {
-                    return ControlDispatch::Reply(
-                        "err usage: omarchy-focus-direction left|right|up|down\n".to_string(),
-                    );
+                let Some([label]) = exact_args::<1>(&mut parts) else {
+                    return Err("err usage: omarchy-focus-direction left|right|up|down\n".into());
                 };
                 let Some(direction) = Direction::from_label(label) else {
-                    return ControlDispatch::Reply("err invalid focus direction\n".to_string());
+                    return Err("err invalid focus direction\n".into());
                 };
-                if let Some(err) = self.wm_control_ready() {
-                    return ControlDispatch::Reply(err.to_string());
-                }
+                self.wm_control_ready()?;
                 self.wm_handle_command(WmCommand::FocusDirection(direction));
                 format!("ok wm-focus-direction {}\n", direction.label())
             }
             Some("omarchy-workspace-layout") => {
-                let workspace = parts.next();
-                let layout = parts.next();
-                let extra = parts.next();
-                let (Some(workspace), Some(layout), None) = (workspace, layout, extra) else {
-                    return ControlDispatch::Reply(
-                        "err usage: omarchy-workspace-layout N dwindle|scrolling\n".to_string(),
-                    );
+                let Some([workspace, layout]) = exact_args::<2>(&mut parts) else {
+                    return Err("err usage: omarchy-workspace-layout N dwindle|scrolling\n".into());
                 };
-                let Ok(workspace) = workspace.parse::<usize>() else {
-                    return ControlDispatch::Reply("err invalid workspace\n".to_string());
-                };
-                if workspace == 0 || workspace > WORKSPACE_COUNT {
-                    return ControlDispatch::Reply("err workspace out of range\n".to_string());
-                }
+                let workspace = parse_workspace(workspace)?;
                 let Some(layout) = WorkspaceLayout::from_label(layout) else {
-                    return ControlDispatch::Reply("err invalid layout\n".to_string());
+                    return Err("err invalid layout\n".into());
                 };
-                if let Some(err) = self.wm_control_ready() {
-                    return ControlDispatch::Reply(err.to_string());
-                }
+                self.wm_control_ready()?;
                 self.wm_handle_command(WmCommand::SetWorkspaceLayout {
                     workspace: workspace - 1,
                     layout,
@@ -370,19 +384,13 @@ impl SessionState {
                 format!("ok wm-workspace-layout {workspace} {}\n", layout.label())
             }
             Some("omarchy-default-layout") => {
-                let layout = parts.next();
-                let extra = parts.next();
-                let (Some(layout), None) = (layout, extra) else {
-                    return ControlDispatch::Reply(
-                        "err usage: omarchy-default-layout dwindle|scrolling\n".to_string(),
-                    );
+                let Some([layout]) = exact_args::<1>(&mut parts) else {
+                    return Err("err usage: omarchy-default-layout dwindle|scrolling\n".into());
                 };
                 let Some(layout) = WorkspaceLayout::from_label(layout) else {
-                    return ControlDispatch::Reply("err invalid layout\n".to_string());
+                    return Err("err invalid layout\n".into());
                 };
-                if let Some(err) = self.wm_control_ready() {
-                    return ControlDispatch::Reply(err.to_string());
-                }
+                self.wm_control_ready()?;
                 self.wm_handle_command(WmCommand::SetDefaultLayout(layout));
                 format!("ok wm-default-layout {}\n", layout.label())
             }
@@ -392,51 +400,33 @@ impl SessionState {
                 let mode = parts.next();
                 let extra = parts.next();
                 let (Some(id), Some(workspace), None) = (id, workspace, extra) else {
-                    return ControlDispatch::Reply(
+                    return Err(
                         "err usage: omarchy-move-window WINDOW_ID WORKSPACE [follow|nofollow]\n"
-                            .to_string(),
+                            .into(),
                     );
                 };
-                let Ok(id) = id.parse::<u64>() else {
-                    return ControlDispatch::Reply("err invalid window id\n".to_string());
-                };
+                let id = parse_window_id(id)?;
                 let special = workspace.strip_prefix("special:");
                 let normal = if special.is_none() {
-                    let Ok(parsed) = workspace.parse::<usize>() else {
-                        return ControlDispatch::Reply("err invalid workspace\n".to_string());
-                    };
-                    if parsed == 0 || parsed > WORKSPACE_COUNT {
-                        return ControlDispatch::Reply("err workspace out of range\n".to_string());
-                    }
-                    Some(parsed - 1)
+                    Some(parse_workspace(workspace)? - 1)
                 } else {
                     None
                 };
                 let special = match special {
-                    Some(raw) => match SpecialWorkspaceName::parse(raw) {
-                        Some(name) => Some(name),
-                        None => {
-                            return ControlDispatch::Reply("err invalid workspace\n".to_string())
-                        }
-                    },
+                    Some(raw) => {
+                        Some(SpecialWorkspaceName::parse(raw).ok_or("err invalid workspace\n")?)
+                    }
                     None => None,
                 };
                 let follow = match mode {
                     None | Some("follow") => true,
                     Some("nofollow") => false,
-                    Some(_) => {
-                        return ControlDispatch::Reply("err invalid follow mode\n".to_string())
-                    }
+                    Some(_) => return Err("err invalid follow mode\n".into()),
                 };
-                if let Some(err) = self.wm_control_ready() {
-                    return ControlDispatch::Reply(err.to_string());
-                }
-                let Some(key) = self.resolved_wm_window(id) else {
-                    return ControlDispatch::Reply("err unknown window\n".to_string());
-                };
+                let key = self.ready_wm_window(id)?;
                 if let Some(target) = special {
                     if !self.wm_special_capacity_ok(target) {
-                        return ControlDispatch::Reply("err special workspace limit\n".to_string());
+                        return Err("err special workspace limit\n".into());
                     }
                 }
                 let command = match (normal, special) {
@@ -459,37 +449,25 @@ impl SessionState {
                 )
             }
             Some("omarchy-tag-window") => {
-                let id = parts.next();
-                let tag_arg = parts.next();
-                let extra = parts.next();
-                let (Some(id), Some(tag_arg), None) = (id, tag_arg, extra) else {
-                    return ControlDispatch::Reply(
-                        "err usage: omarchy-tag-window WINDOW_ID +|-NAME\n".to_string(),
-                    );
+                let Some([id, tag_arg]) = exact_args::<2>(&mut parts) else {
+                    return Err("err usage: omarchy-tag-window WINDOW_ID +|-NAME\n".into());
                 };
-                let Ok(id) = id.parse::<u64>() else {
-                    return ControlDispatch::Reply("err invalid window id\n".to_string());
-                };
+                let id = parse_window_id(id)?;
                 let (add, name) = match tag_arg.as_bytes().first() {
                     Some(b'+') => (true, &tag_arg[1..]),
                     Some(b'-') => (false, &tag_arg[1..]),
-                    _ => return ControlDispatch::Reply("err invalid window tag\n".to_string()),
+                    _ => return Err("err invalid window tag\n".into()),
                 };
                 if !valid_window_tag(name) {
-                    return ControlDispatch::Reply("err invalid window tag\n".to_string());
+                    return Err("err invalid window tag\n".into());
                 }
-                if let Some(err) = self.wm_control_ready() {
-                    return ControlDispatch::Reply(err.to_string());
-                }
-                let Some(key) = self.resolved_wm_window(id) else {
-                    return ControlDispatch::Reply("err unknown window\n".to_string());
-                };
+                let key = self.ready_wm_window(id)?;
                 let check = match &self.pending_target {
                     Some(pending) => pending.wm.validate_window_tag(key, add, name),
                     None => self.wm.validate_window_tag(key, add, name),
                 };
                 if let Err(err) = check {
-                    return ControlDispatch::Reply(format!("err {err}\n"));
+                    return Err(format!("err {err}\n").into());
                 }
                 self.wm_handle_command(WmCommand::TagWindow {
                     window: Some(key),
@@ -502,30 +480,19 @@ impl SessionState {
                 )
             }
             Some("omarchy-set-window-opaque") => {
-                let id = parts.next();
-                let action = parts.next();
-                let extra = parts.next();
-                let (Some(id), Some(action), None) = (id, action, extra) else {
-                    return ControlDispatch::Reply(
-                        "err usage: omarchy-set-window-opaque WINDOW_ID true|false|toggle\n"
-                            .to_string(),
+                let Some([id, action]) = exact_args::<2>(&mut parts) else {
+                    return Err(
+                        "err usage: omarchy-set-window-opaque WINDOW_ID true|false|toggle\n".into(),
                     );
                 };
-                let Ok(id) = id.parse::<u64>() else {
-                    return ControlDispatch::Reply("err invalid window id\n".to_string());
-                };
+                let id = parse_window_id(id)?;
                 let opaque = match action {
                     "true" => Some(true),
                     "false" => Some(false),
                     "toggle" => None,
-                    _ => return ControlDispatch::Reply("err invalid opaque action\n".to_string()),
+                    _ => return Err("err invalid opaque action\n".into()),
                 };
-                if let Some(err) = self.wm_control_ready() {
-                    return ControlDispatch::Reply(err.to_string());
-                }
-                let Some(key) = self.resolved_wm_window(id) else {
-                    return ControlDispatch::Reply("err unknown window\n".to_string());
-                };
+                let key = self.ready_wm_window(id)?;
                 let desired = opaque.unwrap_or(!self.wm.window_opaque(key));
                 self.wm_handle_command(WmCommand::SetWindowOpaque {
                     window: Some(key),
@@ -537,76 +504,58 @@ impl SessionState {
                 )
             }
             Some("omarchy-toggle-special") => {
-                let name = parts.next();
-                let extra = parts.next();
-                let (Some(name), None) = (name, extra) else {
-                    return ControlDispatch::Reply(
-                        "err usage: omarchy-toggle-special NAME\n".to_string(),
-                    );
+                let Some([name]) = exact_args::<1>(&mut parts) else {
+                    return Err("err usage: omarchy-toggle-special NAME\n".into());
                 };
                 let Some(special) = SpecialWorkspaceName::parse(name) else {
-                    return ControlDispatch::Reply("err invalid special workspace\n".to_string());
+                    return Err("err invalid special workspace\n".into());
                 };
-                if let Some(err) = self.wm_control_ready() {
-                    return ControlDispatch::Reply(err.to_string());
-                }
+                self.wm_control_ready()?;
                 if !self.wm_special_capacity_ok(special) {
-                    return ControlDispatch::Reply("err special workspace limit\n".to_string());
+                    return Err("err special workspace limit\n".into());
                 }
                 self.wm_handle_command(WmCommand::ToggleSpecial(special));
                 format!("ok wm-toggle-special {}\n", special.as_str())
             }
-            Some("omarchy-close-window") => match self.dispatch_window_command(
-                parts,
-                "err usage: omarchy-close-window WINDOW_ID\n",
-                |key| WmCommand::Close(Some(key)),
-            ) {
-                Ok(id) => format!("ok wm-close-window {id}\n"),
-                Err(err) => return ControlDispatch::Reply(err.to_string()),
-            },
-            Some("omarchy-toggle-float") => match self.dispatch_window_command(
-                parts,
-                "err usage: omarchy-toggle-float WINDOW_ID\n",
-                |key| WmCommand::ToggleFloat(Some(key)),
-            ) {
-                Ok(id) => format!("ok wm-toggle-float {id}\n"),
-                Err(err) => return ControlDispatch::Reply(err.to_string()),
-            },
-            Some("omarchy-toggle-fullscreen") => match self.dispatch_window_command(
-                parts,
-                "err usage: omarchy-toggle-fullscreen WINDOW_ID\n",
-                |key| WmCommand::ToggleFullscreen(Some(key)),
-            ) {
-                Ok(id) => format!("ok wm-toggle-fullscreen {id}\n"),
-                Err(err) => return ControlDispatch::Reply(err.to_string()),
-            },
+            Some("omarchy-close-window") => {
+                let id = self.dispatch_window_command(
+                    parts,
+                    "err usage: omarchy-close-window WINDOW_ID\n",
+                    |key| WmCommand::Close(Some(key)),
+                )?;
+                format!("ok wm-close-window {id}\n")
+            }
+            Some("omarchy-toggle-float") => {
+                let id = self.dispatch_window_command(
+                    parts,
+                    "err usage: omarchy-toggle-float WINDOW_ID\n",
+                    |key| WmCommand::ToggleFloat(Some(key)),
+                )?;
+                format!("ok wm-toggle-float {id}\n")
+            }
+            Some("omarchy-toggle-fullscreen") => {
+                let id = self.dispatch_window_command(
+                    parts,
+                    "err usage: omarchy-toggle-fullscreen WINDOW_ID\n",
+                    |key| WmCommand::ToggleFullscreen(Some(key)),
+                )?;
+                format!("ok wm-toggle-fullscreen {id}\n")
+            }
             Some("omarchy-set-fullscreen") => {
-                let id = parts.next();
-                let mode = parts.next();
-                let extra = parts.next();
-                let (Some(id), Some(mode), None) = (id, mode, extra) else {
-                    return ControlDispatch::Reply(
+                let Some([id, mode]) = exact_args::<2>(&mut parts) else {
+                    return Err(
                         "err usage: omarchy-set-fullscreen WINDOW_ID none|maximized|fullscreen\n"
-                            .to_string(),
+                            .into(),
                     );
                 };
-                let Ok(id) = id.parse::<u64>() else {
-                    return ControlDispatch::Reply("err invalid window id\n".to_string());
-                };
+                let id = parse_window_id(id)?;
                 let (mode, label) = match mode {
                     "none" => (FullscreenMode::None, "none"),
                     "maximized" => (FullscreenMode::Maximized, "maximized"),
                     "fullscreen" => (FullscreenMode::Fullscreen, "fullscreen"),
-                    _ => {
-                        return ControlDispatch::Reply("err invalid fullscreen mode\n".to_string())
-                    }
+                    _ => return Err("err invalid fullscreen mode\n".into()),
                 };
-                if let Some(err) = self.wm_control_ready() {
-                    return ControlDispatch::Reply(err.to_string());
-                }
-                let Some(key) = self.resolved_wm_window(id) else {
-                    return ControlDispatch::Reply("err unknown window\n".to_string());
-                };
+                let key = self.ready_wm_window(id)?;
                 self.wm_handle_command(WmCommand::SetFullscreenMode {
                     window: Some(key),
                     mode,
@@ -614,20 +563,14 @@ impl SessionState {
                 format!("ok wm-set-fullscreen {id} {label}\n")
             }
             Some("omarchy-adapter-action") => {
-                let action = parts.next();
-                let extra = parts.next();
-                let (Some(action), None) = (action, extra) else {
-                    return ControlDispatch::Reply(
-                        "err usage: omarchy-adapter-action universal_paste\n".to_string(),
-                    );
+                let Some([action]) = exact_args::<1>(&mut parts) else {
+                    return Err("err usage: omarchy-adapter-action universal_paste\n".into());
                 };
                 let action = match action {
                     "universal_paste" => AdapterAction::UniversalPaste,
-                    _ => return ControlDispatch::Reply("err invalid adapter action\n".to_string()),
+                    _ => return Err("err invalid adapter action\n".into()),
                 };
-                if let Some(err) = self.wm_control_ready() {
-                    return ControlDispatch::Reply(err.to_string());
-                }
+                self.wm_control_ready()?;
                 match self.adapter.dispatch_action(action) {
                     Ok(()) => format!("ok adapter-action {}\n", action.label()),
                     Err("action_unavailable") => "err adapter action unavailable\n".to_string(),
@@ -640,27 +583,16 @@ impl SessionState {
                 let action = parts.next();
                 let extra = parts.next();
                 let (Some(id), None) = (id, extra) else {
-                    return ControlDispatch::Reply(
-                        "err usage: omarchy-pin-window WINDOW_ID [toggle|on|off]\n".to_string(),
-                    );
+                    return Err("err usage: omarchy-pin-window WINDOW_ID [toggle|on|off]\n".into());
                 };
-                let Ok(id) = id.parse::<u64>() else {
-                    return ControlDispatch::Reply("err invalid window id\n".to_string());
-                };
+                let id = parse_window_id(id)?;
                 let action = match action {
                     None | Some("toggle") => "toggle",
                     Some("on") => "on",
                     Some("off") => "off",
-                    Some(_) => {
-                        return ControlDispatch::Reply("err invalid pin action\n".to_string())
-                    }
+                    Some(_) => return Err("err invalid pin action\n".into()),
                 };
-                if let Some(err) = self.wm_control_ready() {
-                    return ControlDispatch::Reply(err.to_string());
-                }
-                let Some(key) = self.resolved_wm_window(id) else {
-                    return ControlDispatch::Reply("err unknown window\n".to_string());
-                };
+                let key = self.ready_wm_window(id)?;
                 let current = self.wm.is_pinned(key);
                 let desired = match action {
                     "on" => true,
@@ -668,9 +600,7 @@ impl SessionState {
                     _ => !current,
                 };
                 if desired && !current {
-                    if let Err(err) = self.require_float_window(key) {
-                        return ControlDispatch::Reply(err.to_string());
-                    }
+                    self.require_float_window(key)?;
                 }
                 let pinned = match action {
                     "toggle" => None,
@@ -687,37 +617,21 @@ impl SessionState {
                 )
             }
             Some("omarchy-float-resize") => {
-                let id = parts.next();
-                let width = parts.next();
-                let height = parts.next();
-                let extra = parts.next();
-                let (Some(id), Some(width), Some(height), None) = (id, width, height, extra) else {
-                    return ControlDispatch::Reply(
-                        "err usage: omarchy-float-resize WINDOW_ID WIDTH HEIGHT\n".to_string(),
-                    );
+                let Some([id, width, height]) = exact_args::<3>(&mut parts) else {
+                    return Err("err usage: omarchy-float-resize WINDOW_ID WIDTH HEIGHT\n".into());
                 };
-                let Ok(id) = id.parse::<u64>() else {
-                    return ControlDispatch::Reply("err invalid window id\n".to_string());
-                };
+                let id = parse_window_id(id)?;
                 let (Ok(width), Ok(height)) = (width.parse::<u32>(), height.parse::<u32>()) else {
-                    return ControlDispatch::Reply("err invalid resize size\n".to_string());
+                    return Err("err invalid resize size\n".into());
                 };
                 if width == 0
                     || height == 0
                     || width > MAX_FLOAT_DIMENSION
                     || height > MAX_FLOAT_DIMENSION
                 {
-                    return ControlDispatch::Reply("err invalid resize size\n".to_string());
+                    return Err("err invalid resize size\n".into());
                 }
-                if let Some(err) = self.wm_control_ready() {
-                    return ControlDispatch::Reply(err.to_string());
-                }
-                let Some(key) = self.resolved_wm_window(id) else {
-                    return ControlDispatch::Reply("err unknown window\n".to_string());
-                };
-                if let Err(err) = self.require_float_window(key) {
-                    return ControlDispatch::Reply(err.to_string());
-                }
+                let key = self.float_wm_window(id)?;
                 self.wm_handle_command(WmCommand::SetFloatSize {
                     window: Some(key),
                     width,
@@ -726,35 +640,19 @@ impl SessionState {
                 format!("ok wm-float-resize {id} {width} {height}\n")
             }
             Some("omarchy-float-move") => {
-                let id = parts.next();
-                let x = parts.next();
-                let y = parts.next();
-                let extra = parts.next();
-                let (Some(id), Some(x), Some(y), None) = (id, x, y, extra) else {
-                    return ControlDispatch::Reply(
-                        "err usage: omarchy-float-move WINDOW_ID X Y\n".to_string(),
-                    );
+                let Some([id, x, y]) = exact_args::<3>(&mut parts) else {
+                    return Err("err usage: omarchy-float-move WINDOW_ID X Y\n".into());
                 };
-                let Ok(id) = id.parse::<u64>() else {
-                    return ControlDispatch::Reply("err invalid window id\n".to_string());
-                };
+                let id = parse_window_id(id)?;
                 let (Ok(x), Ok(y)) = (x.parse::<i32>(), y.parse::<i32>()) else {
-                    return ControlDispatch::Reply("err invalid move position\n".to_string());
+                    return Err("err invalid move position\n".into());
                 };
                 if x.unsigned_abs() > MAX_FLOAT_COORD as u32
                     || y.unsigned_abs() > MAX_FLOAT_COORD as u32
                 {
-                    return ControlDispatch::Reply("err invalid move position\n".to_string());
+                    return Err("err invalid move position\n".into());
                 }
-                if let Some(err) = self.wm_control_ready() {
-                    return ControlDispatch::Reply(err.to_string());
-                }
-                let Some(key) = self.resolved_wm_window(id) else {
-                    return ControlDispatch::Reply("err unknown window\n".to_string());
-                };
-                if let Err(err) = self.require_float_window(key) {
-                    return ControlDispatch::Reply(err.to_string());
-                }
+                let key = self.float_wm_window(id)?;
                 self.wm_handle_command(WmCommand::SetFloatPosition {
                     window: Some(key),
                     x,
@@ -763,47 +661,31 @@ impl SessionState {
                 format!("ok wm-float-move {id} {x} {y}\n")
             }
             Some("omarchy-float-move-rel") => {
-                let id = parts.next();
-                let dx = parts.next();
-                let dy = parts.next();
-                let extra = parts.next();
-                let (Some(id), Some(dx), Some(dy), None) = (id, dx, dy, extra) else {
-                    return ControlDispatch::Reply(
-                        "err usage: omarchy-float-move-rel WINDOW_ID DX DY\n".to_string(),
-                    );
+                let Some([id, dx, dy]) = exact_args::<3>(&mut parts) else {
+                    return Err("err usage: omarchy-float-move-rel WINDOW_ID DX DY\n".into());
                 };
-                let Ok(id) = id.parse::<u64>() else {
-                    return ControlDispatch::Reply("err invalid window id\n".to_string());
-                };
+                let id = parse_window_id(id)?;
                 let (Ok(dx), Ok(dy)) = (dx.parse::<i32>(), dy.parse::<i32>()) else {
-                    return ControlDispatch::Reply("err invalid move delta\n".to_string());
+                    return Err("err invalid move delta\n".into());
                 };
                 if dx.unsigned_abs() > MAX_FLOAT_REL_STEP as u32
                     || dy.unsigned_abs() > MAX_FLOAT_REL_STEP as u32
                 {
-                    return ControlDispatch::Reply("err invalid move delta\n".to_string());
+                    return Err("err invalid move delta\n".into());
                 }
-                if let Some(err) = self.wm_control_ready() {
-                    return ControlDispatch::Reply(err.to_string());
-                }
-                let Some(key) = self.resolved_wm_window(id) else {
-                    return ControlDispatch::Reply("err unknown window\n".to_string());
-                };
-                if let Err(err) = self.require_float_window(key) {
-                    return ControlDispatch::Reply(err.to_string());
-                }
+                let key = self.float_wm_window(id)?;
                 if dx == 0 && dy == 0 {
-                    return ControlDispatch::Reply(format!("ok wm-float-move-rel {id} 0 0\n"));
+                    return Ok(format!("ok wm-float-move-rel {id} 0 0\n").into());
                 }
                 let output = self.wm_output_rect();
                 let area = self.usable_area_for(&self.layer_stack);
                 let Some(content) = self.wm.rect_for(key, output, area) else {
-                    return ControlDispatch::Reply("err unknown window\n".to_string());
+                    return Err("err unknown window\n".into());
                 };
                 let x = i64::from(content.x) + i64::from(dx);
                 let y = i64::from(content.y) + i64::from(dy);
                 if x.abs() > i64::from(MAX_FLOAT_COORD) || y.abs() > i64::from(MAX_FLOAT_COORD) {
-                    return ControlDispatch::Reply("err invalid move position\n".to_string());
+                    return Err("err invalid move position\n".into());
                 }
                 let (x, y) = (x as i32, y as i32);
                 self.wm_handle_command(WmCommand::SetFloatPosition {
@@ -814,54 +696,25 @@ impl SessionState {
                 format!("ok wm-float-move-rel {id} {dx} {dy}\n")
             }
             Some("omarchy-float-center") => {
-                let value = parts.next();
-                let extra = parts.next();
-                let (Some(value), None) = (value, extra) else {
-                    return ControlDispatch::Reply(
-                        "err usage: omarchy-float-center WINDOW_ID\n".to_string(),
-                    );
+                let Some([value]) = exact_args::<1>(&mut parts) else {
+                    return Err("err usage: omarchy-float-center WINDOW_ID\n".into());
                 };
-                let Ok(id) = value.parse::<u64>() else {
-                    return ControlDispatch::Reply("err invalid window id\n".to_string());
-                };
-                if let Some(err) = self.wm_control_ready() {
-                    return ControlDispatch::Reply(err.to_string());
-                }
-                let Some(key) = self.resolved_wm_window(id) else {
-                    return ControlDispatch::Reply("err unknown window\n".to_string());
-                };
-                if let Err(err) = self.require_float_window(key) {
-                    return ControlDispatch::Reply(err.to_string());
-                }
+                let id = parse_window_id(value)?;
+                let key = self.float_wm_window(id)?;
                 self.wm_handle_command(WmCommand::CenterFloat(Some(key)));
                 format!("ok wm-float-center {id}\n")
             }
             Some("omarchy-alter-zorder") => {
-                let id = parts.next();
-                let mode = parts.next();
-                let extra = parts.next();
-                let (Some(id), Some(mode), None) = (id, mode, extra) else {
-                    return ControlDispatch::Reply(
-                        "err usage: omarchy-alter-zorder WINDOW_ID top|bottom\n".to_string(),
-                    );
+                let Some([id, mode]) = exact_args::<2>(&mut parts) else {
+                    return Err("err usage: omarchy-alter-zorder WINDOW_ID top|bottom\n".into());
                 };
-                let Ok(id) = id.parse::<u64>() else {
-                    return ControlDispatch::Reply("err invalid window id\n".to_string());
-                };
+                let id = parse_window_id(id)?;
                 let top = match mode {
                     "top" => true,
                     "bottom" => false,
-                    _ => return ControlDispatch::Reply("err invalid z-order mode\n".to_string()),
+                    _ => return Err("err invalid z-order mode\n".into()),
                 };
-                if let Some(err) = self.wm_control_ready() {
-                    return ControlDispatch::Reply(err.to_string());
-                }
-                let Some(key) = self.resolved_wm_window(id) else {
-                    return ControlDispatch::Reply("err unknown window\n".to_string());
-                };
-                if let Err(err) = self.require_float_window(key) {
-                    return ControlDispatch::Reply(err.to_string());
-                }
+                let key = self.float_wm_window(id)?;
                 self.wm_handle_command(WmCommand::AlterZorder {
                     window: Some(key),
                     top,
@@ -869,35 +722,22 @@ impl SessionState {
                 format!("ok wm-alter-zorder {id} {mode}\n")
             }
             Some("omarchy-resize-window") => {
-                let id = parts.next();
-                let dx = parts.next();
-                let dy = parts.next();
-                let extra = parts.next();
-                let (Some(id), Some(dx), Some(dy), None) = (id, dx, dy, extra) else {
-                    return ControlDispatch::Reply(
-                        "err usage: omarchy-resize-window WINDOW_ID DX DY\n".to_string(),
-                    );
+                let Some([id, dx, dy]) = exact_args::<3>(&mut parts) else {
+                    return Err("err usage: omarchy-resize-window WINDOW_ID DX DY\n".into());
                 };
-                let Ok(id) = id.parse::<u64>() else {
-                    return ControlDispatch::Reply("err invalid window id\n".to_string());
-                };
+                let id = parse_window_id(id)?;
                 let (Ok(dx), Ok(dy)) = (dx.parse::<i32>(), dy.parse::<i32>()) else {
-                    return ControlDispatch::Reply("err invalid resize delta\n".to_string());
+                    return Err("err invalid resize delta\n".into());
                 };
                 if (dx == 0 && dy == 0)
                     || dx.unsigned_abs() > MAX_RESIZE_PIXELS as u32
                     || dy.unsigned_abs() > MAX_RESIZE_PIXELS as u32
                 {
-                    return ControlDispatch::Reply("err invalid resize delta\n".to_string());
+                    return Err("err invalid resize delta\n".into());
                 }
-                if let Some(err) = self.wm_control_ready() {
-                    return ControlDispatch::Reply(err.to_string());
-                }
-                let Some(key) = self.resolved_wm_window(id) else {
-                    return ControlDispatch::Reply("err unknown window\n".to_string());
-                };
+                let key = self.ready_wm_window(id)?;
                 if self.wm.focused() != Some(key) {
-                    return ControlDispatch::Reply("err window not focused\n".to_string());
+                    return Err("err window not focused\n".into());
                 }
                 self.wm_handle_command(WmCommand::ResizeWindow {
                     window: key,
@@ -923,9 +763,7 @@ impl SessionState {
             Some("lock-takeover-authorize") => {
                 let nonce = parts.next().and_then(|v| v.parse::<u64>().ok());
                 let (Some(nonce), None) = (nonce, parts.next()) else {
-                    return ControlDispatch::Reply(
-                        "err usage: lock-takeover-authorize NONCE\n".to_string(),
-                    );
+                    return Err("err usage: lock-takeover-authorize NONCE\n".into());
                 };
                 self.authorize_takeover(peer, nonce)
             }
@@ -948,6 +786,6 @@ impl SessionState {
             }
             _ => "err unknown command\n".to_string(),
         };
-        ControlDispatch::Reply(response)
+        Ok(ControlDispatch::Reply(response))
     }
 }
