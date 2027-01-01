@@ -21740,3 +21740,102 @@ Omarchy edit, no diagnose schema change (`field_count=76`), no minification.
   `ext_output_image_capture_source_manager_v1`,
   `hyprland_toplevel_export_manager_v1` and
   `wp_single_pixel_buffer_manager_v1` rows.
+
+## D278 — Measured authority consolidation and bounded `zwp_keyboard_shortcuts_inhibit_manager_v1` global
+
+- **Decision.** First run a measured behaviour-preserving authority
+  consolidation, then implement the real bounded
+  `zwp_keyboard_shortcuts_inhibit_manager_v1` (v1, unstable
+  keyboard-shortcuts-inhibit) authority global with genuine shortcut
+  suppression semantics:
+  - Consolidation (measured authority 52,290 → 52,309 including ~336 SLOC of
+    new feature/wiring; roughly 317 SLOC freed first; no tests, literals,
+    validation order, event ordering, journal formats, wire layouts or ceilings
+    changed): `src/ipc.rs` shares `PresentLayerHead`/`encode_present_layer_fields`/
+    `decode_present_layer_head`/`decode_present_layer` and
+    `encode_layer_entries`/`encode_arena_layer_entries`/`decode_layer_entries`/
+    `decode_arena_layer_entries` (wire order verified identical to HEAD);
+    `src/core/mod.rs` extracts `record_committed_callback`,
+    `queue_pending_scene`, `bump_scene_generation` and `retire_worker_uses`;
+    `src/core/control.rs` extracts request-member and schema helpers;
+    `src/core/wm.rs` extracts `assign_fullscreen_targets`; `src/session/mod.rs`
+    extracts journal/enqueue/lock-scene/retire-child/worker-epoch/lock-owner/
+    commit-callback/layer-sync/tracked-surface-removal helpers;
+    `adapter_ipc.rs`, `agent_input.rs`, `capture.rs`, `control_plane.rs`,
+    `hyprland_mapping.rs`, `in_process.rs`, `lock_auth.rs`, `selection.rs`,
+    `surface.rs` and `wm.rs` collapse duplicate rejection/record/cleanup
+    helpers; `src/session/wayland.rs` shares `deliver_synthetic_key`,
+    `xdg_surface_record`, `surface_has_buffer_or_commit` and
+    `surface_role_available`; `parse_output_fault_spec` moved to hooks and
+    reused by `main.rs`. Every accepted input, reply/error literal, validation
+    order, event order, state transition and journal/log format is preserved;
+    existing tests are unmodified and pass.
+  - `SessionState` owns `shortcuts_inhibit: ShortcutsInhibitState` (`Default`)
+    and registers `zwp_keyboard_shortcuts_inhibit_manager_v1` v1 via
+    `shortcuts_inhibit::create_global(&dh)` in both display-construction sites
+    (normal session and unit-test session constructor). New
+    `src/session/shortcuts_inhibit.rs` implements `GlobalDispatch` and manual
+    `Dispatch` for the manager and inhibitor resources; no crate, Cargo
+    manifest, `Cargo.lock` or adapter change (`wayland-protocols` 0.32.8
+    server+unstable already provides the generated server interfaces).
+  - Semantics: `inhibit_shortcuts(id, surface, seat)` requires a live
+    same-connection surface tracked in the authority surface map and a live
+    `wl_seat` bound by the requesting connection (otherwise the new resource
+    stays inert; the protocol defines no seat-mismatch error). A second
+    inhibitor for the same surface posts protocol error `already_inhibited`
+    (0) on the manager and leaves the existing inhibitor registered. Bounds:
+    32 session-wide / 8 per connection; overflow leaves the new resource inert
+    while `destroy` still works. Matching rule: the inhibitor surface equals
+    the focused surface or shares its hierarchy root (`hierarchy.root_of`), so
+    popups/subsurfaces of an inhibited toplevel/layer remain inhibited.
+    `active` is sent when the inhibitor first matches focus (including
+    immediately during `inhibit_shortcuts` when already focused) and again
+    whenever focus returns; focus loss deactivates silently with no `inactive`
+    event, per the protocol XML. Pikes implements no force-release shortcut or
+    user reactivation, so `inactive` is never emitted (documented truthfully).
+    While the session is locked or any lock phase is not `Unlocked`, no
+    inhibitor matches and locked-session shortcut handling is untouched.
+  - Suppression: in the authority `synthetic_key` WM-enabled unlocked branch,
+    key presses skip both configured adapter binding match/dispatch and the
+    built-in `match_keybinding` path when an active inhibitor matches current
+    keyboard focus, delivering press/release to the focused client without
+    consumption; a repeat started for a binding before inhibition is cleared
+    on the sync. `sync_shortcuts_inhibitors()` runs on keyboard-focus delta
+    application and every event-loop iteration; inhibitor destroy, surface
+    unmap/destroy and client disconnect remove the record with no event. New
+    truthful status counters `shortcuts_inhibitors` and
+    `shortcuts_inhibitors_active` sit beside `focus_grab_*`. Inhibitor state is
+    authority-owned and survives worker replacement.
+- **Alternatives.** Using Smithay's keyboard-shortcuts-inhibit delegate
+  (rejected: it requires Smithay's `Seat`/`SeatHandler`, while Pikes owns a
+  manual seat protocol implementation); implementing suppression in the Lua
+  adapter or compatibility policy (rejected: shortcut consumption is an
+  authority input-correctness boundary and must hold with the adapter absent);
+  emitting `inactive` on focus loss (rejected: protocol XML explicitly says no
+  `inactive` is emitted when the surface loses focus, is unmapped or
+  destroyed); inventing a seat-mismatch/length protocol error (rejected:
+  protocol defines no such error; inert resource is bounded and truthful);
+  revising ceilings (rejected: final authority 52,309/52,400 and stripped
+  authority 4,675,408/4,700,000 B fit existing headroom after measured
+  consolidation).
+- **Acceptance.** New `tests/keyboard_shortcuts_inhibit.rs` with real
+  `wayland-client` clients and configured adapter bindings: registry advertises
+  v1 and binds; before inhibition a bound chord is consumed with no client key
+  events and the binding fires; after `inhibit_shortcuts` the client receives
+  `active`, the same chord is delivered as press+release, `wm_commands` and
+  focus are unchanged, and inhibitor destroy restores consumption; focus loss
+  to another client deactivates silently with no `inactive` event while that
+  client's shortcuts are consumed, focus return re-emits `active` and resumes
+  suppression, and surface destroy cleans up; duplicate inhibitor on the same
+  surface yields protocol error code 0 ("already inhibited") and never
+  registers a second inhibitor. Focused lab run (fresh orchestrator
+  verification): `keyboard_shortcuts_inhibit` 3/0 plus `input`, `wm` 31/0,
+  `session_lock`, `hyprland_focus_grab`, `architecture_budget` PASS
+  (`shell-1798820343`); full `./lab/run test` PASS 1,071 passed / 0 failed /
+  61 ignored (`test-1798820352`); fmt PASS (`fmt-1798820336`); budget PASS
+  (`budget-1798820424`): authority 52,309/52,400 (91 headroom), adapter Rust
+  13,449/13,450 unchanged, Lua shim 2,201/2,250, renderer 2,397/2,400,
+  deployment 72,660/72,800, authority stripped 4,675,408/4,700,000 B (+5,080 B
+  vs D277), deployment stripped 6,533,624/6,650,000 B. `ipc_consumer_audit.sh`
+  and `requirements-v3.tsv` unchanged; no differential/oracle or live
+  `wayland-info` re-measurement, no Verified parity claim.

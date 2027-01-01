@@ -820,6 +820,16 @@ impl SessionState {
         write_field!(out, "focus_grab_grabs", self.focus_grab.grab_count());
         write_field!(
             out,
+            "shortcuts_inhibitors",
+            self.shortcuts_inhibit.inhibitor_count()
+        );
+        write_field!(
+            out,
+            "shortcuts_inhibitors_active",
+            self.shortcuts_inhibit.active_count()
+        );
+        write_field!(
+            out,
             "global_shortcut_managers",
             self.global_shortcuts.manager_count()
         );

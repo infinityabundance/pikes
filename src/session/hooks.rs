@@ -185,7 +185,7 @@ pub struct OutputFault {
     pub remaining: u32,
 }
 
-pub(super) fn parse_output_fault_spec(spec: &str) -> Result<OutputFault, String> {
+pub fn parse_output_fault_spec(spec: &str) -> Result<OutputFault, String> {
     let mut parts = spec.splitn(2, ':');
     let stage = match parts.next() {
         Some("create") => OutputFaultStage::Create,

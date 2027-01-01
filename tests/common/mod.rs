@@ -20,7 +20,7 @@ use pikes::output::{read_frame, OutputHeader};
 use rustix::event::{poll, PollFd, PollFlags, Timespec};
 use rustix::process::{kill_process, Pid, Signal};
 
-use wayland_client::globals::{registry_queue_init, GlobalListContents};
+use wayland_client::globals::{registry_queue_init, GlobalList, GlobalListContents};
 use wayland_client::protocol::{
     wl_buffer, wl_callback, wl_compositor, wl_data_device, wl_data_device_manager, wl_data_offer,
     wl_data_source, wl_keyboard, wl_output, wl_pointer, wl_region, wl_registry, wl_seat, wl_shm,
@@ -33,6 +33,11 @@ use wayland_protocols::ext::session_lock::v1::client::{
     ext_session_lock_manager_v1, ext_session_lock_surface_v1, ext_session_lock_v1,
 };
 use wayland_protocols::xdg::activation::v1::client::{xdg_activation_token_v1, xdg_activation_v1};
+use wayland_protocols::wp::keyboard_shortcuts_inhibit::zv1::client::{
+    zwp_keyboard_shortcuts_inhibit_manager_v1, zwp_keyboard_shortcuts_inhibitor_v1,
+};
+use wayland_protocols::wp::keyboard_shortcuts_inhibit::zv1::client::zwp_keyboard_shortcuts_inhibit_manager_v1::ZwpKeyboardShortcutsInhibitManagerV1;
+use wayland_protocols::wp::keyboard_shortcuts_inhibit::zv1::client::zwp_keyboard_shortcuts_inhibitor_v1::ZwpKeyboardShortcutsInhibitorV1;
 use wayland_protocols::xdg::shell::client::{
     xdg_popup, xdg_positioner, xdg_surface, xdg_toplevel, xdg_wm_base,
 };
@@ -1952,6 +1957,7 @@ struct ClientState {
     data_selections: Vec<Option<u32>>,
     activation_tokens: Vec<String>,
     activation_syncs: u64,
+    shortcuts_inhibitor_events: BTreeMap<u32, Vec<bool>>,
 }
 
 impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for ClientState {
@@ -2171,7 +2177,7 @@ impl Dispatch<xdg_toplevel::XdgToplevel, ()> for ClientState {
 impl Dispatch<xdg_activation_token_v1::XdgActivationTokenV1, ()> for ClientState {
     fn event(
         state: &mut Self,
-        _token: &xdg_activation_token_v1::XdgActivationTokenV1,
+        _proxy: &xdg_activation_token_v1::XdgActivationTokenV1,
         event: xdg_activation_token_v1::Event,
         _data: &(),
         _conn: &Connection,
@@ -2180,6 +2186,40 @@ impl Dispatch<xdg_activation_token_v1::XdgActivationTokenV1, ()> for ClientState
         if let xdg_activation_token_v1::Event::Done { token } = event {
             state.activation_tokens.push(token);
         }
+    }
+}
+
+impl Dispatch<ZwpKeyboardShortcutsInhibitManagerV1, ()> for ClientState {
+    fn event(
+        _state: &mut Self,
+        _proxy: &ZwpKeyboardShortcutsInhibitManagerV1,
+        _event: zwp_keyboard_shortcuts_inhibit_manager_v1::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<ZwpKeyboardShortcutsInhibitorV1, ()> for ClientState {
+    fn event(
+        state: &mut Self,
+        proxy: &ZwpKeyboardShortcutsInhibitorV1,
+        event: zwp_keyboard_shortcuts_inhibitor_v1::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        let active = match event {
+            zwp_keyboard_shortcuts_inhibitor_v1::Event::Active => true,
+            zwp_keyboard_shortcuts_inhibitor_v1::Event::Inactive => false,
+            _ => return,
+        };
+        state
+            .shortcuts_inhibitor_events
+            .entry(proxy.id().protocol_id())
+            .or_default()
+            .push(active);
     }
 }
 
@@ -3050,6 +3090,7 @@ pub struct WmFixtureClient {
     event_queue: EventQueue<ClientState>,
     state: ClientState,
     qh: QueueHandle<ClientState>,
+    globals: GlobalList,
     compositor: wl_compositor::WlCompositor,
     wm_base: xdg_wm_base::XdgWmBase,
     shm: wl_shm::WlShm,
@@ -3065,6 +3106,9 @@ pub struct WmFixtureClient {
     seat: Option<wl_seat::WlSeat>,
     keyboard: Option<wl_keyboard::WlKeyboard>,
     pointer: Option<wl_pointer::WlPointer>,
+    shortcuts_managers: Vec<ZwpKeyboardShortcutsInhibitManagerV1>,
+    shortcuts_inhibitors: BTreeMap<usize, ZwpKeyboardShortcutsInhibitorV1>,
+    shortcuts_inhibitor_ids: BTreeMap<usize, u32>,
 }
 
 impl WmFixtureClient {
@@ -3137,6 +3181,7 @@ impl WmFixtureClient {
             event_queue,
             state,
             qh,
+            globals,
             compositor,
             wm_base,
             shm,
@@ -3152,11 +3197,141 @@ impl WmFixtureClient {
             seat,
             keyboard,
             pointer,
+            shortcuts_managers: Vec::new(),
+            shortcuts_inhibitors: BTreeMap::new(),
+            shortcuts_inhibitor_ids: BTreeMap::new(),
         })
     }
 
     pub fn surface_id(&self) -> u32 {
         self.surface.id().protocol_id()
+    }
+
+    pub fn advertised_global_version(&self, interface: &str) -> Option<u32> {
+        self.globals.contents().with_list(|list| {
+            list.iter()
+                .find(|global| global.interface == interface)
+                .map(|global| global.version)
+        })
+    }
+
+    pub fn bind_shortcuts_inhibit_manager(&mut self) -> Result<usize, String> {
+        let manager: ZwpKeyboardShortcutsInhibitManagerV1 = self
+            .globals
+            .bind(&self.qh, 1..=1, ())
+            .map_err(|e| format!("bind keyboard shortcuts inhibit manager: {e:?}"))?;
+        self.shortcuts_managers.push(manager);
+        self.conn.flush().map_err(|e| format!("flush: {e:?}"))?;
+        Ok(self.shortcuts_managers.len() - 1)
+    }
+
+    pub fn inhibit_shortcuts(&mut self, manager: usize, label: usize) -> Result<(), String> {
+        let manager = self
+            .shortcuts_managers
+            .get(manager)
+            .cloned()
+            .ok_or_else(|| format!("shortcuts inhibit manager {manager} missing"))?;
+        let seat = self
+            .seat
+            .clone()
+            .ok_or_else(|| "client has no seat".to_string())?;
+        let inhibitor = manager.inhibit_shortcuts(&self.surface, &seat, &self.qh, ());
+        let id = inhibitor.id().protocol_id();
+        self.shortcuts_inhibitors.insert(label, inhibitor);
+        self.shortcuts_inhibitor_ids.insert(label, id);
+        self.state.shortcuts_inhibitor_events.remove(&id);
+        self.conn.flush().map_err(|e| format!("flush: {e:?}"))
+    }
+
+    pub fn destroy_shortcuts_inhibitor(&mut self, label: usize) -> Result<(), String> {
+        let inhibitor = self
+            .shortcuts_inhibitors
+            .remove(&label)
+            .ok_or_else(|| format!("shortcuts inhibitor {label} missing"))?;
+        inhibitor.destroy();
+        self.conn.flush().map_err(|e| format!("flush: {e:?}"))
+    }
+
+    pub fn destroy_shortcuts_inhibit_manager(&mut self, manager: usize) -> Result<(), String> {
+        let manager = self
+            .shortcuts_managers
+            .get(manager)
+            .cloned()
+            .ok_or_else(|| format!("shortcuts inhibit manager {manager} missing"))?;
+        manager.destroy();
+        self.conn.flush().map_err(|e| format!("flush: {e:?}"))
+    }
+
+    pub fn shortcuts_inhibitor_events(&self, label: usize) -> Vec<bool> {
+        self.shortcuts_inhibitor_ids
+            .get(&label)
+            .and_then(|id| self.state.shortcuts_inhibitor_events.get(id))
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    pub fn wait_shortcuts_inhibitor_events(
+        &mut self,
+        label: usize,
+        count: usize,
+        timeout: Duration,
+    ) -> Result<(), String> {
+        let id = *self
+            .shortcuts_inhibitor_ids
+            .get(&label)
+            .ok_or_else(|| format!("shortcuts inhibitor {label} id missing"))?;
+        pump_until(
+            &self.conn,
+            &mut self.event_queue,
+            &mut self.state,
+            |s| {
+                s.shortcuts_inhibitor_events
+                    .get(&id)
+                    .is_some_and(|events| events.len() >= count)
+            },
+            timeout,
+            &format!("shortcuts inhibitor {label} event count {count}"),
+        )
+    }
+
+    pub fn protocol_error_detail(&self) -> Option<(u32, String)> {
+        self.conn.protocol_error().map(|e| (e.code, e.message))
+    }
+
+    /// Wait until the server reports a protocol error on this connection or
+    /// closes it. Returns false on timeout.
+    pub fn wait_protocol_error(&mut self, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        loop {
+            if self.conn.protocol_error().is_some() {
+                return true;
+            }
+            let _ = self.event_queue.dispatch_pending(&mut self.state);
+            if self.conn.protocol_error().is_some() {
+                return true;
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+            let Some(guard) = self.event_queue.prepare_read() else {
+                continue;
+            };
+            let fd = guard.connection_fd();
+            let mut pfds = [PollFd::from_borrowed_fd(
+                fd,
+                PollFlags::IN | PollFlags::HUP | PollFlags::ERR,
+            )];
+            let ts = Timespec {
+                tv_sec: 0,
+                tv_nsec: 5_000_000,
+            };
+            let ready = matches!(poll(&mut pfds, Some(&ts)), Ok(n) if n > 0);
+            if ready {
+                let _ = guard.read();
+            } else {
+                drop(guard);
+            }
+        }
     }
 
     pub fn create_activation_token(

@@ -195,15 +195,19 @@ impl SessionState {
         }
     }
 
+    fn record_takeover_rejected(&mut self) {
+        self.lock_takeover_rejected_auth = self.lock_takeover_rejected_auth.saturating_add(1);
+        self.record_journal(JournalEvent::SessionLock {
+            event: crate::core::journal::LockEventKind::TakeoverRejected,
+            connection: 0,
+            count: self.lock_takeover_rejected_auth.min(u32::MAX as u64) as u32,
+        });
+    }
+
     pub(super) fn issue_takeover_challenge(&mut self, peer: Option<ControlPeer>) -> String {
         let now = Instant::now();
         let Some(peer) = self.control_peer_is_trusted(peer) else {
-            self.lock_takeover_rejected_auth = self.lock_takeover_rejected_auth.saturating_add(1);
-            self.record_journal(JournalEvent::SessionLock {
-                event: crate::core::journal::LockEventKind::TakeoverRejected,
-                connection: 0,
-                count: self.lock_takeover_rejected_auth.min(u32::MAX as u64) as u32,
-            });
+            self.record_takeover_rejected();
             return "err unauthorized trusted locker\n".to_string();
         };
         if self.lock_phase != SessionLockPhase::Lost {
@@ -236,12 +240,7 @@ impl SessionState {
     pub(super) fn authorize_takeover(&mut self, peer: Option<ControlPeer>, nonce: u64) -> String {
         let now = Instant::now();
         let Some(peer) = self.control_peer_is_trusted(peer) else {
-            self.lock_takeover_rejected_auth = self.lock_takeover_rejected_auth.saturating_add(1);
-            self.record_journal(JournalEvent::SessionLock {
-                event: crate::core::journal::LockEventKind::TakeoverRejected,
-                connection: 0,
-                count: self.lock_takeover_rejected_auth.min(u32::MAX as u64) as u32,
-            });
+            self.record_takeover_rejected();
             return "err unauthorized trusted locker\n".to_string();
         };
         if self.lock_phase != SessionLockPhase::Lost {
@@ -259,12 +258,7 @@ impl SessionState {
         });
         self.lock_takeover_challenges.retain(|c| c.pid != pid);
         if !matched {
-            self.lock_takeover_rejected_auth = self.lock_takeover_rejected_auth.saturating_add(1);
-            self.record_journal(JournalEvent::SessionLock {
-                event: crate::core::journal::LockEventKind::TakeoverRejected,
-                connection: 0,
-                count: self.lock_takeover_rejected_auth.min(u32::MAX as u64) as u32,
-            });
+            self.record_takeover_rejected();
             self.bump_state_generation();
             return "err invalid or expired takeover nonce\n".to_string();
         }

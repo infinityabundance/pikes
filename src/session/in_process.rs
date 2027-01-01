@@ -45,6 +45,24 @@ pub(super) fn in_process_rect_area(rect: Rect, width: u32, height: u32) -> u32 {
     u32::try_from(area).unwrap_or(u32::MAX)
 }
 
+#[allow(clippy::too_many_arguments)]
+fn in_process_commit_damage(
+    composer: &mut FrameComposer,
+    width: u32,
+    height: u32,
+    views: &[LayerView<'_>],
+    damage: Rect,
+    reused: u32,
+    stats: &mut PresentedStats,
+    publish_damage: &mut Option<OutputDamage>,
+) -> bool {
+    let ok = composer.damage(width, height, views, damage);
+    *publish_damage =
+        OutputDamage::from_xyxy(damage.x0, damage.y0, damage.x1, damage.y1, width, height);
+    *stats = PresentedStats::damage(reused, in_process_rect_area(damage, width, height));
+    ok
+}
+
 impl SessionState {
     pub(super) fn start_in_process_presenter(&mut self) {
         let epoch = self.core.epoch;
@@ -166,15 +184,17 @@ impl SessionState {
                                     publish = false;
                                     stats = PresentedStats::skipped(reused);
                                 } else {
-                                    ok = composer.damage(width, height, &views, damage);
-                                    publish = ok;
-                                    publish_damage = OutputDamage::from_xyxy(
-                                        damage.x0, damage.y0, damage.x1, damage.y1, width, height,
-                                    );
-                                    stats = PresentedStats::damage(
+                                    ok = in_process_commit_damage(
+                                        &mut composer,
+                                        width,
+                                        height,
+                                        &views,
+                                        damage,
                                         reused,
-                                        in_process_rect_area(damage, width, height),
+                                        &mut stats,
+                                        &mut publish_damage,
                                     );
+                                    publish = ok;
                                 }
                             }
                         }
@@ -237,15 +257,17 @@ impl SessionState {
                                     publish = false;
                                     stats = PresentedStats::skipped(reused);
                                 } else {
-                                    ok = composer.damage(width, height, &views, damage);
-                                    publish = ok;
-                                    publish_damage = OutputDamage::from_xyxy(
-                                        damage.x0, damage.y0, damage.x1, damage.y1, width, height,
-                                    );
-                                    stats = PresentedStats::damage(
+                                    ok = in_process_commit_damage(
+                                        &mut composer,
+                                        width,
+                                        height,
+                                        &views,
+                                        damage,
                                         reused,
-                                        in_process_rect_area(damage, width, height),
+                                        &mut stats,
+                                        &mut publish_damage,
                                     );
+                                    publish = ok;
                                 }
                             }
                         }
@@ -265,15 +287,17 @@ impl SessionState {
                                 let visible =
                                     !covered_by_opaque_layer(&views[higher_start..], damage);
                                 if visible {
-                                    ok = composer.damage(width, height, &views, damage);
-                                    publish = ok;
-                                    publish_damage = OutputDamage::from_xyxy(
-                                        damage.x0, damage.y0, damage.x1, damage.y1, width, height,
-                                    );
-                                    stats = PresentedStats::damage(
+                                    ok = in_process_commit_damage(
+                                        &mut composer,
+                                        width,
+                                        height,
+                                        &views,
+                                        damage,
                                         0,
-                                        in_process_rect_area(damage, width, height),
+                                        &mut stats,
+                                        &mut publish_damage,
                                     );
+                                    publish = ok;
                                 } else {
                                     publish = false;
                                     stats = PresentedStats::skipped(0);

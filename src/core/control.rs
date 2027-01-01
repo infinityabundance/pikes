@@ -1002,13 +1002,12 @@ impl ControlCommand {
             } => {
                 out.push_str(",\"action\":");
                 out.push_str(&action.render_json());
-                if let Some(expected) = expected_layout_generation {
-                    push_json_u64_member(&mut out, "expected_layout_generation", *expected);
-                }
-                if let Some(session) = expected_session_id {
-                    out.push_str(",\"expected_session_id\":");
-                    push_json_string(&mut out, session);
-                }
+                push_expected_request_members(
+                    &mut out,
+                    *expected_layout_generation,
+                    None,
+                    expected_session_id.as_deref(),
+                );
             }
             Self::Apply {
                 action,
@@ -1017,13 +1016,12 @@ impl ControlCommand {
             } => {
                 out.push_str(",\"action\":");
                 out.push_str(&action.render_json());
-                push_json_u64_member(
+                push_expected_request_members(
                     &mut out,
-                    "expected_layout_generation",
-                    *expected_layout_generation,
+                    Some(*expected_layout_generation),
+                    None,
+                    Some(expected_session_id.as_str()),
                 );
-                out.push_str(",\"expected_session_id\":");
-                push_json_string(&mut out, expected_session_id);
             }
             Self::Rollback {
                 txn,
@@ -1031,13 +1029,12 @@ impl ControlCommand {
                 expected_session_id,
             } => {
                 push_json_u64_member(&mut out, "txn", *txn);
-                push_json_u64_member(
+                push_expected_request_members(
                     &mut out,
-                    "expected_layout_generation",
-                    *expected_layout_generation,
+                    Some(*expected_layout_generation),
+                    None,
+                    Some(expected_session_id.as_str()),
                 );
-                out.push_str(",\"expected_session_id\":");
-                push_json_string(&mut out, expected_session_id);
             }
             Self::Capture {
                 window_id,
@@ -1046,16 +1043,12 @@ impl ControlCommand {
                 expected_session_id,
             } => {
                 push_json_u64_member(&mut out, "window_id", *window_id);
-                if let Some(expected) = expected_layout_generation {
-                    push_json_u64_member(&mut out, "expected_layout_generation", *expected);
-                }
-                if let Some(expected) = expected_hierarchy_generation {
-                    push_json_u64_member(&mut out, "expected_hierarchy_generation", *expected);
-                }
-                if let Some(session) = expected_session_id {
-                    out.push_str(",\"expected_session_id\":");
-                    push_json_string(&mut out, session);
-                }
+                push_expected_request_members(
+                    &mut out,
+                    *expected_layout_generation,
+                    *expected_hierarchy_generation,
+                    expected_session_id.as_deref(),
+                );
             }
             Self::Input {
                 window_id,
@@ -1065,14 +1058,12 @@ impl ControlCommand {
                 action,
             } => {
                 push_json_u64_member(&mut out, "window_id", *window_id);
-                if let Some(expected) = expected_layout_generation {
-                    push_json_u64_member(&mut out, "expected_layout_generation", *expected);
-                }
-                if let Some(expected) = expected_hierarchy_generation {
-                    push_json_u64_member(&mut out, "expected_hierarchy_generation", *expected);
-                }
-                out.push_str(",\"expected_session_id\":");
-                push_json_string(&mut out, expected_session_id);
+                push_expected_request_members(
+                    &mut out,
+                    *expected_layout_generation,
+                    *expected_hierarchy_generation,
+                    Some(expected_session_id.as_str()),
+                );
                 out.push_str(",\"action\":");
                 out.push_str(&action.render_json());
             }
@@ -1962,41 +1953,7 @@ pub const ERROR_SCHEMA: SchemaDef = SchemaDef {
     ],
 };
 
-pub const SCHEMAS: &[&SchemaDef] = &[
-    &CAPABILITIES_SCHEMA,
-    &CAPABILITY_OPERATION_SCHEMA,
-    &CAPABILITY_ACTION_SCHEMA,
-    &CAPABILITY_LIMITS_SCHEMA,
-    &CAPABILITY_GENERATION_SCHEMA,
-    &CAPABILITY_AUTHORIZATION_SCHEMA,
-    &CAPABILITY_CONFIRMATION_SCHEMA,
-    &CAPABILITY_SCHEMA_SCHEMA,
-    &RECT_SCHEMA,
-    &WORKSPACE_ENTRY_SCHEMA,
-    &WINDOW_ENTRY_SCHEMA,
-    &INSPECT_WORKSPACE_SCHEMA,
-    &SCENE_LAYER_SCHEMA,
-    &INSPECT_SCENE_SCHEMA,
-    &INSPECT_RENDERER_SCHEMA,
-    &INSPECT_RESOURCES_SCHEMA,
-    &INSPECT_POLICIES_SCHEMA,
-    &INSPECT_RECOVERY_SCHEMA,
-    &INSPECT_METRICS_SCHEMA,
-    &SURFACE_EXPLAIN_SCHEMA,
-    &INSPECT_SURFACE_SCHEMA,
-    &EVENT_RECORD_SCHEMA,
-    &EVENTS_SCHEMA,
-    &ACTION_SCHEMA,
-    &DELTA_WINDOW_SCHEMA,
-    &DELTA_WORKSPACE_SCHEMA,
-    &DELTA_SCHEMA,
-    &VALIDATE_SCHEMA,
-    &APPLY_SCHEMA,
-    &ROLLBACK_SCHEMA,
-    &CAPTURE_SCHEMA,
-    &INPUT_SCHEMA,
-    &ERROR_SCHEMA,
-];
+pub use super::control_presentation::SCHEMAS;
 
 // ---------------------------------------------------------------------------
 // Bounded JSON writer + schema-validating object builder.
@@ -2036,6 +1993,24 @@ fn push_json_u64_member(out: &mut String, name: &str, value: u64) {
     push_json_string(out, name);
     out.push(':');
     push_json_u64(out, name, value);
+}
+
+fn push_expected_request_members(
+    out: &mut String,
+    expected_layout_generation: Option<u64>,
+    expected_hierarchy_generation: Option<u64>,
+    expected_session_id: Option<&str>,
+) {
+    if let Some(expected) = expected_layout_generation {
+        push_json_u64_member(out, "expected_layout_generation", expected);
+    }
+    if let Some(expected) = expected_hierarchy_generation {
+        push_json_u64_member(out, "expected_hierarchy_generation", expected);
+    }
+    if let Some(session) = expected_session_id {
+        out.push_str(",\"expected_session_id\":");
+        push_json_string(out, session);
+    }
 }
 
 fn valid_label(value: &str) -> bool {

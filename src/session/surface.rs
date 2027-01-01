@@ -64,6 +64,18 @@ pub(crate) struct SurfaceHierarchy {
     pending_subs: Vec<(SurfaceKey, SurfaceKey, u64)>,
 }
 
+fn unmap_popup_node(candidate: &mut SurfaceHierarchy, key: SurfaceKey) {
+    if let Some(node) = candidate.nodes.get_mut(&key) {
+        node.mapped = false;
+        node.buffer_size = None;
+        if let NodeRole::Popup(popup) = &mut node.role {
+            popup.grabbing = false;
+            popup.grab_serial = None;
+            popup.dismissed = true;
+        }
+    }
+}
+
 impl SurfaceHierarchy {
     pub fn is_complex(&self) -> bool {
         self.nodes.values().any(|node| {
@@ -2768,15 +2780,7 @@ impl SessionState {
                             complete_now.append(&mut item.callbacks);
                             continue;
                         }
-                        if let Some(node) = candidate.nodes.get_mut(&key) {
-                            node.mapped = false;
-                            node.buffer_size = None;
-                            if let NodeRole::Popup(popup) = &mut node.role {
-                                popup.grabbing = false;
-                                popup.grab_serial = None;
-                                popup.dismissed = true;
-                            }
-                        }
+                        unmap_popup_node(&mut candidate, key);
                         if is_root {
                             root_unmapped = true;
                             popup_done_keys.push(key);
@@ -2788,15 +2792,7 @@ impl SessionState {
                         complete_now.append(&mut item.callbacks);
                         continue;
                     }
-                    if let Some(node) = candidate.nodes.get_mut(&key) {
-                        node.mapped = false;
-                        node.buffer_size = None;
-                        if let NodeRole::Popup(popup) = &mut node.role {
-                            popup.grabbing = false;
-                            popup.grab_serial = None;
-                            popup.dismissed = true;
-                        }
-                    }
+                    unmap_popup_node(&mut candidate, key);
                     if is_root {
                         root_unmapped = true;
                         if matches!(&root_node.role, NodeRole::Popup(_)) {

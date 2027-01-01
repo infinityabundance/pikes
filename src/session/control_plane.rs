@@ -179,6 +179,68 @@ impl SessionState {
         );
     }
 
+    fn control_build_presenter_fallback_fields(&self, b: &mut SchemaBuilder) {
+        b.u64(
+            "presenter_transitions",
+            u64::from(self.presenter.transitions()),
+        );
+        b.u64("presenter_failures", self.presenter.preferred_failures());
+        b.bool("fallback_used", self.presenter.fallback_used());
+        b.label(
+            "fallback_reason",
+            self.presenter
+                .fallback_reason()
+                .map(FallbackReason::label)
+                .unwrap_or("none"),
+        );
+    }
+
+    fn control_build_fallback_window_fields(
+        &self,
+        b: &mut SchemaBuilder,
+        now_ms: u64,
+        include_failures: bool,
+    ) {
+        b.u64(
+            "fallback_threshold",
+            u64::from(FALLBACK_MAX_CONSECUTIVE_FAILURES),
+        );
+        if include_failures {
+            b.u64(
+                "fallback_failures_in_window",
+                u64::from(self.presenter.failures_in_window(now_ms)),
+            );
+        }
+        b.u64("fallback_window_ms", self.presenter.failure_window_ms());
+        b.u64(
+            "fallback_budget",
+            u64::from(self.presenter.max_failures_in_window()),
+        );
+    }
+
+    fn control_build_commit_result_fields(
+        &self,
+        b: &mut SchemaBuilder,
+        committed_generation: u64,
+        committed_layout_generation: u64,
+        scene_generation: u64,
+        presented_verified: bool,
+    ) {
+        b.u64("committed_authority_state_generation", committed_generation);
+        b.u64("committed_layout_generation", committed_layout_generation);
+        b.u64("scene_generation", scene_generation);
+        b.label(
+            "confirmation_level",
+            if presented_verified {
+                ConfirmationLevel::WorkerConfirmed.label()
+            } else {
+                ConfirmationLevel::Accepted.label()
+            },
+        );
+        self.control_presentation_evidence(b, false);
+        b.bool("presented_verified", presented_verified);
+    }
+
     fn control_bound_response(&self, mut response: String, bound: usize, op: &str) -> String {
         if response.len().saturating_add(1) > bound
             || response.len().saturating_add(1) > MAX_CONTROL_RESPONSE_BYTES
@@ -530,36 +592,12 @@ impl SessionState {
         );
         b.u64("worker_retired", self.worker.retired.len() as u64);
         b.u64("worker_retired_cap", MAX_RETIRED_WORKERS as u64);
-        b.u64(
-            "presenter_transitions",
-            u64::from(self.presenter.transitions()),
-        );
-        b.u64("presenter_failures", self.presenter.preferred_failures());
-        b.bool("fallback_used", self.presenter.fallback_used());
-        b.label(
-            "fallback_reason",
-            self.presenter
-                .fallback_reason()
-                .map(FallbackReason::label)
-                .unwrap_or("none"),
-        );
+        self.control_build_presenter_fallback_fields(&mut b);
         b.u64(
             "fallback_epoch",
             self.presenter.fallback_epoch().unwrap_or(0),
         );
-        b.u64(
-            "fallback_threshold",
-            u64::from(FALLBACK_MAX_CONSECUTIVE_FAILURES),
-        );
-        b.u64(
-            "fallback_failures_in_window",
-            u64::from(self.presenter.failures_in_window(now_ms)),
-        );
-        b.u64("fallback_window_ms", self.presenter.failure_window_ms());
-        b.u64(
-            "fallback_budget",
-            u64::from(self.presenter.max_failures_in_window()),
-        );
+        self.control_build_fallback_window_fields(&mut b, now_ms, true);
         b.bool("wm_enabled", self.config.wm_enabled);
         b.u64("scene_generation", self.core.scene_generation);
         b.u64("scene_acked_generation", self.core.scene_acked_generation);
@@ -646,15 +684,7 @@ impl SessionState {
             snapshot_transport_label(self.config.snapshot_transport),
         );
         b.u64("snapshot_budget_bytes", self.config.snapshot_budget_bytes);
-        b.u64(
-            "fallback_threshold",
-            u64::from(FALLBACK_MAX_CONSECUTIVE_FAILURES),
-        );
-        b.u64("fallback_window_ms", self.presenter.failure_window_ms());
-        b.u64(
-            "fallback_budget",
-            u64::from(self.presenter.max_failures_in_window()),
-        );
+        self.control_build_fallback_window_fields(&mut b, 0, false);
         b.label("lock_phase", self.lock_phase.label());
         b.bool("locked", self.control_locked());
         b.u64("lock_outputs", self.lock_outputs.len() as u64);
@@ -719,19 +749,7 @@ impl SessionState {
             "restore_watermark",
             self.core.restore_watermark().unwrap_or(0),
         );
-        b.u64(
-            "presenter_transitions",
-            u64::from(self.presenter.transitions()),
-        );
-        b.u64("presenter_failures", self.presenter.preferred_failures());
-        b.bool("fallback_used", self.presenter.fallback_used());
-        b.label(
-            "fallback_reason",
-            self.presenter
-                .fallback_reason()
-                .map(FallbackReason::label)
-                .unwrap_or("none"),
-        );
+        self.control_build_presenter_fallback_fields(&mut b);
         b.u64("journal_capacity", self.journal.capacity() as u64);
         b.u64("journal_total", self.journal.total_recorded());
         b.u64("journal_stored", self.journal.len() as u64);
@@ -1787,19 +1805,13 @@ impl SessionState {
             },
         );
         b.raw("action", "object", &action.render_json());
-        b.u64("committed_authority_state_generation", committed_generation);
-        b.u64("committed_layout_generation", committed_layout_generation);
-        b.u64("scene_generation", scene_generation);
-        b.label(
-            "confirmation_level",
-            if presented_verified {
-                ConfirmationLevel::WorkerConfirmed.label()
-            } else {
-                ConfirmationLevel::Accepted.label()
-            },
+        self.control_build_commit_result_fields(
+            &mut b,
+            committed_generation,
+            committed_layout_generation,
+            scene_generation,
+            presented_verified,
         );
-        self.control_presentation_evidence(&mut b, false);
-        b.bool("presented_verified", presented_verified);
         b.bool("reversible", simulation.reversible);
         b.u64("history_capacity", MAX_TRANSACTION_HISTORY as u64);
         b.u64("history_stored", self.control_transactions.len() as u64);
@@ -1967,19 +1979,13 @@ impl SessionState {
         b.u64("txn", new_txn);
         b.u64("rolled_back_txn", target_txn);
         b.label("status", "rolled_back");
-        b.u64("committed_authority_state_generation", committed_generation);
-        b.u64("committed_layout_generation", committed_layout_generation);
-        b.u64("scene_generation", scene_generation);
-        b.label(
-            "confirmation_level",
-            if presented_verified {
-                ConfirmationLevel::WorkerConfirmed.label()
-            } else {
-                ConfirmationLevel::Accepted.label()
-            },
+        self.control_build_commit_result_fields(
+            &mut b,
+            committed_generation,
+            committed_layout_generation,
+            scene_generation,
+            presented_verified,
         );
-        self.control_presentation_evidence(&mut b, false);
-        b.bool("presented_verified", presented_verified);
         b.bool("reversible", false);
         b.u64("history_capacity", MAX_TRANSACTION_HISTORY as u64);
         b.u64("history_stored", self.control_transactions.len() as u64);

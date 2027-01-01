@@ -20321,3 +20321,65 @@ no host devices, no Python). Artifacts are fresh under `lab/artifacts/`.
   `ext_output_image_capture_source_manager_v1`,
   `hyprland_toplevel_export_manager_v1` and
   `wp_single_pixel_buffer_manager_v1` rows.
+
+## D278 — Bounded `zwp_keyboard_shortcuts_inhibit_manager_v1` (v1) authority global
+
+- **Commands (all inside the bounded Docker lab).** Fresh orchestrator
+  verification after the subagent's implementation:
+  - `./lab/run fmt` → PASS (`fmt-1798820336`).
+  - `./lab/run shell -- sh -c 'cd /pikes && cargo test --locked --offline
+    --features lab-hooks -j 2 --test keyboard_shortcuts_inhibit --test input
+    --test wm --test session_lock --test hyprland_focus_grab --test
+    architecture_budget -- --test-threads=2'` → exit 0
+    (`shell-1798820343`; `wm` 31/0, `xdg_activation` 7/0 in the full run below).
+  - `./lab/run test` → PASS, 74 suites, **1,071 passed / 0 failed / 61
+    ignored** (`test-1798820352`, 68 s, peak 539,267,072 B, oom_kill 0).
+  - `./lab/run budget` → PASS (`budget-1798820424`): authority
+    **52,309/52,400** SLOC (91 headroom; max module 5,363/6,000;
+    `session/mod.rs` raw 6,750/7,130), adapter Rust **13,449/13,450**, Lua
+    shim 2,201/2,250, renderer 2,397/2,400, nested presenter 1,339/1,365,
+    client presentation 3,166/3,300, deployment **72,660/72,800**, authority
+    stripped **4,675,408/4,700,000 B** (+5,080 B vs D277), deployment
+    stripped 6,533,624/6,650,000 B, `budget_verdict=PASS`. The pre-existing
+    informational `bench: split_cpu_budget_5pct=FAIL overhead_pct=...` line
+    remains unchanged; perf court `budget=PASS`.
+  - Subagent also reported `./lab/run test` `test-1798820156` 1,071/0/61 and
+    `budget-1798820048` PASS (same authority 52,309 and budget verdict),
+    `cargo clippy --features lab-hooks --lib` exit 0.
+- **Behavior-preservation evidence.** Consolidation replaced only structurally
+  equivalent patterns documented in D278: shared IPC present/layer wire
+  field helpers (order checked against HEAD), pending-scene/callback/worker-use
+  retirement helpers in `core/mod.rs`, request-member/schema helpers in
+  `core/control.rs`, and duplicate rejection/record/cleanup helpers across
+  authority modules; all existing tests pass unmodified. Existing wire layouts,
+  error literals, validation order, event order and journal formats are
+  unchanged.
+- **Protocol semantics/bounds.** Global v1 created in both session
+  constructors; `src/session/shortcuts_inhibit.rs` validates live
+  same-connection surface and connection-bound `wl_seat`, posts
+  `already_inhibited` (0) for duplicate surface inhibition, bounds 32 total / 8
+  per connection (overflow inert with working destroy), matches focus by
+  surface or hierarchy root, sends `active` on initial matching focus and each
+  focus return, never emits `inactive` (no force-release/reactivation exists;
+  documented), suppresses configured adapter bindings and built-in Alt defaults
+  in `synthetic_key` while leaving lock/non-WM paths untouched, clears an
+  active binding repeat on inhibition, and removes state on inhibitor destroy,
+  surface unmap/destroy and client disconnect. Status counters
+  `shortcuts_inhibitors`/`shortcuts_inhibitors_active` added beside
+  `focus_grab_*`; state survives worker replacement.
+- **Non-claims.** No differential/oracle/compat-court run, real shell/browser
+  consumer run, or live `wayland-info` re-measurement; historical 18/71 counts
+  remain pre-D276/D277/D278 and `lab/compat-requirements/requirements-v3.tsv`
+  was not edited. No Verified parity is claimed. Only the session's single
+  synthetic seat is supported; seat-mismatch, capacity-overflow and
+  `inactive` reactivation paths are documented limitations, not exercised by
+  integration tests. Full clippy still reports pre-existing unrelated
+  `unusual_byte_groupings` errors in `src/session/adapter_ipc.rs` test
+  literals; changed targets and lib are clippy-clean. Remaining missing
+  required app-interop protocols are the D276 historical list minus
+  `xdg_activation_v1`, `ext_foreign_toplevel_list_v1` and
+  `zwp_keyboard_shortcuts_inhibit_manager_v1`, plus the manifest's
+  `ext_foreign_toplevel_image_capture_source_manager_v1`,
+  `ext_output_image_capture_source_manager_v1`,
+  `hyprland_toplevel_export_manager_v1` and
+  `wp_single_pixel_buffer_manager_v1` rows.

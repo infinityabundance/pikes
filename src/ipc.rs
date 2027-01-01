@@ -607,6 +607,170 @@ fn decode_border(cur: &mut Cursor<'_>) -> Result<BorderStyle, IpcError> {
     })
 }
 
+struct PresentLayerHead {
+    snapshot: u64,
+    width: u32,
+    height: u32,
+    x: i32,
+    y: i32,
+    tile_width: u32,
+    tile_height: u32,
+    format_raw: u32,
+    stack: u32,
+    border: BorderStyle,
+    src_x: i32,
+    src_y: i32,
+    clip: ClipRect,
+    dim: u8,
+    opacity: u16,
+}
+
+fn encode_present_layer_fields(out: &mut Vec<u8>, layer: &LayerMeta) {
+    put_u32(out, layer.width);
+    put_u32(out, layer.height);
+    put_i32(out, layer.x);
+    put_i32(out, layer.y);
+    put_u32(out, layer.tile_width);
+    put_u32(out, layer.tile_height);
+    put_u32(out, layer.format.to_wl());
+    put_u32(out, layer.stack);
+    put_u32(out, layer.border.width);
+    put_u32(out, layer.border.rgb);
+    put_u64(out, layer.snapshot.0);
+    put_i32(out, layer.src_x);
+    put_i32(out, layer.src_y);
+    put_i32(out, layer.clip.x);
+    put_i32(out, layer.clip.y);
+    put_u32(out, layer.clip.width);
+    put_u32(out, layer.clip.height);
+    put_u32(out, u32::from(layer.dim));
+    put_u32(out, u32::from(layer.opacity));
+}
+
+fn decode_present_layer_head(cur: &mut Cursor<'_>) -> Result<PresentLayerHead, IpcError> {
+    Ok(PresentLayerHead {
+        width: cur.u32()?,
+        height: cur.u32()?,
+        x: cur.i32()?,
+        y: cur.i32()?,
+        tile_width: cur.u32()?,
+        tile_height: cur.u32()?,
+        format_raw: cur.u32()?,
+        stack: cur.u32()?,
+        border: decode_border(cur)?,
+        snapshot: cur.u64()?,
+        src_x: cur.i32()?,
+        src_y: cur.i32()?,
+        clip: ClipRect {
+            x: cur.i32()?,
+            y: cur.i32()?,
+            width: cur.u32()?,
+            height: cur.u32()?,
+        },
+        dim: u8::try_from(cur.u32()?).map_err(|_| IpcError::Protocol("invalid dim"))?,
+        opacity: u16::try_from(cur.u32()?).map_err(|_| IpcError::Protocol("invalid opacity"))?,
+    })
+}
+
+fn decode_present_layer(
+    head: PresentLayerHead,
+    connection: u64,
+    surface: u64,
+    generation: u64,
+) -> Result<LayerMeta, IpcError> {
+    let format = PixelFormat::from_wl(head.format_raw)
+        .ok_or(IpcError::Protocol("unsupported pixel format"))?;
+    Ok(LayerMeta {
+        surface: SurfaceKey {
+            connection: crate::core::ConnectionId(connection),
+            surface,
+        },
+        snapshot: SnapshotId(head.snapshot),
+        generation,
+        width: head.width,
+        height: head.height,
+        x: head.x,
+        y: head.y,
+        tile_width: head.tile_width,
+        tile_height: head.tile_height,
+        format,
+        stack: head.stack,
+        border: head.border,
+        src_x: head.src_x,
+        src_y: head.src_y,
+        clip: head.clip,
+        dim: head.dim,
+        opacity: head.opacity,
+    })
+}
+
+fn encode_layer_entries(
+    out: &mut Vec<u8>,
+    layers: &[LayerMeta],
+    mismatch: &'static str,
+) -> Result<(), IpcError> {
+    for (index, layer) in layers.iter().enumerate() {
+        validate_layer_meta(layer)?;
+        if layer.stack as usize != index {
+            return Err(IpcError::Protocol(mismatch));
+        }
+        encode_layer_meta(out, layer);
+    }
+    Ok(())
+}
+
+fn encode_arena_layer_entries(
+    out: &mut Vec<u8>,
+    layers: &[ArenaLayer],
+    mismatch: &'static str,
+) -> Result<(), IpcError> {
+    for (index, layer) in layers.iter().enumerate() {
+        validate_arena_slice(&layer.meta, layer.offset, layer.len)?;
+        if layer.meta.stack as usize != index {
+            return Err(IpcError::Protocol(mismatch));
+        }
+        encode_layer_meta(out, &layer.meta);
+        put_u64(out, layer.offset);
+        put_u64(out, layer.len);
+    }
+    Ok(())
+}
+
+fn decode_layer_entries(
+    cur: &mut Cursor<'_>,
+    count: usize,
+    mismatch: &'static str,
+) -> Result<Vec<LayerMeta>, IpcError> {
+    let mut layers = Vec::with_capacity(count);
+    for index in 0..count {
+        let meta = decode_layer_meta(cur)?;
+        if meta.stack as usize != index {
+            return Err(IpcError::Protocol(mismatch));
+        }
+        layers.push(meta);
+    }
+    Ok(layers)
+}
+
+fn decode_arena_layer_entries(
+    cur: &mut Cursor<'_>,
+    count: usize,
+    mismatch: &'static str,
+) -> Result<Vec<ArenaLayer>, IpcError> {
+    let mut layers = Vec::with_capacity(count);
+    for index in 0..count {
+        let meta = decode_layer_meta(cur)?;
+        if meta.stack as usize != index {
+            return Err(IpcError::Protocol(mismatch));
+        }
+        let offset = cur.u64()?;
+        let len = cur.u64()?;
+        validate_arena_slice(&meta, offset, len)?;
+        layers.push(ArenaLayer { meta, offset, len });
+    }
+    Ok(layers)
+}
+
 fn decode_layer_meta(cur: &mut Cursor<'_>) -> Result<LayerMeta, IpcError> {
     let connection = cur.u64()?;
     let surface = cur.u64()?;
@@ -677,13 +841,7 @@ pub fn encode_message_into(msg: &Message, out: &mut Vec<u8>) -> Result<(), IpcEr
             if layers.len() > MAX_LAYERS {
                 return Err(IpcError::Protocol("too many layers"));
             }
-            for (index, layer) in layers.iter().enumerate() {
-                validate_layer_meta(layer)?;
-                if layer.stack as usize != index {
-                    return Err(IpcError::Protocol("hello layer stack order mismatch"));
-                }
-                encode_layer_meta(out, layer);
-            }
+            encode_layer_entries(out, layers, "hello layer stack order mismatch")?;
             (KIND_HELLO, *epoch, *seq, layers.len() as u64, 0, 0, 0)
         }
         Message::Present {
@@ -696,25 +854,7 @@ pub fn encode_message_into(msg: &Message, out: &mut Vec<u8>) -> Result<(), IpcEr
             validate_layer_meta(layer)?;
             validate_damage_rects(damage)?;
             validate_snapshot_damage(snapshot_damage, layer)?;
-            put_u32(out, layer.width);
-            put_u32(out, layer.height);
-            put_i32(out, layer.x);
-            put_i32(out, layer.y);
-            put_u32(out, layer.tile_width);
-            put_u32(out, layer.tile_height);
-            put_u32(out, layer.format.to_wl());
-            put_u32(out, layer.stack);
-            put_u32(out, layer.border.width);
-            put_u32(out, layer.border.rgb);
-            put_u64(out, layer.snapshot.0);
-            put_i32(out, layer.src_x);
-            put_i32(out, layer.src_y);
-            put_i32(out, layer.clip.x);
-            put_i32(out, layer.clip.y);
-            put_u32(out, layer.clip.width);
-            put_u32(out, layer.clip.height);
-            put_u32(out, u32::from(layer.dim));
-            put_u32(out, u32::from(layer.opacity));
+            encode_present_layer_fields(out, layer);
             put_u32(out, snapshot_damage.len() as u32);
             encode_damage_rects(out, damage);
             encode_damage_rects(out, snapshot_damage);
@@ -732,15 +872,7 @@ pub fn encode_message_into(msg: &Message, out: &mut Vec<u8>) -> Result<(), IpcEr
             if layers.len() > MAX_LAYERS {
                 return Err(IpcError::Protocol("too many layers"));
             }
-            for (index, layer) in layers.iter().enumerate() {
-                validate_arena_slice(&layer.meta, layer.offset, layer.len)?;
-                if layer.meta.stack as usize != index {
-                    return Err(IpcError::Protocol("hello arena layer stack order mismatch"));
-                }
-                encode_layer_meta(out, &layer.meta);
-                put_u64(out, layer.offset);
-                put_u64(out, layer.len);
-            }
+            encode_arena_layer_entries(out, layers, "hello arena layer stack order mismatch")?;
             (KIND_HELLO_ARENA, *epoch, *seq, layers.len() as u64, 0, 0, 0)
         }
         Message::Scene {
@@ -753,13 +885,7 @@ pub fn encode_message_into(msg: &Message, out: &mut Vec<u8>) -> Result<(), IpcEr
                 return Err(IpcError::Protocol("too many layers"));
             }
             validate_damage_rects(damage)?;
-            for (index, layer) in layers.iter().enumerate() {
-                validate_layer_meta(layer)?;
-                if layer.stack as usize != index {
-                    return Err(IpcError::Protocol("scene layer stack order mismatch"));
-                }
-                encode_layer_meta(out, layer);
-            }
+            encode_layer_entries(out, layers, "scene layer stack order mismatch")?;
             encode_damage_rects(out, damage);
             (
                 KIND_SCENE,
@@ -781,15 +907,7 @@ pub fn encode_message_into(msg: &Message, out: &mut Vec<u8>) -> Result<(), IpcEr
                 return Err(IpcError::Protocol("too many layers"));
             }
             validate_damage_rects(damage)?;
-            for (index, layer) in layers.iter().enumerate() {
-                validate_arena_slice(&layer.meta, layer.offset, layer.len)?;
-                if layer.meta.stack as usize != index {
-                    return Err(IpcError::Protocol("scene arena layer stack order mismatch"));
-                }
-                encode_layer_meta(out, &layer.meta);
-                put_u64(out, layer.offset);
-                put_u64(out, layer.len);
-            }
+            encode_arena_layer_entries(out, layers, "scene arena layer stack order mismatch")?;
             encode_damage_rects(out, damage);
             (
                 KIND_SCENE_ARENA,
@@ -812,13 +930,7 @@ pub fn encode_message_into(msg: &Message, out: &mut Vec<u8>) -> Result<(), IpcEr
             if layers.len() > MAX_LAYERS {
                 return Err(IpcError::Protocol("too many layers"));
             }
-            for (index, layer) in layers.iter().enumerate() {
-                validate_layer_meta(layer)?;
-                if layer.stack as usize != index {
-                    return Err(IpcError::Protocol("capture layer stack order mismatch"));
-                }
-                encode_layer_meta(out, layer);
-            }
+            encode_layer_entries(out, layers, "capture layer stack order mismatch")?;
             (
                 KIND_CAPTURE,
                 *epoch,
@@ -840,17 +952,7 @@ pub fn encode_message_into(msg: &Message, out: &mut Vec<u8>) -> Result<(), IpcEr
             if layers.len() > MAX_LAYERS {
                 return Err(IpcError::Protocol("too many layers"));
             }
-            for (index, layer) in layers.iter().enumerate() {
-                validate_arena_slice(&layer.meta, layer.offset, layer.len)?;
-                if layer.meta.stack as usize != index {
-                    return Err(IpcError::Protocol(
-                        "capture arena layer stack order mismatch",
-                    ));
-                }
-                encode_layer_meta(out, &layer.meta);
-                put_u64(out, layer.offset);
-                put_u64(out, layer.len);
-            }
+            encode_arena_layer_entries(out, layers, "capture arena layer stack order mismatch")?;
             (
                 KIND_CAPTURE_ARENA,
                 *epoch,
@@ -906,25 +1008,7 @@ pub fn encode_message_into(msg: &Message, out: &mut Vec<u8>) -> Result<(), IpcEr
         } => {
             validate_arena_slice(layer, *offset, *len)?;
             validate_damage_rects(damage)?;
-            put_u32(out, layer.width);
-            put_u32(out, layer.height);
-            put_i32(out, layer.x);
-            put_i32(out, layer.y);
-            put_u32(out, layer.tile_width);
-            put_u32(out, layer.tile_height);
-            put_u32(out, layer.format.to_wl());
-            put_u32(out, layer.stack);
-            put_u32(out, layer.border.width);
-            put_u32(out, layer.border.rgb);
-            put_u64(out, layer.snapshot.0);
-            put_i32(out, layer.src_x);
-            put_i32(out, layer.src_y);
-            put_i32(out, layer.clip.x);
-            put_i32(out, layer.clip.y);
-            put_u32(out, layer.clip.width);
-            put_u32(out, layer.clip.height);
-            put_u32(out, u32::from(layer.dim));
-            put_u32(out, u32::from(layer.opacity));
+            encode_present_layer_fields(out, layer);
             put_u64(out, *offset);
             put_u64(out, *len);
             encode_damage_rects(out, damage);
@@ -1058,14 +1142,8 @@ pub fn decode_message(
             if payload_len != count * LAYER_RECORD_LEN {
                 return Err(IpcError::Protocol("hello payload length"));
             }
-            let mut layers = Vec::with_capacity(count);
-            for index in 0..count {
-                let meta = decode_layer_meta(&mut payload)?;
-                if meta.stack as usize != index {
-                    return Err(IpcError::Protocol("hello layer stack order mismatch"));
-                }
-                layers.push(meta);
-            }
+            let layers =
+                decode_layer_entries(&mut payload, count, "hello layer stack order mismatch")?;
             if payload.remaining() != 0 {
                 return Err(IpcError::Protocol("trailing hello bytes"));
             }
@@ -1080,28 +1158,7 @@ pub fn decode_message(
             if payload_len < PRESENT_PAYLOAD_LEN + damage_count * DAMAGE_RECT_LEN {
                 return Err(IpcError::Protocol("present payload length"));
             }
-            let width = payload.u32()?;
-            let height = payload.u32()?;
-            let x = payload.i32()?;
-            let y = payload.i32()?;
-            let tile_width = payload.u32()?;
-            let tile_height = payload.u32()?;
-            let format_raw = payload.u32()?;
-            let stack = payload.u32()?;
-            let border = decode_border(&mut payload)?;
-            let snapshot = payload.u64()?;
-            let src_x = payload.i32()?;
-            let src_y = payload.i32()?;
-            let clip = ClipRect {
-                x: payload.i32()?,
-                y: payload.i32()?,
-                width: payload.u32()?,
-                height: payload.u32()?,
-            };
-            let dim =
-                u8::try_from(payload.u32()?).map_err(|_| IpcError::Protocol("invalid dim"))?;
-            let opacity =
-                u16::try_from(payload.u32()?).map_err(|_| IpcError::Protocol("invalid opacity"))?;
+            let head = decode_present_layer_head(&mut payload)?;
             let snapshot_damage_count = usize::try_from(payload.u32()?)
                 .map_err(|_| IpcError::Protocol("snapshot damage count"))?;
             if snapshot_damage_count > MAX_DAMAGE_RECTS {
@@ -1112,30 +1169,7 @@ pub fn decode_message(
             {
                 return Err(IpcError::Protocol("present payload length"));
             }
-            let format = PixelFormat::from_wl(format_raw)
-                .ok_or(IpcError::Protocol("unsupported pixel format"))?;
-            let layer = LayerMeta {
-                surface: SurfaceKey {
-                    connection: crate::core::ConnectionId(arg0),
-                    surface: arg1,
-                },
-                snapshot: SnapshotId(snapshot),
-                generation: arg2,
-                width,
-                height,
-                x,
-                y,
-                tile_width,
-                tile_height,
-                format,
-                stack,
-                border,
-                src_x,
-                src_y,
-                clip,
-                dim,
-                opacity,
-            };
+            let layer = decode_present_layer(head, arg0, arg1, arg2)?;
             validate_layer_meta(&layer)?;
             let damage = decode_damage_rects(&mut payload, damage_count)?;
             let snapshot_damage = decode_damage_rects(&mut payload, snapshot_damage_count)?;
@@ -1162,17 +1196,11 @@ pub fn decode_message(
             if payload_len != count * ARENA_LAYER_RECORD_LEN {
                 return Err(IpcError::Protocol("hello arena payload length"));
             }
-            let mut layers = Vec::with_capacity(count);
-            for index in 0..count {
-                let meta = decode_layer_meta(&mut payload)?;
-                if meta.stack as usize != index {
-                    return Err(IpcError::Protocol("hello arena layer stack order mismatch"));
-                }
-                let offset = payload.u64()?;
-                let len = payload.u64()?;
-                validate_arena_slice(&meta, offset, len)?;
-                layers.push(ArenaLayer { meta, offset, len });
-            }
+            let layers = decode_arena_layer_entries(
+                &mut payload,
+                count,
+                "hello arena layer stack order mismatch",
+            )?;
             if payload.remaining() != 0 {
                 return Err(IpcError::Protocol("trailing hello arena bytes"));
             }
@@ -1194,14 +1222,8 @@ pub fn decode_message(
             if payload_len != count * LAYER_RECORD_LEN + damage_count * DAMAGE_RECT_LEN {
                 return Err(IpcError::Protocol("scene payload length"));
             }
-            let mut layers = Vec::with_capacity(count);
-            for index in 0..count {
-                let meta = decode_layer_meta(&mut payload)?;
-                if meta.stack as usize != index {
-                    return Err(IpcError::Protocol("scene layer stack order mismatch"));
-                }
-                layers.push(meta);
-            }
+            let layers =
+                decode_layer_entries(&mut payload, count, "scene layer stack order mismatch")?;
             let damage = decode_damage_rects(&mut payload, damage_count)?;
             if payload.remaining() != 0 {
                 return Err(IpcError::Protocol("trailing scene bytes"));
@@ -1229,17 +1251,11 @@ pub fn decode_message(
             if payload_len != count * ARENA_LAYER_RECORD_LEN + damage_count * DAMAGE_RECT_LEN {
                 return Err(IpcError::Protocol("scene arena payload length"));
             }
-            let mut layers = Vec::with_capacity(count);
-            for index in 0..count {
-                let meta = decode_layer_meta(&mut payload)?;
-                if meta.stack as usize != index {
-                    return Err(IpcError::Protocol("scene arena layer stack order mismatch"));
-                }
-                let offset = payload.u64()?;
-                let len = payload.u64()?;
-                validate_arena_slice(&meta, offset, len)?;
-                layers.push(ArenaLayer { meta, offset, len });
-            }
+            let layers = decode_arena_layer_entries(
+                &mut payload,
+                count,
+                "scene arena layer stack order mismatch",
+            )?;
             let damage = decode_damage_rects(&mut payload, damage_count)?;
             if payload.remaining() != 0 {
                 return Err(IpcError::Protocol("trailing scene arena bytes"));
@@ -1260,54 +1276,10 @@ pub fn decode_message(
             if payload_len != PRESENT_ARENA_PAYLOAD_LEN + damage_count * DAMAGE_RECT_LEN {
                 return Err(IpcError::Protocol("present arena payload length"));
             }
-            let width = payload.u32()?;
-            let height = payload.u32()?;
-            let x = payload.i32()?;
-            let y = payload.i32()?;
-            let tile_width = payload.u32()?;
-            let tile_height = payload.u32()?;
-            let format_raw = payload.u32()?;
-            let stack = payload.u32()?;
-            let border = decode_border(&mut payload)?;
-            let snapshot = payload.u64()?;
-            let src_x = payload.i32()?;
-            let src_y = payload.i32()?;
-            let clip = ClipRect {
-                x: payload.i32()?,
-                y: payload.i32()?,
-                width: payload.u32()?,
-                height: payload.u32()?,
-            };
-            let dim =
-                u8::try_from(payload.u32()?).map_err(|_| IpcError::Protocol("invalid dim"))?;
-            let opacity =
-                u16::try_from(payload.u32()?).map_err(|_| IpcError::Protocol("invalid opacity"))?;
+            let head = decode_present_layer_head(&mut payload)?;
             let offset = payload.u64()?;
             let len = payload.u64()?;
-            let format = PixelFormat::from_wl(format_raw)
-                .ok_or(IpcError::Protocol("unsupported pixel format"))?;
-            let layer = LayerMeta {
-                surface: SurfaceKey {
-                    connection: crate::core::ConnectionId(arg0),
-                    surface: arg1,
-                },
-                snapshot: SnapshotId(snapshot),
-                generation: arg2,
-                width,
-                height,
-                x,
-                y,
-                tile_width,
-                tile_height,
-                format,
-                stack,
-                border,
-                src_x,
-                src_y,
-                clip,
-                dim,
-                opacity,
-            };
+            let layer = decode_present_layer(head, arg0, arg1, arg2)?;
             validate_arena_slice(&layer, offset, len)?;
             let damage = decode_damage_rects(&mut payload, damage_count)?;
             if payload.remaining() != 0 {
@@ -1407,14 +1379,8 @@ pub fn decode_message(
             if payload_len != count * LAYER_RECORD_LEN {
                 return Err(IpcError::Protocol("capture payload length"));
             }
-            let mut layers = Vec::with_capacity(count);
-            for index in 0..count {
-                let meta = decode_layer_meta(&mut payload)?;
-                if meta.stack as usize != index {
-                    return Err(IpcError::Protocol("capture layer stack order mismatch"));
-                }
-                layers.push(meta);
-            }
+            let layers =
+                decode_layer_entries(&mut payload, count, "capture layer stack order mismatch")?;
             if payload.remaining() != 0 {
                 return Err(IpcError::Protocol("trailing capture bytes"));
             }
@@ -1440,19 +1406,11 @@ pub fn decode_message(
             if payload_len != count * ARENA_LAYER_RECORD_LEN {
                 return Err(IpcError::Protocol("capture arena payload length"));
             }
-            let mut layers = Vec::with_capacity(count);
-            for index in 0..count {
-                let meta = decode_layer_meta(&mut payload)?;
-                if meta.stack as usize != index {
-                    return Err(IpcError::Protocol(
-                        "capture arena layer stack order mismatch",
-                    ));
-                }
-                let offset = payload.u64()?;
-                let len = payload.u64()?;
-                validate_arena_slice(&meta, offset, len)?;
-                layers.push(ArenaLayer { meta, offset, len });
-            }
+            let layers = decode_arena_layer_entries(
+                &mut payload,
+                count,
+                "capture arena layer stack order mismatch",
+            )?;
             if payload.remaining() != 0 {
                 return Err(IpcError::Protocol("trailing capture arena bytes"));
             }

@@ -190,6 +190,40 @@ impl SessionState {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn input_reject_restore_pointer(
+        &mut self,
+        previous: (i32, i32),
+        connection: ConnectionId,
+        code: ControlErrorCode,
+        action: &InputAction,
+        window_id: u64,
+        expected_layout_generation: Option<u64>,
+    ) -> String {
+        self.agent_restore_pointer(previous, connection);
+        self.input_reject(code, action, window_id, expected_layout_generation)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn input_success_for_target(
+        &mut self,
+        window_id: u64,
+        action: &InputAction,
+        status: &str,
+        count: u64,
+        generations: (u64, u64, u64),
+    ) -> String {
+        self.input_success(
+            window_id,
+            action,
+            status,
+            count,
+            generations.0,
+            generations.1,
+            generations.2,
+        )
+    }
+
     /// Synchronous authority dispatch for one closed `input` request. Returns
     /// the canonical response JSON (no trailing newline).
     #[allow(clippy::too_many_arguments)]
@@ -272,6 +306,11 @@ impl SessionState {
         let content_generation = capture_content_generation(&hierarchy.layers);
         let geometry_generation = self.layout_generation;
         let hierarchy_generation = hierarchy.hierarchy_generation;
+        let generations = (
+            content_generation,
+            geometry_generation,
+            hierarchy_generation,
+        );
         if let Some(expected) = expected_hierarchy_generation {
             if expected != hierarchy_generation {
                 return self.input_reject_hierarchy(
@@ -317,15 +356,7 @@ impl SessionState {
                     Ok(count) => {
                         self.bump_state_generation();
                         let status = Self::input_status(count, false);
-                        self.input_success(
-                            window_id,
-                            action,
-                            status,
-                            count,
-                            content_generation,
-                            geometry_generation,
-                            hierarchy_generation,
-                        )
+                        self.input_success_for_target(window_id, action, status, count, generations)
                     }
                     Err(_) => self.input_reject(
                         ControlErrorCode::StateRejected,
@@ -376,15 +407,7 @@ impl SessionState {
                 match self.agent_key_tap(focus, keycode, modifiers) {
                     Ok(count) => {
                         let status = Self::input_status(count, false);
-                        self.input_success(
-                            window_id,
-                            action,
-                            status,
-                            count,
-                            content_generation,
-                            geometry_generation,
-                            hierarchy_generation,
-                        )
+                        self.input_success_for_target(window_id, action, status, count, generations)
                     }
                     Err(_) => self.input_reject(
                         ControlErrorCode::StateRejected,
@@ -479,7 +502,9 @@ impl SessionState {
                 let move_count = match self.agent_pointer_move(dx, dy, root.connection) {
                     Ok(count) => count,
                     Err(_) => {
-                        return self.input_reject(
+                        return self.input_reject_restore_pointer(
+                            previous,
+                            root.connection,
                             ControlErrorCode::StateRejected,
                             action,
                             window_id,
@@ -492,8 +517,9 @@ impl SessionState {
                         && self.hierarchy.root_of(focus) == Some(root)
                 });
                 if !focus_ok {
-                    self.agent_restore_pointer(previous, root.connection);
-                    return self.input_reject(
+                    return self.input_reject_restore_pointer(
+                        previous,
+                        root.connection,
                         ControlErrorCode::NoTarget,
                         action,
                         window_id,
@@ -503,14 +529,12 @@ impl SessionState {
                 match action {
                     InputAction::PointerMove { .. } => {
                         let status = Self::input_status(move_count, false);
-                        self.input_success(
+                        self.input_success_for_target(
                             window_id,
                             action,
                             status,
                             move_count,
-                            content_generation,
-                            geometry_generation,
-                            hierarchy_generation,
+                            generations,
                         )
                     }
                     InputAction::PointerClick { button, .. } => {
@@ -519,8 +543,9 @@ impl SessionState {
                             match self.agent_pointer_button(button, true, root.connection) {
                                 Ok(value) => value,
                                 Err(_) => {
-                                    self.agent_restore_pointer(previous, root.connection);
-                                    return self.input_reject(
+                                    return self.input_reject_restore_pointer(
+                                        previous,
+                                        root.connection,
                                         ControlErrorCode::StateRejected,
                                         action,
                                         window_id,
@@ -532,14 +557,12 @@ impl SessionState {
                             InputResult::Consumed => {
                                 let total = move_count.saturating_add(press_count);
                                 let status = Self::input_status(total, true);
-                                self.input_success(
+                                self.input_success_for_target(
                                     window_id,
                                     action,
                                     status,
                                     total,
-                                    content_generation,
-                                    geometry_generation,
-                                    hierarchy_generation,
+                                    generations,
                                 )
                             }
                             InputResult::Applied | InputResult::NoFocus => {
@@ -564,25 +587,22 @@ impl SessionState {
                                     .saturating_add(press_count)
                                     .saturating_add(release_count);
                                 let status = Self::input_status(total, false);
-                                self.input_success(
+                                self.input_success_for_target(
                                     window_id,
                                     action,
                                     status,
                                     total,
-                                    content_generation,
-                                    geometry_generation,
-                                    hierarchy_generation,
+                                    generations,
                                 )
                             }
-                            _ => {
-                                self.agent_restore_pointer(previous, root.connection);
-                                self.input_reject(
-                                    ControlErrorCode::StateRejected,
-                                    action,
-                                    window_id,
-                                    expected_layout_generation,
-                                )
-                            }
+                            _ => self.input_reject_restore_pointer(
+                                previous,
+                                root.connection,
+                                ControlErrorCode::StateRejected,
+                                action,
+                                window_id,
+                                expected_layout_generation,
+                            ),
                         }
                     }
                     InputAction::PointerAxis { axis, value, .. } => {
@@ -595,8 +615,9 @@ impl SessionState {
                             {
                                 Ok(value) => value,
                                 Err(_) => {
-                                    self.agent_restore_pointer(previous, root.connection);
-                                    return self.input_reject(
+                                    return self.input_reject_restore_pointer(
+                                        previous,
+                                        root.connection,
                                         ControlErrorCode::StateRejected,
                                         action,
                                         window_id,
@@ -605,8 +626,9 @@ impl SessionState {
                                 }
                             };
                         if !matches!(result, InputResult::Applied | InputResult::NoFocus) {
-                            self.agent_restore_pointer(previous, root.connection);
-                            return self.input_reject(
+                            return self.input_reject_restore_pointer(
+                                previous,
+                                root.connection,
                                 ControlErrorCode::StateRejected,
                                 action,
                                 window_id,
@@ -615,15 +637,7 @@ impl SessionState {
                         }
                         let total = move_count.saturating_add(axis_count);
                         let status = Self::input_status(total, false);
-                        self.input_success(
-                            window_id,
-                            action,
-                            status,
-                            total,
-                            content_generation,
-                            geometry_generation,
-                            hierarchy_generation,
-                        )
+                        self.input_success_for_target(window_id, action, status, total, generations)
                     }
                     InputAction::Key { .. } | InputAction::Text(_) => unreachable!(),
                 }

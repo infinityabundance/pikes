@@ -579,6 +579,16 @@ impl SessionState {
         Ok(capture_id)
     }
 
+    fn take_capture_pending(&mut self, epoch: u64, capture_id: u64) -> Option<PendingCapture> {
+        if epoch != self.core.epoch.0 {
+            return None;
+        }
+        let pending = self.capture_pending.remove(&capture_id)?;
+        self.worker.shadow.remove_capture(capture_id);
+        self.flush_arena_retire();
+        Some(pending)
+    }
+
     pub(super) fn capture_finish_success(
         &mut self,
         epoch: u64,
@@ -588,14 +598,9 @@ impl SessionState {
         byte_len: u64,
         hash: u64,
     ) {
-        if epoch != self.core.epoch.0 {
-            return;
-        }
-        let Some(pending) = self.capture_pending.remove(&capture_id) else {
+        let Some(pending) = self.take_capture_pending(epoch, capture_id) else {
             return;
         };
-        self.worker.shadow.remove_capture(capture_id);
-        self.flush_arena_retire();
         if self.core.lock_active() || self.lock_phase != SessionLockPhase::Unlocked {
             let done = self.capture_fail(pending, CaptureOutcome::Unavailable);
             self.capture_done.insert(capture_id, done);
@@ -628,14 +633,9 @@ impl SessionState {
     }
 
     pub(super) fn capture_finish_failed(&mut self, epoch: u64, capture_id: u64, _code: u32) {
-        if epoch != self.core.epoch.0 {
-            return;
-        }
-        let Some(pending) = self.capture_pending.remove(&capture_id) else {
+        let Some(pending) = self.take_capture_pending(epoch, capture_id) else {
             return;
         };
-        self.worker.shadow.remove_capture(capture_id);
-        self.flush_arena_retire();
         let done = self.capture_fail(pending, CaptureOutcome::Unavailable);
         self.capture_done.insert(capture_id, done);
     }

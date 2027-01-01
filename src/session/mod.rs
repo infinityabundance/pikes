@@ -23,6 +23,7 @@ mod input_source;
 mod keymap;
 mod lock_auth;
 mod selection;
+mod shortcuts_inhibit;
 mod snapshot;
 mod status;
 mod surface;
@@ -33,8 +34,8 @@ mod wm;
 use admission::AdmissionPhase;
 #[cfg(feature = "lab-hooks")]
 pub use hooks::{
-    OutputFault, OutputFaultStage, TestPresenterFail, TestPresenterFailKind, TestStatusExit,
-    TestStatusStall,
+    parse_output_fault_spec, OutputFault, OutputFaultStage, TestPresenterFail,
+    TestPresenterFailKind, TestStatusExit, TestStatusStall,
 };
 use in_process::InProcessRenderOp;
 use input_source::InputSourceConnection;
@@ -1142,6 +1143,7 @@ pub struct SessionState {
     pub(crate) positioners: std::collections::HashMap<ObjectId, crate::core::surface::Positioner>,
     pub(crate) decoration_records: std::collections::HashMap<ObjectId, DecorationRecord>,
     pub(crate) selection: selection::SelectionState,
+    pub(crate) shortcuts_inhibit: shortcuts_inhibit::ShortcutsInhibitState,
     pub(crate) idle: idle::IdleAuthority,
     pub(crate) focus_grab: focus_grab::FocusGrabState,
     pub(crate) foreign_toplevel: foreign_toplevel::ForeignToplevelState,
@@ -1345,17 +1347,7 @@ impl SessionState {
     }
 
     fn record_journal(&mut self, event: JournalEvent) {
-        let epoch = self.core.epoch.0;
-        let generation = self.state_generation;
-        let layout_generation = self.layout_generation;
-        let presentation_seq = self.core.presented_seq;
-        self.journal.record_full(
-            epoch,
-            generation,
-            layout_generation,
-            presentation_seq,
-            event,
-        );
+        self.record_journal_at(self.core.epoch.0, event);
     }
 
     fn record_journal_at(&mut self, epoch: u64, event: JournalEvent) {
@@ -2009,6 +2001,28 @@ impl SessionState {
 
     /// Deliver one snapshot-file-backed authority-to-worker message, cloning
     /// owned descriptors when the message must wait in the outbound queue.
+    fn enqueue_worker_files_message(
+        &mut self,
+        message: Message,
+        snapshot_ids: &[SnapshotId],
+        label: &'static str,
+        note: impl FnOnce(&mut Self),
+    ) -> bool {
+        let cloned = {
+            let files = snapshot_files(&self.snapshots, snapshot_ids);
+            clone_snapshot_fds(&files)
+        };
+        let owned = match cloned {
+            Ok(owned) => owned,
+            Err(e) => return self.snapshot_clone_failed(e, label),
+        };
+        let sent = self.enqueue_worker_message(message, owned, WorkerStateEffect::None);
+        if sent {
+            note(self);
+        }
+        sent
+    }
+
     fn send_worker_message_files(
         &mut self,
         message: Message,
@@ -2017,19 +2031,7 @@ impl SessionState {
         note: impl FnOnce(&mut Self),
     ) -> bool {
         if !self.worker_outbound.is_empty() {
-            let cloned = {
-                let files = snapshot_files(&self.snapshots, snapshot_ids);
-                clone_snapshot_fds(&files)
-            };
-            let owned = match cloned {
-                Ok(owned) => owned,
-                Err(e) => return self.snapshot_clone_failed(e, label),
-            };
-            let sent = self.enqueue_worker_message(message, owned, WorkerStateEffect::None);
-            if sent {
-                note(self);
-            }
-            return sent;
+            return self.enqueue_worker_files_message(message, snapshot_ids, label, note);
         }
         let result = {
             let files = snapshot_files(&self.snapshots, snapshot_ids);
@@ -2048,19 +2050,7 @@ impl SessionState {
                 true
             }
             Err(IpcError::WouldBlock) => {
-                let cloned = {
-                    let files = snapshot_files(&self.snapshots, snapshot_ids);
-                    clone_snapshot_fds(&files)
-                };
-                let owned = match cloned {
-                    Ok(owned) => owned,
-                    Err(e) => return self.snapshot_clone_failed(e, label),
-                };
-                let sent = self.enqueue_worker_message(message, owned, WorkerStateEffect::None);
-                if sent {
-                    note(self);
-                }
-                sent
+                self.enqueue_worker_files_message(message, snapshot_ids, label, note)
             }
             Err(e) => {
                 self.set_last_error(format!("send {label}: {e}"));
@@ -2885,13 +2875,7 @@ impl SessionState {
         }
     }
 
-    fn retire_or_kill_current(&mut self, reason: FailureReason) {
-        // Revoke nested worker input ownership immediately on retirement,
-        // before dropping worker IPC or scheduling any replacement.
-        self.fence_worker_input();
-        self.worker_parent_acknowledged = false;
-        // The current epoch can no longer apply pending layer operations.
-        // Older epochs remain quarantined via `retired` until reaped.
+    fn detach_worker_epoch_state(&mut self) {
         self.clear_worker_outbound();
         self.worker.shadow.clear();
         self.worker_sent_layers.clear();
@@ -2902,6 +2886,60 @@ impl SessionState {
         {
             self.worker.current_fault_marker = None;
         }
+    }
+
+    fn lock_owner_disconnect_pending(&self, connection: ConnectionId) -> bool {
+        self.lock_owner_connection == Some(connection)
+            && self.clients.is_disconnect_pending(connection)
+    }
+
+    fn reject_commit_callbacks(
+        &mut self,
+        err: &StateError,
+        callbacks: Vec<wl_callback::WlCallback>,
+        snapshot: SnapshotId,
+    ) {
+        self.note_commit_rejected(err);
+        self.set_last_error(format!("commit rejected: {err:?}"));
+        self.complete_callbacks_now(callbacks);
+        self.release_snapshot(snapshot);
+    }
+
+    fn sync_layer_state_change(&mut self, key: SurfaceKey, state: LayerState, mapped: bool) {
+        let before = self.layer_stack.get(key).cloned();
+        self.layer_stack.set_state(key, state);
+        self.layer_stack.set_mapped(key, mapped);
+        if crate::core::layer::surface_layout_state_differs(
+            before.as_ref(),
+            self.layer_stack.get(key),
+        ) {
+            self.bump_layout_generation();
+        }
+        self.wm_enforce_focus_geometry();
+    }
+
+    fn remove_tracked_surface(&mut self, key: SurfaceKey, xdg: bool, layer: bool) {
+        if let Some(surface) = self.surfaces.remove(&key) {
+            let id = surface.id();
+            self.surface_keys.remove(&id);
+            if xdg {
+                self.xdg_records.remove(&id);
+            }
+            if layer {
+                self.layer_records.remove(&id);
+            }
+        }
+        self.generations.remove(&key);
+    }
+
+    fn retire_or_kill_current(&mut self, reason: FailureReason) {
+        // Revoke nested worker input ownership immediately on retirement,
+        // before dropping worker IPC or scheduling any replacement.
+        self.fence_worker_input();
+        self.worker_parent_acknowledged = false;
+        // The current epoch can no longer apply pending layer operations.
+        // Older epochs remain quarantined via `retired` until reaped.
+        self.detach_worker_epoch_state();
         let child = self.worker.child.take();
         let ipc = self.worker.ipc.take();
         if child.is_none() && ipc.is_none() {
@@ -3272,6 +3310,7 @@ impl SessionState {
             self.forget_foreign_toplevel_connection(connection);
             self.forget_hyprland_mapping_connection(connection);
             self.forget_focus_grab_connection(connection);
+            self.forget_shortcuts_inhibit_connection(connection);
             self.forget_global_shortcuts_connection(connection);
             self.forget_idle_connection(connection);
             self.forget_client_input(connection);
@@ -3292,18 +3331,23 @@ impl SessionState {
         self.cancel_pending_map_for_key(key);
         self.on_surface_forgotten(key);
         self.forget_focus_grab_surface(key);
+        self.forget_shortcuts_inhibit_surface(key);
         self.forget_idle_surface(key);
-        let child_keys = if self.hierarchy.nodes.contains_key(&key) && !self.is_layer_key(key) {
+        let child_keys = self.retire_child_keys(key, !self.is_layer_key(key));
+        self.remove_surface_key_inner(key);
+        if !child_keys.is_empty() {
+            self.refresh_scene_after_hierarchy_change(&child_keys);
+        }
+    }
+
+    fn retire_child_keys(&mut self, key: SurfaceKey, include: bool) -> Vec<SurfaceKey> {
+        if include && self.hierarchy.nodes.contains_key(&key) {
             self.retire_hierarchy_nodes(key, true)
                 .into_iter()
                 .filter(|removed| *removed != key)
                 .collect::<Vec<_>>()
         } else {
             Vec::new()
-        };
-        self.remove_surface_key_inner(key);
-        if !child_keys.is_empty() {
-            self.refresh_scene_after_hierarchy_change(&child_keys);
         }
     }
 
@@ -3326,21 +3370,13 @@ impl SessionState {
                 || self.lock_content_order.contains(&key);
             if is_lock_surface {
                 let connection = key.connection;
-                if self.lock_owner_connection == Some(connection)
-                    && self.clients.is_disconnect_pending(connection)
-                {
+                if self.lock_owner_disconnect_pending(connection) {
                     self.handle_lock_owner_lost(connection, true);
                 }
                 let retain = self.lock_phase == SessionLockPhase::Lost
                     && self.lock_retain_on_loss
                     && self.lock_content_order.contains(&key);
-                if let Some(surface) = self.surfaces.remove(&key) {
-                    let id = surface.id();
-                    self.surface_keys.remove(&id);
-                    self.xdg_records.remove(&id);
-                    self.layer_records.remove(&id);
-                }
-                self.generations.remove(&key);
+                self.remove_tracked_surface(key, true, true);
                 if self.lock_surface_records.contains_key(&surface_id) {
                     self.drop_lock_surface_by_surface_id(&surface_id, retain);
                 } else if !retain && self.lock_content_order.contains(&key) {
@@ -3350,12 +3386,7 @@ impl SessionState {
             }
         }
         if self.is_layer_key(key) {
-            if let Some(surface) = self.surfaces.remove(&key) {
-                let id = surface.id();
-                self.surface_keys.remove(&id);
-                self.layer_records.remove(&id);
-            }
-            self.generations.remove(&key);
+            self.remove_tracked_surface(key, false, true);
             self.drop_layer_key(key);
             return;
         }
@@ -3367,25 +3398,14 @@ impl SessionState {
             if self.wm.contains(key) || self.core.scene.contains_key(&key) {
                 self.wm_drop_window(key);
             }
-            if let Some(surface) = self.surfaces.remove(&key) {
-                let id = surface.id();
-                self.surface_keys.remove(&id);
-                self.xdg_records.remove(&id);
-                self.layer_records.remove(&id);
-            }
-            self.generations.remove(&key);
+            self.remove_tracked_surface(key, true, true);
             self.committed_surfaces.remove(&key);
             return;
         }
         // Remove input focus/geometry while the surface proxy map still has
         // any live surface (so a legal leave can reference it), then retire the
         // surface and scene entry.
-        if let Some(surface) = self.surfaces.remove(&key) {
-            let id = surface.id();
-            self.surface_keys.remove(&id);
-            self.xdg_records.remove(&id);
-        }
-        self.generations.remove(&key);
+        self.remove_tracked_surface(key, true, false);
         self.remove_unmanaged_surface_scene(key);
     }
 
@@ -3401,6 +3421,7 @@ impl SessionState {
     pub(crate) fn unmap_surface_key(&mut self, key: SurfaceKey) {
         self.cancel_pending_map_for_key(key);
         self.forget_focus_grab_surface(key);
+        self.forget_shortcuts_inhibit_surface(key);
         if let Some(node) = self.hierarchy.nodes.get_mut(&key) {
             node.mapped = false;
             node.buffer_size = None;
@@ -3455,14 +3476,8 @@ impl SessionState {
     pub(super) fn on_xdg_toplevel_destroy(&mut self, key: SurfaceKey) {
         self.cancel_pending_map_for_key(key);
         self.forget_focus_grab_surface(key);
-        let child_keys = if self.hierarchy.nodes.contains_key(&key) {
-            self.retire_hierarchy_nodes(key, true)
-                .into_iter()
-                .filter(|removed| *removed != key)
-                .collect::<Vec<_>>()
-        } else {
-            Vec::new()
-        };
+        self.forget_shortcuts_inhibit_surface(key);
+        let child_keys = self.retire_child_keys(key, true);
         if self.config.wm_enabled {
             if self.wm.contains(key) || self.core.scene.contains_key(&key) {
                 self.wm_drop_window(key);
@@ -3628,16 +3643,7 @@ impl SessionState {
 
     fn fence_worker_for_lock(&mut self) {
         let epoch = self.core.epoch;
-        self.clear_worker_outbound();
-        self.worker.shadow.clear();
-        self.worker_sent_layers.clear();
-        self.reader_epochs_dirty = true;
-        self.worker.worker_pid = None;
-        self.worker.started_at = None;
-        #[cfg(feature = "lab-hooks")]
-        {
-            self.worker.current_fault_marker = None;
-        }
+        self.detach_worker_epoch_state();
         self.worker.pending_spawn = None;
         // Non-blocking fence: signal SIGKILL and quarantine the old child/ipc
         // epoch until reaped. The epoch stays in `live_reader_epochs` so its
@@ -3849,9 +3855,7 @@ impl SessionState {
             self.complete_callbacks_now(callbacks);
             return;
         };
-        if self.lock_owner_connection == Some(connection)
-            && self.clients.is_disconnect_pending(connection)
-        {
+        if self.lock_owner_disconnect_pending(connection) {
             self.handle_lock_owner_lost(connection, true);
         }
         let new_buffer = matches!(buffer, Some(BufferAssignment::NewBuffer(_)));
@@ -4134,9 +4138,7 @@ impl SessionState {
         });
     }
 
-    fn drop_lock_surface_by_key(&mut self, key: SurfaceKey) {
-        self.lock_content_order
-            .retain(|content_key| *content_key != key);
+    fn refresh_lock_scene_after_surface_removal(&mut self) {
         if self.core.lock_active() && self.lock_phase != SessionLockPhase::Unlocked {
             let visible = self.lock_visible_layers(None);
             match self.core.reduce(Event::LockScene {
@@ -4152,6 +4154,12 @@ impl SessionState {
                 Err(err) => self.set_last_error(format!("lock scene removal rejected: {err:?}")),
             }
         }
+    }
+
+    fn drop_lock_surface_by_key(&mut self, key: SurfaceKey) {
+        self.lock_content_order
+            .retain(|content_key| *content_key != key);
+        self.refresh_lock_scene_after_surface_removal();
         self.sync_lock_input();
         self.maybe_confirm_lock();
     }
@@ -4180,21 +4188,7 @@ impl SessionState {
         }
         self.lock_content_order
             .retain(|content_key| *content_key != key);
-        if self.core.lock_active() && self.lock_phase != SessionLockPhase::Unlocked {
-            let visible = self.lock_visible_layers(None);
-            match self.core.reduce(Event::LockScene {
-                commit: None,
-                visible,
-                callback_pending: false,
-            }) {
-                Ok(effects) => {
-                    self.lock_required_generation = self.core.scene_generation;
-                    self.bump_state_generation();
-                    self.apply_effects(effects, 0);
-                }
-                Err(err) => self.set_last_error(format!("lock scene removal rejected: {err:?}")),
-            }
-        }
+        self.refresh_lock_scene_after_surface_removal();
         self.sync_lock_input();
         self.record_journal(JournalEvent::SessionLock {
             event: crate::core::journal::LockEventKind::SurfaceDestroyed,
@@ -4213,9 +4207,7 @@ impl SessionState {
         else {
             return;
         };
-        if self.lock_owner_connection == Some(connection)
-            && self.clients.is_disconnect_pending(connection)
-        {
+        if self.lock_owner_disconnect_pending(connection) {
             self.handle_lock_owner_lost(connection, true);
         }
         let retain = self.lock_phase == SessionLockPhase::Lost && self.lock_retain_on_loss;
@@ -4381,16 +4373,7 @@ impl SessionState {
             Vec::new()
         };
         if self.core.lock_active() && self.lock_phase != SessionLockPhase::Unlocked {
-            let before = self.layer_stack.get(key).cloned();
-            self.layer_stack.set_state(key, state);
-            self.layer_stack.set_mapped(key, mapped);
-            if crate::core::layer::surface_layout_state_differs(
-                before.as_ref(),
-                self.layer_stack.get(key),
-            ) {
-                self.bump_layout_generation();
-            }
-            self.wm_enforce_focus_geometry();
+            self.sync_layer_state_change(key, state, mapped);
             self.bump_state_generation();
             if removal {
                 self.remove_core_scenes(&popup_removals);
@@ -4444,16 +4427,7 @@ impl SessionState {
         if self.core.lock_active() && self.lock_phase != SessionLockPhase::Unlocked {
             match self.core.reduce(Event::RetainCommit { layer }) {
                 Ok(effects) => {
-                    let before = self.layer_stack.get(key).cloned();
-                    self.layer_stack.set_state(key, state);
-                    self.layer_stack.set_mapped(key, true);
-                    if crate::core::layer::surface_layout_state_differs(
-                        before.as_ref(),
-                        self.layer_stack.get(key),
-                    ) {
-                        self.bump_layout_generation();
-                    }
-                    self.wm_enforce_focus_geometry();
+                    self.sync_layer_state_change(key, state, true);
                     self.hidden_commits = self.hidden_commits.saturating_add(1);
                     self.bump_state_generation();
                     self.apply_effects(effects, 0);
@@ -4520,6 +4494,7 @@ impl SessionState {
 
     fn drop_layer_key(&mut self, key: SurfaceKey) {
         self.forget_focus_grab_surface(key);
+        self.forget_shortcuts_inhibit_surface(key);
         let retired = if self.hierarchy.nodes.contains_key(&key) {
             self.retire_hierarchy_nodes(key, true)
         } else {
@@ -4670,6 +4645,7 @@ impl SessionState {
         }
         if unmapping {
             self.forget_focus_grab_surface(key);
+            self.forget_shortcuts_inhibit_surface(key);
             // Null buffer unmaps the layer surface and resets it to its
             // post-get_layer_surface state while preserving protocol identity
             // and serial/acked watermark monotonicity.
@@ -4911,10 +4887,7 @@ impl SessionState {
                                         self.sync_layer_input();
                                     }
                                     Err(err) => {
-                                        self.note_commit_rejected(&err);
-                                        self.set_last_error(format!("commit rejected: {err:?}"));
-                                        self.complete_callbacks_now(callbacks);
-                                        self.release_snapshot(snapshot_id);
+                                        self.reject_commit_callbacks(&err, callbacks, snapshot_id);
                                     }
                                 }
                             }
@@ -4984,10 +4957,7 @@ impl SessionState {
                                     return;
                                 }
                                 Err(err) => {
-                                    self.note_commit_rejected(&err);
-                                    self.set_last_error(format!("commit rejected: {err:?}"));
-                                    self.complete_callbacks_now(callbacks);
-                                    self.release_snapshot(snapshot_id);
+                                    self.reject_commit_callbacks(&err, callbacks, snapshot_id);
                                     return;
                                 }
                             }
@@ -5028,10 +4998,7 @@ impl SessionState {
                                 // held by the scene in that case.
                             }
                             Err(err) => {
-                                self.note_commit_rejected(&err);
-                                self.set_last_error(format!("commit rejected: {err:?}"));
-                                self.complete_callbacks_now(callbacks);
-                                self.release_snapshot(snapshot_id);
+                                self.reject_commit_callbacks(&err, callbacks, snapshot_id);
                             }
                         }
                     }
@@ -5700,6 +5667,7 @@ pub fn run_session(mut config: SessionConfig) -> Result<(), String> {
     hyprland_mapping::create_global(&dh);
     focus_grab::create_global(&dh);
     global_shortcuts::create_global(&dh);
+    shortcuts_inhibit::create_global(&dh);
     idle::create_global(&dh);
     let output_manager_state = OutputManagerState::new_with_xdg_output::<SessionState>(&dh);
 
@@ -5764,6 +5732,7 @@ pub fn run_session(mut config: SessionConfig) -> Result<(), String> {
         positioners: std::collections::HashMap::new(),
         decoration_records: std::collections::HashMap::new(),
         selection: selection::SelectionState::default(),
+        shortcuts_inhibit: shortcuts_inhibit::ShortcutsInhibitState::default(),
         idle: idle::IdleAuthority::default(),
         focus_grab: focus_grab::FocusGrabState::default(),
         foreign_toplevel: foreign_toplevel::ForeignToplevelState::default(),
@@ -6089,6 +6058,7 @@ pub fn run_session(mut config: SessionConfig) -> Result<(), String> {
             state.sync_foreign_toplevels();
             state.sync_ext_foreign_toplevels();
             state.sync_focus_grab_state();
+            state.sync_shortcuts_inhibitors();
             state.sync_idle(Instant::now());
             if let Err(e) = display.flush_clients() {
                 state.set_last_error(format!("flush: {e}"));
@@ -6290,6 +6260,7 @@ mod tests {
         let shm_state = ShmState::new::<SessionState>(&dh, []);
         let activation = XdgActivationState::new::<SessionState>(&dh);
         let ext_foreign_toplevel_list = ForeignToplevelListState::new::<SessionState>(&dh);
+        shortcuts_inhibit::create_global(&dh);
         let output_manager_state = OutputManagerState::new_with_xdg_output::<SessionState>(&dh);
         let output = Output::new(
             "HEADLESS-1".to_string(),
@@ -6339,6 +6310,7 @@ mod tests {
             positioners: std::collections::HashMap::new(),
             decoration_records: std::collections::HashMap::new(),
             selection: selection::SelectionState::default(),
+            shortcuts_inhibit: shortcuts_inhibit::ShortcutsInhibitState::default(),
             idle: idle::IdleAuthority::default(),
             focus_grab: focus_grab::FocusGrabState::default(),
             foreign_toplevel: foreign_toplevel::ForeignToplevelState::default(),

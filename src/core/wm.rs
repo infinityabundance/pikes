@@ -2640,8 +2640,18 @@ impl Wm {
             .last()
             .copied()
             .map_or(FullscreenMode::Fullscreen, |key| self.fullscreen_mode(key));
+        self.assign_fullscreen_targets(surface, &targets, mode);
+        true
+    }
+
+    fn assign_fullscreen_targets(
+        &mut self,
+        surface: SurfaceKey,
+        targets: &[SurfaceKey],
+        mode: FullscreenMode,
+    ) {
         for key in targets {
-            if let Some(meta) = self.windows.get_mut(&key) {
+            if let Some(meta) = self.windows.get_mut(key) {
                 meta.fullscreen = FullscreenMode::None;
             }
         }
@@ -2649,7 +2659,6 @@ impl Wm {
             meta.fullscreen = mode;
         }
         self.invalidate_layout_cache();
-        true
     }
 
     /// Atomically transfer fullscreen from covering fullscreen windows to
@@ -2667,15 +2676,7 @@ impl Wm {
             return Some(false);
         }
         let (targets, mode) = self.reveal_plan_in(surface, workspace, output, area)?;
-        for key in targets {
-            if let Some(meta) = self.windows.get_mut(&key) {
-                meta.fullscreen = FullscreenMode::None;
-            }
-        }
-        if let Some(meta) = self.windows.get_mut(&surface) {
-            meta.fullscreen = mode;
-        }
-        self.invalidate_layout_cache();
+        self.assign_fullscreen_targets(surface, &targets, mode);
         Some(true)
     }
 

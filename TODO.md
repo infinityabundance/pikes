@@ -3897,7 +3897,52 @@ claim without evidence. Keep classifications honest and the authority razor-thin
   pre-D276/D277 and `requirements-v3.tsv` was not edited. Remaining missing
   required app-interop protocols are the D276 historical list above
   (unchanged apart from removing `ext_foreign_toplevel_list_v1`), plus the
-  manifest's `ext_foreign_toplevel_image_capture_source_manager_v1`,
+  `ext_foreign_toplevel_image_capture_source_manager_v1`,
+  `ext_output_image_capture_source_manager_v1`,
+  `hyprland_toplevel_export_manager_v1` and
+  `wp_single_pixel_buffer_manager_v1` rows. **D278
+  `zwp_keyboard_shortcuts_inhibit_manager_v1` (v1):** the authority now
+  advertises the unstable shortcut-inhibit manager at v1 alongside the other
+  globals and owns the protocol state in
+  `src/session/shortcuts_inhibit.rs`. `inhibit_shortcuts` binds a live
+  same-connection surface to the session's connection-bound `wl_seat`;
+  duplicate inhibition of the same surface posts protocol error
+  `already_inhibited` (0) on the manager; bounds are 32 session-wide / 8 per
+  connection (overflow inert, `destroy` works). Matching uses the surface or
+  its hierarchy root; `active` is sent on initial matching focus and each
+  focus return; focus loss deactivates silently with no `inactive` event
+  (protocol XML), and no `inactive` is ever emitted because Pikes has no
+  force-release/reactivation mechanism (documented). While an active
+  inhibitor matches focus in the WM-enabled unlocked path, `synthetic_key`
+  skips configured adapter binding dispatch and built-in Alt defaults and
+  delivers keys to the focused client; lock/non-WM paths are untouched and a
+  previously repeating binding is cleared. Inhibitor destroy, surface
+  unmap/destroy and client disconnect clean up those records; status exposes
+  truthful `shortcuts_inhibitors`/`shortcuts_inhibitors_active` counters.
+  Measured authority consolidation freed roughly 317 SLOC before ~336 SLOC of
+  feature/wiring (`src/ipc.rs` present/layer wire helpers with identical field
+  order, `core/mod.rs` pending-scene/callback/worker-use retirement helpers,
+  `core/control.rs` request-member/schema helpers, `core/wm.rs` fullscreen
+  target helper, and duplicate rejection/record/cleanup helpers across
+  `session/{mod,wayland,adapter_ipc,agent_input,capture,control_plane,hyprland_mapping,in_process,lock_auth,selection,surface,wm}.rs` plus the output-fault
+  spec parser moved to hooks); no literal, validation order, event order,
+  wire layout, journal format, test or ceiling changed. Tests:
+  `tests/keyboard_shortcuts_inhibit.rs` (v1 advertisement/bind; configured
+  chord consumed before inhibit and delivered press+release after `active`
+  with no binding fire; focus loss silent/no `inactive`, focus return re-sends
+  `active`; inhibitor and surface destroy restore shortcuts; duplicate
+  inhibitor protocol error 0). Fresh orchestrator verification: focused
+  `shell-1798820343` PASS, full `./lab/run test` 1,071/0/61
+  (`test-1798820352`), budget PASS (`budget-1798820424`): authority
+  52,309/52,400 (91 headroom), adapter Rust 13,449/13,450 unchanged,
+  deployment 72,660/72,800, authority stripped 4,675,408/4,700,000 B. No
+  differential/compat-court, live `wayland-info` re-measurement or Verified
+  parity is claimed; historical 18/71 counts remain pre-D276/D277/D278 and
+  `requirements-v3.tsv` was not edited. Remaining missing required app-interop
+  protocols are the D276 historical list minus `xdg_activation_v1`,
+  `ext_foreign_toplevel_list_v1` and
+  `zwp_keyboard_shortcuts_inhibit_manager_v1`, plus the manifest's
+  `ext_foreign_toplevel_image_capture_source_manager_v1`,
   `ext_output_image_capture_source_manager_v1`,
   `hyprland_toplevel_export_manager_v1` and
   `wp_single_pixel_buffer_manager_v1` rows.
@@ -4298,7 +4343,12 @@ claim without evidence. Keep classifications honest and the authority razor-thin
   note:** `ext_foreign_toplevel_list_v1` is now advertised at v1 for bounded
   list/title/app_id export, so the current missing list is also minus
   `ext_foreign_toplevel_list_v1`; the 18/71 counts remain the historical
-  pre-D276/D277 measurement (no new oracle `wayland-info` run). Still
+  pre-D276/D277 measurement (no new oracle `wayland-info` run). **D278
+  note:** `zwp_keyboard_shortcuts_inhibit_manager_v1` is now advertised at v1
+  with bounded authority shortcut-suppression semantics, so the current
+  missing list is also minus `zwp_keyboard_shortcuts_inhibit_manager_v1`; the
+  18/71 counts remain the historical pre-D276/D277/D278 measurement (no new
+  oracle `wayland-info` run). Still
   open: comparison/harness image builds and live comparison run, the named
   workflow rows, protocol closure, and differential parity claims (none
   claimed).

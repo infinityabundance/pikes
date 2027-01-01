@@ -1349,10 +1349,7 @@ impl SessionState {
                 }
             }
             Err(err) => {
-                self.note_commit_rejected(&err);
-                self.set_last_error(format!("commit rejected: {err:?}"));
-                self.complete_callbacks_now(callbacks);
-                self.release_snapshot(layer.snapshot);
+                self.reject_commit_callbacks(&err, callbacks, layer.snapshot);
             }
         }
     }
@@ -1381,32 +1378,8 @@ impl SessionState {
             return;
         }
         let was_new = !self.wm.contains(key);
-        if let Some(index) = self
-            .pending_maps
-            .iter()
-            .position(|pending| pending.key == key)
-        {
-            let (token, generation, deadline) = {
-                let pending = &self.pending_maps[index];
-                (pending.token, pending.generation, pending.deadline)
-            };
-            let old = std::mem::replace(
-                &mut self.pending_maps[index],
-                PendingMap {
-                    key,
-                    connection,
-                    layer,
-                    callbacks,
-                    token,
-                    generation,
-                    deadline,
-                    hierarchy: false,
-                },
-            );
-            self.complete_callbacks_now(old.callbacks);
-            self.release_snapshot(old.layer.snapshot);
-            self.adapter.note_policy_coalesced();
-            self.bump_state_generation();
+        if self.pending_maps.iter().any(|pending| pending.key == key) {
+            self.wm_coalesce_pending_map(key, connection, layer, callbacks, false);
             return;
         }
         if was_new && self.wm_unlocked() && self.adapter.rules_active() {
@@ -1459,32 +1432,8 @@ impl SessionState {
         callbacks: Vec<wl_callback::WlCallback>,
         geometry_changed: bool,
     ) -> Result<(), Vec<wl_callback::WlCallback>> {
-        if let Some(index) = self
-            .pending_maps
-            .iter()
-            .position(|pending| pending.key == key)
-        {
-            let (token, generation, deadline) = {
-                let pending = &self.pending_maps[index];
-                (pending.token, pending.generation, pending.deadline)
-            };
-            let old = std::mem::replace(
-                &mut self.pending_maps[index],
-                PendingMap {
-                    key,
-                    connection,
-                    layer,
-                    callbacks,
-                    token,
-                    generation,
-                    deadline,
-                    hierarchy: true,
-                },
-            );
-            self.complete_callbacks_now(old.callbacks);
-            self.release_snapshot(old.layer.snapshot);
-            self.adapter.note_policy_coalesced();
-            self.bump_state_generation();
+        if self.pending_maps.iter().any(|pending| pending.key == key) {
+            self.wm_coalesce_pending_map(key, connection, layer, callbacks, true);
             if geometry_changed {
                 self.bump_layout_generation();
             }
@@ -1530,6 +1479,44 @@ impl SessionState {
             self.bump_layout_generation();
         }
         Ok(())
+    }
+
+    fn wm_coalesce_pending_map(
+        &mut self,
+        key: SurfaceKey,
+        connection: ConnectionId,
+        layer: Layer,
+        callbacks: Vec<wl_callback::WlCallback>,
+        hierarchy: bool,
+    ) {
+        let Some(index) = self
+            .pending_maps
+            .iter()
+            .position(|pending| pending.key == key)
+        else {
+            return;
+        };
+        let (token, generation, deadline) = {
+            let pending = &self.pending_maps[index];
+            (pending.token, pending.generation, pending.deadline)
+        };
+        let old = std::mem::replace(
+            &mut self.pending_maps[index],
+            PendingMap {
+                key,
+                connection,
+                layer,
+                callbacks,
+                token,
+                generation,
+                deadline,
+                hierarchy,
+            },
+        );
+        self.complete_callbacks_now(old.callbacks);
+        self.release_snapshot(old.layer.snapshot);
+        self.adapter.note_policy_coalesced();
+        self.bump_state_generation();
     }
 
     fn wm_finish_pending_map(&mut self, pending: PendingMap, policy: Option<&WindowPolicy>) {
@@ -1656,10 +1643,7 @@ impl SessionState {
                 }
             }
             Err(err) => {
-                self.note_commit_rejected(&err);
-                self.set_last_error(format!("commit rejected: {err:?}"));
-                self.complete_callbacks_now(callbacks);
-                self.release_snapshot(layer.snapshot);
+                self.reject_commit_callbacks(&err, callbacks, layer.snapshot);
             }
         }
     }

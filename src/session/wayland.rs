@@ -530,6 +530,24 @@ enum KeySerialGrant {
 }
 
 impl SessionState {
+    fn surface_has_buffer_or_commit(&self, surface: &wl_surface::WlSurface) -> bool {
+        let has_buffer = with_states(surface, |states| {
+            let mut cache = states.cached_state.get::<SurfaceAttributes>();
+            matches!(
+                cache.pending().buffer,
+                Some(smithay::wayland::compositor::BufferAssignment::NewBuffer(_))
+            ) || matches!(
+                cache.current().buffer,
+                Some(smithay::wayland::compositor::BufferAssignment::NewBuffer(_))
+            )
+        });
+        let committed = self
+            .surface_keys
+            .get(&surface.id())
+            .is_some_and(|key| self.committed_surfaces.contains(key));
+        has_buffer || committed
+    }
+
     fn live_surface(&self, key: SurfaceKey) -> Option<wl_surface::WlSurface> {
         let surface = self.surfaces.get(&key)?.clone();
         surface.is_alive().then_some(surface)
@@ -886,6 +904,7 @@ impl SessionState {
         }
         if delta.keyboard_changed() {
             self.refresh_selection_offers();
+            self.sync_shortcuts_inhibitors();
         }
         if focus_changed {
             let mut mask = 0u8;
@@ -994,6 +1013,23 @@ impl SessionState {
         self.apply_input_delta(delta);
     }
 
+    fn deliver_synthetic_key(&mut self, keycode: u32, pressed: bool) {
+        if let Some(focus) = self.input.keyboard_focus() {
+            let time = self.now_ms();
+            let targets = self.keyboard_targets(focus.connection);
+            for (_, seat, keyboard) in targets {
+                let serial = self.input.next_serial();
+                self.note_key_serial(serial, focus, seat, keycode, pressed);
+                let state = if pressed {
+                    wl_keyboard::KeyState::Pressed
+                } else {
+                    wl_keyboard::KeyState::Released
+                };
+                keyboard.key(serial, time, keycode, state);
+            }
+        }
+    }
+
     pub(super) fn synthetic_key(
         &mut self,
         keycode: u32,
@@ -1020,7 +1056,7 @@ impl SessionState {
             }
             self.bump_state_generation();
             if pressed {
-                if !self.input.keyboard_focus_is_layer() {
+                if !self.input.keyboard_focus_is_layer() && !self.shortcuts_inhibited_for_focus() {
                     let depressed = self
                         .keymap
                         .canonical_modifiers(self.input.modifiers().depressed);
@@ -1044,20 +1080,7 @@ impl SessionState {
                     return Ok(InputResult::Consumed);
                 }
             }
-            if let Some(focus) = self.input.keyboard_focus() {
-                let time = self.now_ms();
-                let targets = self.keyboard_targets(focus.connection);
-                for (_, seat, keyboard) in targets {
-                    let serial = self.input.next_serial();
-                    self.note_key_serial(serial, focus, seat, keycode, pressed);
-                    let state = if pressed {
-                        wl_keyboard::KeyState::Pressed
-                    } else {
-                        wl_keyboard::KeyState::Released
-                    };
-                    keyboard.key(serial, time, keycode, state);
-                }
-            }
+            self.deliver_synthetic_key(keycode, pressed);
             return Ok(result);
         }
         let result = if pressed {
@@ -1084,20 +1107,7 @@ impl SessionState {
                     }
                 }
             }
-            if let Some(focus) = self.input.keyboard_focus() {
-                let time = self.now_ms();
-                let targets = self.keyboard_targets(focus.connection);
-                for (_, seat, keyboard) in targets {
-                    let serial = self.input.next_serial();
-                    self.note_key_serial(serial, focus, seat, keycode, pressed);
-                    let state = if pressed {
-                        wl_keyboard::KeyState::Pressed
-                    } else {
-                        wl_keyboard::KeyState::Released
-                    };
-                    keyboard.key(serial, time, keycode, state);
-                }
-            }
+            self.deliver_synthetic_key(keycode, pressed);
         }
         Ok(result)
     }
@@ -2003,27 +2013,13 @@ impl Dispatch<XdgSurface, XdgSurfaceData, SessionState> for SessionState {
                 state.toplevel_map.insert(toplevel.id(), surface_id.clone());
                 state.xdg_records.insert(
                     surface_id,
-                    XdgSurfaceRecord {
-                        xdg_surface: xdg_surface.clone(),
-                        wm_base: data.wm_base.clone(),
-                        role_kind: XdgRoleKind::Toplevel,
-                        toplevel: Some(toplevel),
-                        popup: None,
-                        pending_geometry: None,
-                        committed_geometry: None,
-                        initial_configure_sent: false,
-                        serial: 0,
-                        acked_serial: None,
-                        configured: false,
-                        configured_size: None,
-                        configured_active: false,
-                        configured_fullscreen: 0,
-                        configured_tiled: false,
-                        pending_mode: 0,
-                        wm_base_version: data.wm_base.version(),
-                        title: String::new(),
-                        app_id: String::new(),
-                    },
+                    xdg_surface_record(
+                        xdg_surface,
+                        &data.wm_base,
+                        XdgRoleKind::Toplevel,
+                        Some(toplevel),
+                        None,
+                    ),
                 );
             }
             xdg_surface::Request::GetPopup {
@@ -2100,27 +2096,13 @@ impl Dispatch<XdgSurface, XdgSurfaceData, SessionState> for SessionState {
                 );
                 state.xdg_records.insert(
                     surface_id,
-                    XdgSurfaceRecord {
-                        xdg_surface: xdg_surface.clone(),
-                        wm_base: data.wm_base.clone(),
-                        role_kind: XdgRoleKind::Popup,
-                        toplevel: None,
-                        popup: Some(popup),
-                        pending_geometry: None,
-                        committed_geometry: None,
-                        initial_configure_sent: false,
-                        serial: 0,
-                        acked_serial: None,
-                        configured: false,
-                        configured_size: None,
-                        configured_active: false,
-                        configured_fullscreen: 0,
-                        configured_tiled: false,
-                        pending_mode: 0,
-                        wm_base_version: data.wm_base.version(),
-                        title: String::new(),
-                        app_id: String::new(),
-                    },
+                    xdg_surface_record(
+                        xdg_surface,
+                        &data.wm_base,
+                        XdgRoleKind::Popup,
+                        None,
+                        Some(popup),
+                    ),
                 );
                 state.bump_state_generation();
             }
@@ -2565,6 +2547,40 @@ impl GlobalDispatch<ZwlrLayerShellV1, (), SessionState> for SessionState {
     }
 }
 
+fn surface_role_available(surface: &wl_surface::WlSurface, role: &'static str) -> bool {
+    get_role(surface).is_none() && give_role(surface, role).is_ok()
+}
+
+fn xdg_surface_record(
+    xdg_surface: &XdgSurface,
+    wm_base: &XdgWmBase,
+    role_kind: XdgRoleKind,
+    toplevel: Option<XdgToplevel>,
+    popup: Option<XdgPopup>,
+) -> XdgSurfaceRecord {
+    XdgSurfaceRecord {
+        xdg_surface: xdg_surface.clone(),
+        wm_base: wm_base.clone(),
+        role_kind,
+        toplevel,
+        popup,
+        pending_geometry: None,
+        committed_geometry: None,
+        initial_configure_sent: false,
+        serial: 0,
+        acked_serial: None,
+        configured: false,
+        configured_size: None,
+        configured_active: false,
+        configured_fullscreen: 0,
+        configured_tiled: false,
+        pending_mode: 0,
+        wm_base_version: wm_base.version(),
+        title: String::new(),
+        app_id: String::new(),
+    }
+}
+
 fn layer_from_wenum(value: WEnum<zwlr_layer_shell_v1::Layer>) -> Option<LayerKind> {
     match value {
         WEnum::Value(zwlr_layer_shell_v1::Layer::Background) => Some(LayerKind::Background),
@@ -2597,30 +2613,14 @@ impl Dispatch<ZwlrLayerShellV1, LayerShellData, SessionState> for SessionState {
                     shell.post_error(zwlr_layer_shell_v1::Error::InvalidLayer, "invalid layer");
                     return;
                 };
-                let has_buffer = with_states(&surface, |states| {
-                    let mut cache = states.cached_state.get::<SurfaceAttributes>();
-                    matches!(
-                        cache.pending().buffer,
-                        Some(smithay::wayland::compositor::BufferAssignment::NewBuffer(_))
-                    ) || matches!(
-                        cache.current().buffer,
-                        Some(smithay::wayland::compositor::BufferAssignment::NewBuffer(_))
-                    )
-                });
-                let committed = state
-                    .surface_keys
-                    .get(&surface.id())
-                    .is_some_and(|key| state.committed_surfaces.contains(key));
-                if has_buffer || committed {
+                if state.surface_has_buffer_or_commit(&surface) {
                     shell.post_error(
                         zwlr_layer_shell_v1::Error::AlreadyConstructed,
                         "wl_surface already has a buffer attached or committed",
                     );
                     return;
                 }
-                if get_role(&surface).is_some()
-                    || give_role(&surface, "zwlr_layer_surface_v1").is_err()
-                {
+                if !surface_role_available(&surface, "zwlr_layer_surface_v1") {
                     shell.post_error(
                         zwlr_layer_shell_v1::Error::Role,
                         "surface already has a role",
@@ -3104,30 +3104,14 @@ impl Dispatch<ExtSessionLockV1, SessionLockObjectData, SessionState> for Session
                     );
                     return;
                 }
-                let has_buffer = with_states(&surface, |states| {
-                    let mut cache = states.cached_state.get::<SurfaceAttributes>();
-                    matches!(
-                        cache.pending().buffer,
-                        Some(smithay::wayland::compositor::BufferAssignment::NewBuffer(_))
-                    ) || matches!(
-                        cache.current().buffer,
-                        Some(smithay::wayland::compositor::BufferAssignment::NewBuffer(_))
-                    )
-                });
-                let committed = state
-                    .surface_keys
-                    .get(&surface.id())
-                    .is_some_and(|key| state.committed_surfaces.contains(key));
-                if has_buffer || committed {
+                if state.surface_has_buffer_or_commit(&surface) {
                     lock.post_error(
                         ext_session_lock_v1::Error::AlreadyConstructed,
                         "wl_surface already has a buffer attached or committed",
                     );
                     return;
                 }
-                if get_role(&surface).is_some()
-                    || give_role(&surface, "ext_session_lock_surface_v1").is_err()
-                {
+                if !surface_role_available(&surface, "ext_session_lock_surface_v1") {
                     lock.post_error(
                         ext_session_lock_v1::Error::Role,
                         "wl_surface already has a role",

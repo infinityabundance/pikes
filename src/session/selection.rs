@@ -1046,11 +1046,12 @@ impl SessionState {
         self.selection_commit_owner(kind, source_id);
     }
 
-    fn selection_track_control_device(
+    fn selection_push_device(
         &mut self,
         device: DeviceRef,
         connection: ConnectionId,
         seat_id: &ObjectId,
+        focused: bool,
     ) {
         let total = self.selection.devices.len();
         let per_connection = self
@@ -1070,10 +1071,19 @@ impl SessionState {
             connection,
             seat_id: seat_id.clone(),
             device,
-            focused: true,
+            focused,
             delivery: new_delivery(),
         });
         self.refresh_selection_offers();
+    }
+
+    fn selection_track_control_device(
+        &mut self,
+        device: DeviceRef,
+        connection: ConnectionId,
+        seat_id: &ObjectId,
+    ) {
+        self.selection_push_device(device, connection, seat_id, true);
     }
 
     fn selection_device_offer_target(&mut self, offer_id: &ObjectId, mime_type: Option<&str>) {
@@ -1199,30 +1209,12 @@ impl Dispatch<wl_data_device_manager::WlDataDeviceManager, DataDeviceManagerData
                         seat: seat.clone(),
                     },
                 );
-                let device_id = device.id();
-                let total = state.selection.devices.len();
-                let per_connection = state
-                    .selection
-                    .devices
-                    .iter()
-                    .filter(|record| record.connection == data.connection)
-                    .count();
-                if state
-                    .selection_seat_token(data.connection, &seat.id())
-                    .is_some()
-                    && total < MAX_SELECTION_DEVICES
-                    && per_connection < MAX_SELECTION_DEVICES_PER_CONNECTION
-                {
-                    state.selection.devices.push(DeviceRecord {
-                        id: device_id,
-                        connection: data.connection,
-                        seat_id: seat.id(),
-                        device: DeviceRef::Data(device),
-                        focused: false,
-                        delivery: new_delivery(),
-                    });
-                    state.refresh_selection_offers();
-                }
+                state.selection_push_device(
+                    DeviceRef::Data(device),
+                    data.connection,
+                    &seat.id(),
+                    false,
+                );
             }
             _ => {}
         }
@@ -1394,30 +1386,12 @@ impl Dispatch<ZwpPrimarySelectionDeviceManagerV1, PrimaryManagerData, SessionSta
                         seat: seat.clone(),
                     },
                 );
-                let device_id = device.id();
-                let total = state.selection.devices.len();
-                let per_connection = state
-                    .selection
-                    .devices
-                    .iter()
-                    .filter(|record| record.connection == data.connection)
-                    .count();
-                if state
-                    .selection_seat_token(data.connection, &seat.id())
-                    .is_some()
-                    && total < MAX_SELECTION_DEVICES
-                    && per_connection < MAX_SELECTION_DEVICES_PER_CONNECTION
-                {
-                    state.selection.devices.push(DeviceRecord {
-                        id: device_id,
-                        connection: data.connection,
-                        seat_id: seat.id(),
-                        device: DeviceRef::Primary(device),
-                        focused: false,
-                        delivery: new_delivery(),
-                    });
-                    state.refresh_selection_offers();
-                }
+                state.selection_push_device(
+                    DeviceRef::Primary(device),
+                    data.connection,
+                    &seat.id(),
+                    false,
+                );
             }
             zwp_primary_selection_device_manager_v1::Request::Destroy => {}
             _ => {}
@@ -1538,15 +1512,30 @@ fn data_control_authorized(state: &SessionState, client: &Client, dh: &DisplayHa
         })
 }
 
+fn data_control_can_view(client: Client) -> bool {
+    client
+        .get_data::<PikesClientData>()
+        .is_some_and(|data| data.data_control_trusted)
+}
+
+fn control_manager_data(
+    state: &SessionState,
+    client: &Client,
+    dh: &DisplayHandle,
+) -> ControlManagerData {
+    ControlManagerData {
+        connection: client_connection(client),
+        authorized: data_control_authorized(state, client, dh),
+    }
+}
+
 /// Per-client protocol visibility (wayland-server `can_view`): privileged
 /// data-control globals are advertised only to clients whose accept-time peer
 /// credentials match the configured executable allowlist. Bind-time
 /// authorization above remains as defense in depth.
 impl GlobalDispatch<ZwlrDataControlManagerV1, (), SessionState> for SessionState {
     fn can_view(client: Client, _global_data: &()) -> bool {
-        client
-            .get_data::<PikesClientData>()
-            .is_some_and(|data| data.data_control_trusted)
+        data_control_can_view(client)
     }
 
     fn bind(
@@ -1557,13 +1546,7 @@ impl GlobalDispatch<ZwlrDataControlManagerV1, (), SessionState> for SessionState
         _global_data: &(),
         data_init: &mut DataInit<'_, SessionState>,
     ) {
-        data_init.init(
-            resource,
-            ControlManagerData {
-                connection: client_connection(client),
-                authorized: data_control_authorized(state, client, dh),
-            },
-        );
+        data_init.init(resource, control_manager_data(state, client, dh));
     }
 }
 
@@ -1731,9 +1714,7 @@ impl Dispatch<ZwlrDataControlOfferV1, OfferData, SessionState> for SessionState 
 
 impl GlobalDispatch<ExtDataControlManagerV1, (), SessionState> for SessionState {
     fn can_view(client: Client, _global_data: &()) -> bool {
-        client
-            .get_data::<PikesClientData>()
-            .is_some_and(|data| data.data_control_trusted)
+        data_control_can_view(client)
     }
 
     fn bind(
@@ -1744,13 +1725,7 @@ impl GlobalDispatch<ExtDataControlManagerV1, (), SessionState> for SessionState 
         _global_data: &(),
         data_init: &mut DataInit<'_, SessionState>,
     ) {
-        data_init.init(
-            resource,
-            ControlManagerData {
-                connection: client_connection(client),
-                authorized: data_control_authorized(state, client, dh),
-            },
-        );
+        data_init.init(resource, control_manager_data(state, client, dh));
     }
 }
 

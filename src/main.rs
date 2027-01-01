@@ -6,9 +6,9 @@ use pikes::backend::worker::{run_worker, WorkerOptions};
 use pikes::core::theme::{parse_hex_rgb, rgb_to_xrgb_bytes};
 use pikes::core::{OutputGeometry, OUTPUT_HEIGHT, OUTPUT_WIDTH};
 use pikes::ctl;
-use pikes::session::{run_session, PresenterMode, SessionConfig, SnapshotTransport};
 #[cfg(feature = "lab-hooks")]
-use pikes::session::{OutputFault, OutputFaultStage, TestPresenterFail};
+use pikes::session::{parse_output_fault_spec, OutputFault, TestPresenterFail};
+use pikes::session::{run_session, PresenterMode, SessionConfig, SnapshotTransport};
 
 mod cli;
 mod control_cli;
@@ -433,7 +433,7 @@ fn run_session_command(args: &[String]) -> Result<(), String> {
             "--worker-fault" => worker_fault = Some(take_value(args, &mut i, "--worker-fault")?),
             #[cfg(feature = "lab-hooks")]
             "--fault-output-rotate" => {
-                output_fault = Some(parse_output_fault(&take_value(
+                output_fault = Some(parse_output_fault_spec(&take_value(
                     args,
                     &mut i,
                     "--fault-output-rotate",
@@ -665,31 +665,6 @@ fn run_input_source_probe_command(args: &[String]) -> Result<(), String> {
         std::thread::sleep(Duration::from_millis(hold_ms.min(10_000)));
     }
     Ok(())
-}
-
-#[cfg(feature = "lab-hooks")]
-fn parse_output_fault(spec: &str) -> Result<OutputFault, String> {
-    let mut parts = spec.splitn(2, ':');
-    let stage = match parts.next() {
-        Some("create") => OutputFaultStage::Create,
-        Some("invalidate") => OutputFaultStage::Invalidate,
-        Some("publish") => OutputFaultStage::Publish,
-        _ => return Err(format!("unknown output fault stage: {spec}")),
-    };
-    let remaining = match parts.next() {
-        None => 1,
-        Some("always") => 0,
-        Some(raw) => {
-            let count: u32 = raw
-                .parse()
-                .map_err(|_| format!("invalid output fault count: {raw}"))?;
-            if count == 0 {
-                return Err("output fault count must be positive (use 'always')".to_string());
-            }
-            count
-        }
-    };
-    Ok(OutputFault { stage, remaining })
 }
 
 fn run_worker_command(args: &[String]) -> Result<(), String> {

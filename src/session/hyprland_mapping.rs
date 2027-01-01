@@ -139,6 +139,35 @@ impl SessionState {
             .unwrap_or(true)
     }
 
+    fn hyprland_mapping_init_handle(
+        &mut self,
+        manager: &HyprlandToplevelMappingManagerV1,
+        data: &MappingManagerData,
+        handle: New<HyprlandToplevelWindowMappingHandleV1>,
+        data_init: &mut DataInit<'_, SessionState>,
+    ) -> Option<HyprlandToplevelWindowMappingHandleV1> {
+        if self.hyprland_mapping_manager_handles_full(&manager.id(), data.connection) {
+            let _ = data_init.init(
+                handle,
+                MappingHandleData {
+                    connection: data.connection,
+                    manager_id: manager.id(),
+                },
+            );
+            manager.post_error(0u32, "hyprland toplevel mapping handle capacity exceeded");
+            return None;
+        }
+        let mapping_handle = data_init.init(
+            handle,
+            MappingHandleData {
+                connection: data.connection,
+                manager_id: manager.id(),
+            },
+        );
+        self.hyprland_mapping_record_handle(&manager.id(), data.connection, mapping_handle.id());
+        Some(mapping_handle)
+    }
+
     fn hyprland_mapping_record_handle(
         &mut self,
         manager_id: &ObjectId,
@@ -239,29 +268,11 @@ impl Dispatch<HyprlandToplevelMappingManagerV1, MappingManagerData, SessionState
             hyprland_toplevel_mapping_manager_v1::Request::GetWindowForToplevel {
                 handle, ..
             } => {
-                if state.hyprland_mapping_manager_handles_full(&manager.id(), data.connection) {
-                    let _ = data_init.init(
-                        handle,
-                        MappingHandleData {
-                            connection: data.connection,
-                            manager_id: manager.id(),
-                        },
-                    );
-                    manager.post_error(0u32, "hyprland toplevel mapping handle capacity exceeded");
+                let Some(mapping_handle) =
+                    state.hyprland_mapping_init_handle(manager, data, handle, data_init)
+                else {
                     return;
-                }
-                let mapping_handle = data_init.init(
-                    handle,
-                    MappingHandleData {
-                        connection: data.connection,
-                        manager_id: manager.id(),
-                    },
-                );
-                state.hyprland_mapping_record_handle(
-                    &manager.id(),
-                    data.connection,
-                    mapping_handle.id(),
-                );
+                };
                 // Ext foreign toplevel handle mapping is outside the D277
                 // export subset: emit the bounded failure.
                 if mapping_handle.is_alive() {
@@ -272,29 +283,11 @@ impl Dispatch<HyprlandToplevelMappingManagerV1, MappingManagerData, SessionState
                 handle,
                 toplevel,
             } => {
-                if state.hyprland_mapping_manager_handles_full(&manager.id(), data.connection) {
-                    let _ = data_init.init(
-                        handle,
-                        MappingHandleData {
-                            connection: data.connection,
-                            manager_id: manager.id(),
-                        },
-                    );
-                    manager.post_error(0u32, "hyprland toplevel mapping handle capacity exceeded");
+                let Some(mapping_handle) =
+                    state.hyprland_mapping_init_handle(manager, data, handle, data_init)
+                else {
                     return;
-                }
-                let mapping_handle = data_init.init(
-                    handle,
-                    MappingHandleData {
-                        connection: data.connection,
-                        manager_id: manager.id(),
-                    },
-                );
-                state.hyprland_mapping_record_handle(
-                    &manager.id(),
-                    data.connection,
-                    mapping_handle.id(),
-                );
+                };
                 if !mapping_handle.is_alive() {
                     return;
                 }
