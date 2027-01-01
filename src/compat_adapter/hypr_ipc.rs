@@ -1686,6 +1686,24 @@ pub fn parse_dispatch(
             }
         }
         ["window", "move"] => {
+            if fields.contains_key("out_of_group") || fields.contains_key("into_group") {
+                if fields.len() != 1 {
+                    return Err(ERR_UNSUPPORTED);
+                }
+                if let Some(value) = fields.get("out_of_group") {
+                    return expect_bool(value)?
+                        .then_some(DispatchAction::Group("move-out"))
+                        .ok_or(ERR_UNSUPPORTED);
+                }
+                let target = match expect_str(&fields["into_group"])? {
+                    "l" => "move-into left",
+                    "r" => "move-into right",
+                    "u" => "move-into up",
+                    "d" => "move-into down",
+                    _ => return Err(ERR_UNSUPPORTED),
+                };
+                return Ok(DispatchAction::Group(target));
+            }
             if fields.contains_key("workspace") {
                 if !fields_ok(&fields, &["workspace"], &["workspace", "window", "follow"]) {
                     return Err(ERR_UNSUPPORTED);
@@ -2809,6 +2827,18 @@ mod tests {
                 "hl.dsp.window.cycle_next({ next = true })",
                 Some("omarchy-focus next"),
             ),
+            (
+                "hl.dsp.window.move({ out_of_group = true })",
+                Some("omarchy-group move-out"),
+            ),
+            (
+                "hl.dsp.window.move({ into_group = \"l\" })",
+                Some("omarchy-group move-into left"),
+            ),
+            (
+                "hl.dsp.window.move({ into_group = \"r\" })",
+                Some("omarchy-group move-into right"),
+            ),
             ("hl.dsp.group.toggle()", Some("omarchy-group toggle")),
             ("hl.dsp.group.next()", Some("omarchy-group next")),
             ("hl.dsp.group.prev()", Some("omarchy-group prev")),
@@ -3161,6 +3191,9 @@ mod tests {
             "hl.dsp.group.active({ index = 9 })",
             "hl.dsp.group.active({ index = 1, extra = 2 })",
             "hl.dsp.group.toggle({})",
+            "hl.dsp.window.move({ out_of_group = false })",
+            "hl.dsp.window.move({ into_group = \"x\" })",
+            "hl.dsp.window.move({ into_group = \"l\", x = 1 })",
             "hl.dsp.window.float({ window = \"address:0x1a\" })",
             "hl.dsp.window.float({ action = \"on\", window = \"address:0x1a\", extra = true })",
             "hl.dsp.window.fullscreen({ mode = \"maximized\", action = \"bogus\", window = \"address:0x1a\" })",

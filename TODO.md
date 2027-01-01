@@ -3710,7 +3710,7 @@ claim without evidence. Keep classifications honest and the authority razor-thin
   `input:kb_layout` and `input:kb_variant`, both implemented (Q23/Q24);
   unknown input option names remain rejected. **D259 exhaustive dynamic census
   and dispatch closure:** the independent inventory now has **107 consumer
-  contracts** (`Q01`..`Q107`): **58 Implemented / 13 Partial / 36 Missing**
+  contracts** (`Q01`..`Q107`): **59 Implemented / 13 Partial / 35 Missing**
   (3 also Environment blocked), 0 Verified parity. Newly enumerated from the
   concrete dynamic/fallback call sites: legacy `focuswindow`, `resizewindowpixel`,
   `movewindowpixel`, `togglefloating`, `resizeactive`, `moveactive`,
@@ -4192,3 +4192,10 @@ claim without evidence. Keep classifications honest and the authority razor-thin
   primitive independently of Hyprland, never compress/obscure correct code to
   fit an arbitrary ceiling, and never knowingly weaken correctness. Keep
   Hyprland syntax, Lua, policy and presentation outside the authority.
+
+## D267 — Authority budget at exact ceiling (follow-up)
+
+- [ ] Measured authority consolidation is required before any further
+  authority-side feature (protocol globals, commands, rendering gates):
+  `budget_source_total_sloc=52400/52400`. Consolidate duplicated behavior and
+  re-measure; do not revise ceilings or compress code.

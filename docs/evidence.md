@@ -20041,3 +20041,19 @@ no host devices, no Python). Artifacts are fresh under `lab/artifacts/`.
 - **Non-claims.** Group move in/out via IPC (`Q104`) remains open; authority
   `move-out` is supported at the control command but not yet mapped to
   `hl.dsp.window.move({ out_of_group = true })` pending budget/work.
+
+## D267 — Group move in/out IPC dispatch closure (`Q104`)
+
+- **Validation actually run.** `pikes-compat-hypr` 32/0 (mappings
+  `hl.dsp.window.move({ out_of_group = true })` -> `omarchy-group move-out`,
+  `into_group = "l"/"r"` -> `omarchy-group move-into left/right`, plus invalid
+  bool/direction/mixed-field rejections);
+  `wm_groups_configured_bindings_pixels_focus_recovery_and_lock` PASS with new
+  control-socket move-into/move-out and invalid-direction assertions; full
+  `./lab/run test` PASS (`test-1798806394`, 118 s, peak 3,461,869,568 B,
+  oom_kill 0) 1,028/0/61; `ipc_consumer_audit.sh` PASS `rows=107
+  citations=188 ... verdict=PASS`; budget PASS: authority 52,400/52,400,
+  adapter Rust 13,445/13,450, deployment 72,747/72,800.
+- **Non-claims.** No live differential group-move observation; authority is at
+  its exact SLOC ceiling, so further authority features require measured
+  consolidation first.

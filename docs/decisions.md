@@ -21247,3 +21247,28 @@ Omarchy edit, no diagnose schema change (`field_count=76`), no minification.
 - **Reverse if:** a live differential shows Hyprland group semantics differ
   from the authority's existing tested group model, or authority budget no
   longer permits the command without consolidation.
+
+## D267 — Group move in/out IPC dispatch closure (`Q104`)
+
+- **Decision.** Extend the bounded `omarchy-group` control command with
+  `move-into left|right|up|down` (reusing `WmCommand::MoveIntoGroup`, invalid
+  directions reject with bounded `err invalid group`) and map pinned
+  `hl.dsp.window.move({ out_of_group = true })` and
+  `hl.dsp.window.move({ into_group = "l|r|u|d" })` (`Q104`) to
+  `omarchy-group move-out` / `move-into <direction>`. Mixed fields, invalid
+  booleans and invalid directions reject unsupported.
+- **Alternatives.** Leaving `move-out` unexposed at the adapter (rejected:
+  pinned bind line 89 uses `out_of_group = true`); adding new WM primitives
+  (rejected: existing `GroupMoveOut`/`MoveIntoGroup` are already pixel/focus/
+  recovery tested).
+- **Acceptance.** Adapter unit mappings and rejection cases PASS
+  (`pikes-compat-hypr` 32/0); real two-window group test extended with
+  `omarchy-group move-into left` (group single-visible B), `move-out`
+  (restores side-by-side A/B) and invalid direction rejection PASS;
+  `ipc_consumer_audit.sh` PASS `rows=107`; full `./lab/run test` 1,028/0/61
+  (`test-1798806394`); budget PASS at exact authority ceiling 52,400/52,400,
+  adapter 13,445/13,450, deployment 72,747/72,800. Inventory now 59 Implemented
+  / 13 Partial / 35 Missing.
+- **Reverse if:** live differential shows Hyprland group move semantics or
+  direction meaning differ from Pikes' tested group model; authority growth
+  beyond this point requires measured consolidation before new authority code.

@@ -5725,6 +5725,35 @@ fn wm_groups_configured_bindings_pixels_focus_recovery_and_lock() {
     assert_eq!(sess.status()["wm_focus"], key_b);
     wait_output(&sess, &expected_ab, "post-group side-by-side pixels");
 
+    // Control-socket group move-into/move-out reuse the same authority rules.
+    assert_eq!(
+        sess.ctl("omarchy-group move-into left").trim(),
+        "ok wm-group"
+    );
+    wait_layout(
+        &sess,
+        group_single_visible(&key_b, &key_a, true),
+        "ctl group move-into left -> B",
+    );
+    assert_eq!(sess.ctl("omarchy-group move-out").trim(), "ok wm-group");
+    wait_layout(
+        &sess,
+        |l| {
+            l.len() == 2
+                && l.iter().filter(|entry| entry.visible).count() == 2
+                && l.iter().any(|entry| {
+                    entry.key() == key_a && entry.x == 0 && entry.tile_w == 160 && !entry.focused
+                })
+                && l.iter().any(|entry| {
+                    entry.key() == key_b && entry.x == 160 && entry.tile_w == 160 && entry.focused
+                })
+        },
+        "ctl group move-out restores side-by-side",
+    );
+    assert!(sess
+        .ctl("omarchy-group move-into diagonal")
+        .starts_with("err "));
+
     // Move B back into the group via directional into_group binding, then
     // SIGKILL the presentation worker and prove group membership/active member.
     input.shortcut(MOD_SUPER_ALT, KEY_LEFT);

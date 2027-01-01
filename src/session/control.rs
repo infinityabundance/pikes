@@ -299,6 +299,12 @@ impl SessionState {
                     (Some("next"), None, None) => WmCommand::GroupNext,
                     (Some("prev"), None, None) => WmCommand::GroupPrev,
                     (Some("move-out"), None, None) => WmCommand::GroupMoveOut,
+                    (Some("move-into"), Some(raw), None) => {
+                        let Some(direction) = Direction::from_label(raw) else {
+                            return ControlDispatch::Reply("err invalid group\n".to_string());
+                        };
+                        WmCommand::MoveIntoGroup(direction)
+                    }
                     (Some("active"), Some(raw), None) => match raw.parse::<usize>() {
                         Ok(index @ 1..=MAX_GROUP_MEMBERS) => WmCommand::GroupActive(index - 1),
                         _ => return ControlDispatch::Reply("err invalid group\n".to_string()),
