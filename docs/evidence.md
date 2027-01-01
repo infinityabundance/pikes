@@ -19846,3 +19846,15 @@ no host devices, no Python). Artifacts are fresh under `lab/artifacts/`.
   `theme_source=persisted`.
 - **Non-claims.** No exhaustive per-effect visual parity comparison; no
   physical-hardware lock/input claim.
+
+## D257 — full lab suite after adapter, package-lock and comparison changes
+
+- **Validation actually run.** `./lab/run test` PASS (artifact
+  `test-1798801597`, 114 s, peak 3,367,047,168 B, oom_kill 0):
+  `1028 passed / 0 failed / 61 ignored`. `./lab/run budget` PASS
+  (`budget-1798800099`): authority SLOC 52,378/52,400, renderer 2,397/2,400,
+  adapter Rust 13,339/13,450, deployment 72,619/72,800, deployment stripped
+  6,427,384/6,650,000 B. `deploy/validate.sh` PASS=151.
+- **Non-claims.** The ignored integration courts (resolutions, working-day,
+  WM court and other explicit lab commands) were not re-executed in this
+  final pass; earlier live evidence remains separately scoped.
