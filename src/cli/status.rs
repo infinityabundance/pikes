@@ -119,6 +119,7 @@ impl StatusReport {
 
 /// Classify health fail-closed: a missing/unknown lock state is treated as
 /// locked so an incomplete response never claims the session is healthy.
+#[inline(never)]
 pub fn classify_health(status: &BTreeMap<String, String>) -> Health {
     let locked_flag = status.get("locked").is_some_and(|value| value == "1");
     let lock_phase_not_unlocked = status.get("lock_phase").map(String::as_str) != Some("unlocked");
@@ -145,12 +146,14 @@ pub fn classify_health(status: &BTreeMap<String, String>) -> Health {
     Health::Unknown
 }
 
+#[inline(never)]
 fn text_field(status: &BTreeMap<String, String>, key: &str) -> Option<String> {
     status
         .get(key)
         .map(|value| display_text(value, LABEL_MAX_BYTES))
 }
 
+#[inline(never)]
 fn u64_field(status: &BTreeMap<String, String>, key: &str) -> Option<u64> {
     status.get(key).and_then(|value| value.parse::<u64>().ok())
 }
@@ -233,6 +236,7 @@ pub fn render_plain_named(report: &StatusReport, name: &str) -> String {
     out
 }
 
+#[inline(never)]
 fn push_text(out: &mut String, key: &str, value: Option<&str>) {
     out.push(' ');
     out.push_str(key);
@@ -240,6 +244,7 @@ fn push_text(out: &mut String, key: &str, value: Option<&str>) {
     out.push_str(value.unwrap_or("-"));
 }
 
+#[inline(never)]
 fn push_num(out: &mut String, key: &str, value: Option<u64>) {
     out.push(' ');
     out.push_str(key);
@@ -266,12 +271,14 @@ pub fn render_json_named(report: &StatusReport, op: &str, schema: &str) -> Strin
     out
 }
 
+#[inline(never)]
 fn push_json_key(out: &mut String, key: &str) {
     out.push(',');
     push_json_string(out, key);
     out.push(':');
 }
 
+#[inline(never)]
 fn push_json_text(out: &mut String, key: &str, value: Option<&str>) {
     push_json_key(out, key);
     match value {
@@ -280,6 +287,7 @@ fn push_json_text(out: &mut String, key: &str, value: Option<&str>) {
     }
 }
 
+#[inline(never)]
 fn push_json_num(out: &mut String, key: &str, value: Option<u64>) {
     push_json_key(out, key);
     match value {

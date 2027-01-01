@@ -31,6 +31,7 @@ use crate::core::journal::{
     wm_scene_outcome_label, JournalEvent, JournalKind, JournalRecord,
 };
 use crate::core::MAX_IN_FLIGHT;
+use crate::RetainCompact;
 
 #[inline(never)]
 pub(super) fn presentation_mode_label(in_process: bool) -> &'static str {
@@ -1489,7 +1490,7 @@ impl SessionState {
             if let Some(old) = self.control_transactions.pop_front() {
                 self.control_history_dropped = self.control_history_dropped.saturating_add(1);
                 self.control_pending_present
-                    .retain(|pending| pending.txn != old.id);
+                    .retain_compact(|pending| pending.txn != old.id);
             }
         }
     }

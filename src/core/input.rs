@@ -23,6 +23,7 @@
 //!   session authority.
 #![deny(unsafe_code)]
 
+use crate::RetainCompact;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use super::layer::{KeyboardInteractivity, LayerKind};
@@ -542,7 +543,7 @@ impl InputState {
     /// Replace the lock-surface input set (per-output lock surfaces). Only
     /// affects effective focus when lock mode is active.
     pub fn sync_lock_surfaces(&mut self, mut surfaces: Vec<LockInputSurface>) -> InputDelta {
-        surfaces.retain(|surface| surface.rect.width != 0 && surface.rect.height != 0);
+        surfaces.retain_compact(|surface| surface.rect.width != 0 && surface.rect.height != 0);
         sort::sort_by_key(&mut surfaces, |surface| {
             (
                 surface.output,
@@ -694,7 +695,7 @@ impl InputState {
             return;
         }
         if pressed {
-            self.key_actions.retain(|action| {
+            self.key_actions.retain_compact(|action| {
                 !(action.surface == surface && action.seat == seat && action.keycode == keycode)
             });
             self.key_actions.push_back(KeyActionRecord {
@@ -776,7 +777,7 @@ impl InputState {
     /// unlink any opposite member of an action pair that referenced it.
     fn forget_serial_references(&mut self, serial: u32) {
         self.key_actions
-            .retain(|action| action.press_serial != serial);
+            .retain_compact(|action| action.press_serial != serial);
         for grant in self.serial_grants.iter_mut() {
             if grant.pair_serial == Some(serial) {
                 grant.pair_serial = None;
@@ -787,7 +788,7 @@ impl InputState {
     fn reconcile_serial_references(&mut self) {
         {
             let grants = &self.serial_grants;
-            self.key_actions.retain(|action| {
+            self.key_actions.retain_compact(|action| {
                 grants
                     .iter()
                     .any(|grant| grant.serial == action.press_serial)
@@ -811,15 +812,17 @@ impl InputState {
 
     pub fn clear_serial_grants_for_connection(&mut self, connection: ConnectionId) {
         self.serial_grants
-            .retain(|grant| grant.surface.connection != connection);
+            .retain_compact(|grant| grant.surface.connection != connection);
         self.key_actions
-            .retain(|action| action.surface.connection != connection);
+            .retain_compact(|action| action.surface.connection != connection);
         self.reconcile_serial_references();
     }
 
     pub fn clear_serial_grants_for_seat(&mut self, seat: u32) {
-        self.serial_grants.retain(|grant| grant.seat != seat);
-        self.key_actions.retain(|action| action.seat != seat);
+        self.serial_grants
+            .retain_compact(|grant| grant.seat != seat);
+        self.key_actions
+            .retain_compact(|action| action.seat != seat);
         self.reconcile_serial_references();
     }
 
@@ -827,7 +830,7 @@ impl InputState {
     /// focus change/loss. User-action grants are unaffected.
     pub fn clear_focus_enter_clipboard_grants(&mut self) {
         self.serial_grants
-            .retain(|grant| grant.provenance != SerialProvenance::FocusEnterClipboard);
+            .retain_compact(|grant| grant.provenance != SerialProvenance::FocusEnterClipboard);
         self.reconcile_serial_references();
     }
 
@@ -1467,8 +1470,8 @@ impl InputState {
             if self.toplevels.remove(&surface).is_some() {
                 changed = true;
             }
-            self.toplevel_order.retain(|s| *s != surface);
-            self.focus_order.retain(|s| *s != surface);
+            self.toplevel_order.retain_compact(|s| *s != surface);
+            self.focus_order.retain_compact(|s| *s != surface);
         }
         if !changed {
             return InputDelta::default();
@@ -1647,7 +1650,7 @@ impl InputState {
         mut layers: Vec<LayerInputSurface>,
         mut popups: Vec<LayerPopupInputSurface>,
     ) -> InputDelta {
-        layers.retain(|layer| layer.rect.width != 0 && layer.rect.height != 0);
+        layers.retain_compact(|layer| layer.rect.width != 0 && layer.rect.height != 0);
         sort::sort_by_key(&mut layers, |layer| {
             (
                 layer.layer.as_u32(),
@@ -1656,7 +1659,7 @@ impl InputState {
                 layer.surface.surface,
             )
         });
-        popups.retain(|popup| popup.rect.width != 0 && popup.rect.height != 0);
+        popups.retain_compact(|popup| popup.rect.width != 0 && popup.rect.height != 0);
         sort::sort_by_key(&mut popups, |popup| {
             (
                 popup.layer.as_u32(),

@@ -9,6 +9,7 @@
 //! is dropped and counted while native bindings and the last-known-good
 //! binding table remain active.
 
+use crate::RetainCompact;
 use std::collections::{BTreeMap, VecDeque};
 use std::io::{Read, Write};
 use std::net::Shutdown;
@@ -963,7 +964,7 @@ impl AdapterBridge {
     }
 
     pub(super) fn stop_repeat(&mut self, keycode: u32) {
-        self.repeat.retain(|entry| entry.0 != keycode);
+        self.repeat.retain_compact(|entry| entry.0 != keycode);
     }
 
     pub(super) fn clear_repeat(&mut self) {

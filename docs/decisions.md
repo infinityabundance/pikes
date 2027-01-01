@@ -22458,3 +22458,51 @@ Omarchy edit, no diagnose schema change (`field_count=76`), no minification.
 - **Non-claims.** No live `wayland-info` protocol-count measurement in the
   desktop, no oracle/comparison rebuild, no click/type interaction run, no
   parity/performance claim, no cursor-overlay or dmabuf capture claim.
+
+## D289 — Bounded `xdg_wm_dialog_v1` (v1) authority global
+
+- **Decision.** Implement the staging xdg-dialog protocol at version 1 in the
+  authority (`src/session/xdg_dialog.rs`) with exact lifecycle and error
+  semantics, tracking modal dialog state per live `xdg_toplevel` without
+  claiming input filtering or window-rule integration. Pinned Hyprland 0.57.2
+  `XDGDialog.cpp` treats `set_modal`/`unset_modal` as immediate state on the
+  dialog and marks the parent window's rule property; Pikes matches the
+  immediate-state and error/lifecycle behaviour and documents that
+  parent-property marking and event filtering are not reproduced.
+- **Semantics.** Global v1 in both constructors. Manager `destroy` is a no-op;
+  `get_xdg_dialog` validates a live same-connection `xdg_toplevel` tracked by
+  the existing xdg state; a second live dialog for the same toplevel posts
+  `already_used` (0) on the manager and leaves the existing dialog attached
+  with the new object inert; dead/foreign/untracked toplevels leave the new
+  object inert; bounds 32 session-wide / 8 per connection. `set_modal`/
+  `unset_modal` update the authority-owned modal hint immediately; `destroy`
+  removes the association and modal state and allows recreation; toplevel,
+  xdg_surface and surface teardown plus disconnect remove records so object id
+  reuse cannot inherit state. State is worker-independent, has no lock
+  special-case and adds no status counters or journal changes.
+- **Alternatives.** Filtering input to the parent toplevel (rejected: the
+  protocol permits unfiltered delivery and Pikes has no modal focus policy; a
+  half-policy would risk stuck input); integrating adapter `modal=` rule
+  matching (rejected here: adapter budget is separate and a partial
+  cross-component change would be dishonest without policy evaluation tests);
+  marking the parent toplevel's rule properties as Hyprland does (rejected:
+  Pikes has no stored rule-property modal field); posting a protocol error for
+  dead/foreign toplevels (rejected: no such error code exists); editing
+  ceilings or excluding code (rejected: measured consolidation keeps every
+  gate well under budget).
+- **Acceptance.** Module unit tests for set/unset/destroy/bounds plus
+  `tests/xdg_dialog.rs` (7 real-client tests). Fresh orchestrator gates: fmt
+  PASS (`fmt-1798846084`); focused suites 147 passed / 1 ignored
+  (`shell-1798846089`); full `./lab/run test` 1,163 passed / 0 failed / 61
+  ignored (`test-1798846101`); budget PASS (`budget-1798846177`): authority
+  52,355/52,400 (45 headroom), max module 5,478/6,000, `session/mod.rs` raw
+  6,893/7,130, renderer 2,367/2,400, adapter Rust 13,364/13,450 unchanged,
+  deployment 72,599/72,800, authority stripped 4,685,688/4,700,000 B (14,312 B
+  headroom), deployment stripped 6,523,320/6,650,000 B, ready RSS 6,216/6,656
+  KiB, idle CPU 0 ns / 0 context switches; consumer audit PASS
+  (`shell-1798846183`, manifest unchanged).
+- **Non-claims.** No input-event filtering, no `modal=` window-rule matching,
+  no Hyprland parent-property marking, no observable rendering/input/rule
+  effect, no differential/oracle or live `wayland-info` run (D282 measured 22
+  interfaces; current code advertises 29 by construction); no Verified parity
+  claim; `requirements-v3.tsv`, budgets and adapter untouched.

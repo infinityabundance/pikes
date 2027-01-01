@@ -43,6 +43,7 @@
 //!   existing frames stay valid. Screencopy state is authority-owned and
 //!   survives presentation-worker replacement.
 
+use crate::RetainCompact;
 use std::os::fd::OwnedFd;
 use std::os::unix::fs::FileExt;
 use std::time::Instant;
@@ -62,8 +63,8 @@ use smithay::wayland::shm::{with_buffer_contents, with_buffer_contents_mut, Buff
 
 use super::presentation::monotonic_timestamp;
 use super::{
-    capture, retain_other_connections, ConnectionId, PresenterMode, SessionLockPhase, SessionState,
-    WorkerPhase,
+    capture, resource_alive_for_client, retain_other_connections, ConnectionId, PresenterMode,
+    SessionLockPhase, SessionState, WorkerPhase,
 };
 use crate::core::{capture_geometry_fits, capture_payload_bytes, Layer};
 
@@ -103,27 +104,14 @@ pub(crate) struct ScreencopyState {
     pending: std::collections::BTreeMap<u64, PendingScreencopy>,
 }
 
-pub struct ScreencopyManagerData {
-    connection: ConnectionId,
-}
-
-pub struct ScreencopyFrameData {
-    connection: ConnectionId,
-}
-
-debug_data!(
-    ScreencopyManagerData => "ScreencopyManagerData",
-    ScreencopyFrameData => "ScreencopyFrameData",
-);
-
 authority_global!(ZwlrScreencopyManagerV1, SCREENCOPY_MANAGER_VERSION);
 
-connection_global_dispatch!(ZwlrScreencopyManagerV1, ScreencopyManagerData);
+connection_global_dispatch!(ZwlrScreencopyManagerV1);
 
 dispatch_request!(
     ZwlrScreencopyManagerV1,
     screencopy_manager::Request,
-    ScreencopyManagerData,
+    super::ConnectionData,
     |state, client, manager, request, data, _dh, data_init| {
         let (frame, overlay_cursor, output, region) = match request {
             screencopy_manager::Request::Destroy => return,
@@ -159,7 +147,7 @@ dispatch_request!(
 dispatch_request_destroyed!(
     ZwlrScreencopyFrameV1,
     screencopy_frame::Request,
-    ScreencopyFrameData,
+    super::ConnectionData,
     |state, client, frame, request, data, _dh, _data_init| {
         match request {
             screencopy_frame::Request::Destroy => {
@@ -211,10 +199,7 @@ fn screencopy_buffer_matches(
     height: u32,
     stride: u32,
 ) -> bool {
-    buffer.is_alive()
-        && buffer
-            .client()
-            .is_some_and(|owner| owner.id() == client.id())
+    resource_alive_for_client(buffer, client)
         && with_buffer_contents(buffer, |_ptr, len, data| {
             screencopy_shm_matches(data, len, width, height, stride)
         })
@@ -286,10 +271,7 @@ impl SessionState {
     }
 
     pub(super) fn output_valid(&self, output: &wl_output::WlOutput, client: &Client) -> bool {
-        output.is_alive()
-            && output
-                .client()
-                .is_some_and(|owner| owner.id() == client.id())
+        resource_alive_for_client(output, client)
             && self
                 .output
                 .client_outputs(client)
@@ -367,7 +349,7 @@ impl SessionState {
         region: Option<(i32, i32, i32, i32)>,
         data_init: &mut DataInit<'_, SessionState>,
     ) {
-        let frame = data_init.init(frame, ScreencopyFrameData { connection });
+        let frame = data_init.init(frame, super::ConnectionData { connection });
         if !frame.is_alive() {
             return;
         }
@@ -494,7 +476,7 @@ impl SessionState {
     fn screencopy_frame_gone(&mut self, frame_id: &ObjectId, connection: ConnectionId) {
         self.screencopy
             .frames
-            .retain(|record| !(record.connection == connection && record.id == *frame_id));
+            .retain_compact(|record| !(record.connection == connection && record.id == *frame_id));
         for pending in self.screencopy.pending.values_mut() {
             if pending.connection == connection && pending.frame_id == *frame_id {
                 pending.canceled = true;

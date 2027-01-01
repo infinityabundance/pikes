@@ -29,35 +29,19 @@
 //! a closed target still fails. Handles are one-shot: the immediate result is
 //! sent once and later destroy requests only clean up tracking.
 
-mod generated {
-    #![allow(dead_code, non_camel_case_types, unused_unsafe, unused_variables)]
-    #![allow(non_upper_case_globals, non_snake_case, unused_imports)]
-    #![allow(missing_docs, clippy::all)]
-
-    pub mod server {
+scanned_protocol_module!(
+    "protocols/hyprland/hyprland-toplevel-mapping-v1.xml",
+    [
         use smithay::reexports::wayland_protocols_wlr::foreign_toplevel::v1::server::*;
         use wayland_protocols::ext::foreign_toplevel_list::v1::server::*;
-        use wayland_server;
-        use wayland_server::protocol::*;
+    ],
+    [
+        use smithay::reexports::wayland_protocols_wlr::foreign_toplevel::v1::server::__interfaces::*;
+        use wayland_protocols::ext::foreign_toplevel_list::v1::server::__interfaces::*;
+    ]
+);
 
-        pub mod __interfaces {
-            use smithay::reexports::wayland_protocols_wlr::foreign_toplevel::v1::server::__interfaces::*;
-            use wayland_protocols::ext::foreign_toplevel_list::v1::server::__interfaces::*;
-            use wayland_server::backend as wayland_backend;
-            use wayland_server::protocol::__interfaces::*;
-
-            wayland_scanner::generate_interfaces!(
-                "protocols/hyprland/hyprland-toplevel-mapping-v1.xml"
-            );
-        }
-        use self::__interfaces::*;
-
-        wayland_scanner::generate_server_code!(
-            "protocols/hyprland/hyprland-toplevel-mapping-v1.xml"
-        );
-    }
-}
-
+use crate::RetainCompact;
 use smithay::reexports::wayland_protocols_wlr::foreign_toplevel::v1::server::zwlr_foreign_toplevel_handle_v1::ZwlrForeignToplevelHandleV1;
 use smithay::reexports::wayland_server::backend::ObjectId;
 
@@ -71,8 +55,9 @@ use self::generated::server::hyprland_toplevel_mapping_manager_v1::{
 use self::generated::server::hyprland_toplevel_window_mapping_handle_v1::{
     self, HyprlandToplevelWindowMappingHandleV1,
 };
-use super::window_identity::client_connection;
-use super::{connection_capacity_allowed, retain_other_connections, SessionState};
+use super::{
+    connection_capacity_allowed, resource_alive_for_client, retain_other_connections, SessionState,
+};
 use crate::core::{ConnectionId, MAX_LAYERS};
 
 pub(super) const HYPRLAND_TOPLEVEL_MAPPING_MANAGER_VERSION: u32 = 1;
@@ -99,10 +84,6 @@ struct MappingHandleRecord {
 
 connection_owned!(MappingManagerRecord);
 
-pub struct MappingManagerData {
-    connection: ConnectionId,
-}
-
 pub struct MappingHandleData {
     connection: ConnectionId,
     manager_id: ObjectId,
@@ -114,15 +95,6 @@ authority_global!(
 );
 
 impl SessionState {
-    fn hyprland_mapping_manager_allowed(&self, connection: ConnectionId) -> bool {
-        connection_capacity_allowed(
-            self.hyprland_mapping.managers.iter(),
-            connection,
-            MAX_HYPRLAND_MAPPING_MANAGERS,
-            MAX_HYPRLAND_MAPPING_MANAGERS_PER_CONNECTION,
-        )
-    }
-
     fn hyprland_mapping_manager_handles_full(
         &self,
         manager_id: &ObjectId,
@@ -139,7 +111,7 @@ impl SessionState {
     fn hyprland_mapping_init_handle(
         &mut self,
         manager: &HyprlandToplevelMappingManagerV1,
-        data: &MappingManagerData,
+        data: &super::ConnectionData,
         handle: New<HyprlandToplevelWindowMappingHandleV1>,
         data_init: &mut DataInit<'_, SessionState>,
     ) -> Option<HyprlandToplevelWindowMappingHandleV1> {
@@ -184,9 +156,9 @@ impl SessionState {
     }
 
     fn hyprland_mapping_remove_manager(&mut self, manager_id: &ObjectId, connection: ConnectionId) {
-        self.hyprland_mapping
-            .managers
-            .retain(|manager| manager.id != *manager_id || manager.connection != connection);
+        self.hyprland_mapping.managers.retain_compact(|manager| {
+            manager.id != *manager_id || manager.connection != connection
+        });
     }
 
     fn hyprland_mapping_remove_handle(
@@ -201,7 +173,9 @@ impl SessionState {
             .iter_mut()
             .find(|manager| manager.id == *manager_id && manager.connection == connection)
         {
-            manager.handles.retain(|record| record.id != *handle_id);
+            manager
+                .handles
+                .retain_compact(|record| record.id != *handle_id);
         }
     }
 
@@ -223,36 +197,22 @@ impl SessionState {
     }
 }
 
-impl GlobalDispatch<HyprlandToplevelMappingManagerV1, (), SessionState> for SessionState {
-    fn bind(
-        state: &mut SessionState,
-        _dh: &DisplayHandle,
-        client: &Client,
-        resource: New<HyprlandToplevelMappingManagerV1>,
-        _global_data: &(),
-        data_init: &mut DataInit<'_, SessionState>,
-    ) {
-        let connection = client_connection(client);
-        let manager = data_init.init(resource, MappingManagerData { connection });
-        if !manager.is_alive() {
-            return;
-        }
-        if !state.hyprland_mapping_manager_allowed(connection) {
-            manager.post_error(0u32, "hyprland toplevel mapping manager capacity exceeded");
-            return;
-        }
-        state.hyprland_mapping.managers.push(MappingManagerRecord {
-            id: manager.id(),
-            connection,
-            handles: Vec::new(),
-        });
-    }
-}
+bounded_manager_global!(
+    HyprlandToplevelMappingManagerV1,
+    hyprland_mapping,
+    managers,
+    MappingManagerRecord,
+    MAX_HYPRLAND_MAPPING_MANAGERS,
+    MAX_HYPRLAND_MAPPING_MANAGERS_PER_CONNECTION,
+    0u32,
+    "hyprland toplevel mapping manager capacity exceeded",
+    handles: Vec::new(),
+);
 
 dispatch_request_destroyed!(
     HyprlandToplevelMappingManagerV1,
     hyprland_toplevel_mapping_manager_v1::Request,
-    MappingManagerData,
+    super::ConnectionData,
     |state, client, manager, request, data, _dh, data_init| {
         match request {
             hyprland_toplevel_mapping_manager_v1::Request::GetWindowForToplevel {
@@ -281,10 +241,7 @@ dispatch_request_destroyed!(
                 if !mapping_handle.is_alive() {
                     return;
                 }
-                let same_client = toplevel
-                    .client()
-                    .is_some_and(|owner| owner.id() == client.id());
-                let window_id = if same_client && toplevel.is_alive() {
+                let window_id = if resource_alive_for_client(&toplevel, client) {
                     state.hyprland_mapping_window_id(&toplevel, data.connection)
                 } else {
                     None

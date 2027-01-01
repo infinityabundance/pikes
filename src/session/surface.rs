@@ -15,6 +15,7 @@ use crate::core::sort;
 use crate::core::surface::{
     clamp_window_geometry, popup_geometry, PopupGeometry, Positioner, WindowGeometry,
 };
+use crate::RetainCompact;
 use smithay::wayland::compositor::{
     with_states, RectangleKind, SubsurfaceCachedState, SurfaceAttributes,
 };
@@ -448,11 +449,12 @@ impl SurfaceHierarchy {
 
     pub fn forget_pending(&mut self, key: SurfaceKey) {
         self.pending_subs
-            .retain(|(child, parent, _)| *child != key && *parent != key);
+            .retain_compact(|(child, parent, _)| *child != key && *parent != key);
     }
 
     pub fn remove_node(&mut self, key: SurfaceKey) -> Option<SurfaceNode> {
-        self.pending_subs.retain(|(child, _, _)| *child != key);
+        self.pending_subs
+            .retain_compact(|(child, _, _)| *child != key);
         let node = self.nodes.remove(&key)?;
         if let Some(parent) = node.parent {
             if let Some(parent_node) = self.nodes.get_mut(&parent) {
@@ -465,7 +467,7 @@ impl SurfaceHierarchy {
             }
         }
         for other in self.nodes.values_mut() {
-            other.sub_children.retain(|child| *child != key);
+            other.sub_children.retain_compact(|child| *child != key);
         }
         Some(node)
     }
@@ -2048,14 +2050,16 @@ impl SessionState {
             return;
         };
         let mut applied = None;
-        popup.configures.retain(|(configure_serial, geometry)| {
-            if *configure_serial <= serial {
-                applied = Some(*geometry);
-                false
-            } else {
-                true
-            }
-        });
+        popup
+            .configures
+            .retain_compact(|(configure_serial, geometry)| {
+                if *configure_serial <= serial {
+                    applied = Some(*geometry);
+                    false
+                } else {
+                    true
+                }
+            });
         let Some(geometry) = applied else {
             return;
         };

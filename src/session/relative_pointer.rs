@@ -47,6 +47,7 @@
 //! existing relative pointers remain valid. Relative-pointer state is
 //! authority-owned and survives presentation-worker replacement.
 
+use crate::RetainCompact;
 use smithay::reexports::wayland_server::backend::ObjectId;
 use smithay::reexports::wayland_server::protocol::wl_pointer::WlPointer;
 use smithay::reexports::wayland_server::{
@@ -59,7 +60,9 @@ use wayland_protocols::wp::relative_pointer::zv1::server::zwp_relative_pointer_v
     self, ZwpRelativePointerV1,
 };
 
-use super::{connection_capacity_allowed, retain_other_connections, SessionState};
+use super::{
+    connection_capacity_allowed, resource_alive_for_client, retain_other_connections, SessionState,
+};
 use crate::core::ConnectionId;
 
 pub(super) const RELATIVE_POINTER_MANAGER_VERSION: u32 = 1;
@@ -85,37 +88,22 @@ impl RelativePointerState {
     }
 }
 
-pub struct RelativePointerManagerData {
-    connection: ConnectionId,
-}
-
-pub struct RelativePointerData {
-    connection: ConnectionId,
-}
-
-debug_data!(RelativePointerManagerData => "RelativePointerManagerData", RelativePointerData => "RelativePointerData");
-
 authority_global!(
     ZwpRelativePointerManagerV1,
     RELATIVE_POINTER_MANAGER_VERSION
 );
 
-connection_global_dispatch!(ZwpRelativePointerManagerV1, RelativePointerManagerData);
+connection_global_dispatch!(ZwpRelativePointerManagerV1);
 
 dispatch_request!(
     ZwpRelativePointerManagerV1,
     zwp_relative_pointer_manager_v1::Request,
-    RelativePointerManagerData,
+    super::ConnectionData,
     |state, client, _manager, request, data, _dh, data_init| {
         match request {
             zwp_relative_pointer_manager_v1::Request::Destroy => {}
             zwp_relative_pointer_manager_v1::Request::GetRelativePointer { id, pointer } => {
-                let relative = data_init.init(
-                    id,
-                    RelativePointerData {
-                        connection: data.connection,
-                    },
-                );
+                let relative = init_connection_data!(data_init, id, data.connection);
                 state.relative_pointer_request(relative, &pointer, client, data.connection);
             }
             _ => {}
@@ -126,13 +114,13 @@ dispatch_request!(
 destroy_dispatch!(
     ZwpRelativePointerV1,
     zwp_relative_pointer_v1,
-    RelativePointerData,
+    super::ConnectionData,
     relative_pointer_removed
 );
 
 impl SessionState {
     fn relative_pointer_removed(&mut self, relative_id: &ObjectId, connection: ConnectionId) {
-        self.relative_pointer.records.retain(|record| {
+        self.relative_pointer.records.retain_compact(|record| {
             !(record.connection == connection && record.resource.id() == *relative_id)
         });
     }
@@ -148,13 +136,7 @@ impl SessionState {
         client: &Client,
         connection: ConnectionId,
     ) {
-        if !relative.is_alive() || !pointer.is_alive() {
-            return;
-        }
-        if !pointer
-            .client()
-            .is_some_and(|owner| owner.id() == client.id())
-        {
+        if !relative.is_alive() || !resource_alive_for_client(pointer, client) {
             return;
         }
         if !self

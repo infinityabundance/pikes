@@ -77,7 +77,9 @@ use wayland_protocols::wp::pointer_constraints::zv1::server::zwp_pointer_constra
     self, Lifetime, ZwpPointerConstraintsV1,
 };
 
-use super::{connection_capacity_allowed, retain_other_connections, SessionState};
+use super::{
+    connection_capacity_allowed, resource_alive_for_client, retain_other_connections, SessionState,
+};
 use crate::core::input::{
     InputRect, InputRegionOp, InputRegionRect, SurfaceInputRegion, MAX_POINTER_COORD,
 };
@@ -152,30 +154,16 @@ struct ConstraintRecord {
     defunct: bool,
 }
 
-pub struct PointerConstraintsManagerData {
-    connection: ConnectionId,
-}
-
-pub struct PointerConstraintData {
-    connection: ConnectionId,
-}
-
-debug_data!(
-    PointerConstraintsManagerData => "PointerConstraintsManagerData",
-    PointerConstraintData => "PointerConstraintData",
-);
-
 authority_global!(ZwpPointerConstraintsV1, POINTER_CONSTRAINTS_VERSION);
 
-connection_global_dispatch!(ZwpPointerConstraintsV1, PointerConstraintsManagerData);
+connection_global_dispatch!(ZwpPointerConstraintsV1);
 
 dispatch_request!(
     ZwpPointerConstraintsV1,
     zwp_pointer_constraints_v1::Request,
-    PointerConstraintsManagerData,
+    super::ConnectionData,
     |state, client, manager, request, data, _dh, data_init| {
-        match request {
-            zwp_pointer_constraints_v1::Request::Destroy => {}
+        let (surface, pointer, region, lifetime, resource) = match request {
             zwp_pointer_constraints_v1::Request::LockPointer {
                 id,
                 surface,
@@ -183,23 +171,14 @@ dispatch_request!(
                 region,
                 lifetime,
             } => {
-                let resource = data_init.init(
-                    id,
-                    PointerConstraintData {
-                        connection: data.connection,
-                    },
-                );
-                state.register_pointer_constraint(
-                    client,
-                    manager,
-                    &surface,
-                    &pointer,
-                    region.as_ref(),
+                let resource = init_connection_data!(data_init, id, data.connection);
+                (
+                    surface,
+                    pointer,
+                    region,
                     lifetime,
-                    data.connection,
-                    ConstraintKind::Lock,
                     ConstraintResource::Locked(resource),
-                );
+                )
             }
             zwp_pointer_constraints_v1::Request::ConfinePointer {
                 id,
@@ -208,33 +187,39 @@ dispatch_request!(
                 region,
                 lifetime,
             } => {
-                let resource = data_init.init(
-                    id,
-                    PointerConstraintData {
-                        connection: data.connection,
-                    },
-                );
-                state.register_pointer_constraint(
-                    client,
-                    manager,
-                    &surface,
-                    &pointer,
-                    region.as_ref(),
+                let resource = init_connection_data!(data_init, id, data.connection);
+                (
+                    surface,
+                    pointer,
+                    region,
                     lifetime,
-                    data.connection,
-                    ConstraintKind::Confine,
                     ConstraintResource::Confined(resource),
-                );
+                )
             }
-            _ => {}
-        }
+            _ => return,
+        };
+        let kind = match resource {
+            ConstraintResource::Locked(_) => ConstraintKind::Lock,
+            ConstraintResource::Confined(_) => ConstraintKind::Confine,
+        };
+        state.register_pointer_constraint(
+            client,
+            manager,
+            &surface,
+            &pointer,
+            region.as_ref(),
+            lifetime,
+            data.connection,
+            kind,
+            resource,
+        );
     }
 );
 
 dispatch_request_destroyed!(
     ZwpLockedPointerV1,
     zwp_locked_pointer_v1::Request,
-    PointerConstraintData,
+    super::ConnectionData,
     |state, client, locked, request, data, _dh, _data_init| {
         match request {
             zwp_locked_pointer_v1::Request::Destroy => {
@@ -270,7 +255,7 @@ dispatch_request_destroyed!(
 dispatch_request_destroyed!(
     ZwpConfinedPointerV1,
     zwp_confined_pointer_v1::Request,
-    PointerConstraintData,
+    super::ConnectionData,
     |state, client, confined, request, data, _dh, _data_init| {
         match request {
             zwp_confined_pointer_v1::Request::Destroy => {
@@ -293,11 +278,7 @@ dispatch_request_destroyed!(
 );
 
 fn constraint_region_from_wl(region: &WlRegion, client: &Client) -> Option<SurfaceInputRegion> {
-    if !region.is_alive()
-        || !region
-            .client()
-            .is_some_and(|owner| owner.id() == client.id())
-    {
+    if !resource_alive_for_client(region, client) {
         return None;
     }
     let attributes = get_region_attributes(region);
@@ -453,13 +434,7 @@ impl SessionState {
         kind: ConstraintKind,
         resource: ConstraintResource,
     ) {
-        if !resource.is_alive() || !pointer.is_alive() {
-            return;
-        }
-        if !pointer
-            .client()
-            .is_some_and(|owner| owner.id() == client.id())
-        {
+        if !resource.is_alive() || !resource_alive_for_client(pointer, client) {
             return;
         }
         if !self.pointers.iter().any(|record| {

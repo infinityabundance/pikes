@@ -17,6 +17,7 @@
 //! records, outputs from the first live client `wl_output` owned by the
 //! authority output, and activated/fullscreen from the authority WM/lock state.
 
+use crate::RetainCompact;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use smithay::reexports::wayland_protocols_wlr::foreign_toplevel::v1::server::zwlr_foreign_toplevel_handle_v1::{
@@ -240,7 +241,7 @@ impl SessionState {
             let wm_enabled = self.config.wm_enabled;
             manager
                 .dismissed
-                .retain(|key| wm_enabled && self.wm.contains(*key));
+                .retain_compact(|key| wm_enabled && self.wm.contains(*key));
             // Close handles whose authoritative WM window disappeared and
             // drop dead handle resources without emitting to dead objects.
             let mut index = 0;

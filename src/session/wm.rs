@@ -14,6 +14,7 @@ use crate::core::wm::{
     fit_aspect_ratio, CommandOutcome, WindowPolicy, MAX_FLOAT_COORD, MAX_FLOAT_DIMENSION,
     MAX_RESIZE_PIXELS,
 };
+use crate::RetainCompact;
 
 const MAX_PENDING_EVALS: usize = 4;
 
@@ -1256,7 +1257,8 @@ impl SessionState {
         if self.adapter.queue_policy_eval_request(
             token, generation, workspace, &class, &title, &tags, monitor_w, monitor_h, window,
         ) {
-            self.pending_evals.retain(|pending| pending.key != key);
+            self.pending_evals
+                .retain_compact(|pending| pending.key != key);
             self.pending_evals.push(PendingEval {
                 key,
                 token,

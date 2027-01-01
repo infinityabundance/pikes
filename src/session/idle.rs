@@ -48,6 +48,7 @@
 //! lock-screen input as user activity. Worker SIGKILL/replacement leaves this
 //! authority-owned state untouched.
 
+use crate::RetainCompact;
 use std::time::{Duration, Instant};
 
 use smithay::reexports::wayland_server::backend::ObjectId;
@@ -69,7 +70,6 @@ use wayland_protocols::wp::idle_inhibit::zv1::server::zwp_idle_inhibitor_v1::{
     self, ZwpIdleInhibitorV1,
 };
 
-use super::window_identity::client_connection;
 use super::{connection_capacity_allowed, retain_other_connections, SessionState};
 use crate::core::idle::{IdleEvent, IdleState};
 use crate::core::wm::{FullscreenMode, IdleInhibitMode};
@@ -122,17 +122,9 @@ connection_owned!(
     IdleInhibitorRecord
 );
 
-pub struct IdleManagerData {
-    connection: ConnectionId,
-}
-
 pub struct IdleNotificationData {
     connection: ConnectionId,
     id: u64,
-}
-
-pub struct IdleInhibitManagerData {
-    connection: ConnectionId,
 }
 
 pub struct IdleInhibitorData {
@@ -141,32 +133,11 @@ pub struct IdleInhibitorData {
 }
 
 pub(super) fn create_global(dh: &DisplayHandle) {
-    let _ = dh.create_global::<SessionState, ExtIdleNotifierV1, ()>(EXT_IDLE_NOTIFIER_VERSION, ());
-    let _ = dh.create_global::<SessionState, ZwpIdleInhibitManagerV1, ()>(
-        IDLE_INHIBIT_MANAGER_VERSION,
-        (),
-    );
+    authority_global_expr!(dh, ExtIdleNotifierV1, EXT_IDLE_NOTIFIER_VERSION);
+    authority_global_expr!(dh, ZwpIdleInhibitManagerV1, IDLE_INHIBIT_MANAGER_VERSION);
 }
 
 impl SessionState {
-    fn idle_manager_allowed(&self, connection: ConnectionId) -> bool {
-        connection_capacity_allowed(
-            self.idle.managers.iter(),
-            connection,
-            MAX_EXT_IDLE_MANAGERS,
-            MAX_EXT_IDLE_MANAGERS_PER_CONNECTION,
-        )
-    }
-
-    fn idle_inhibit_manager_allowed(&self, connection: ConnectionId) -> bool {
-        connection_capacity_allowed(
-            self.idle.inhibit_managers.iter(),
-            connection,
-            MAX_IDLE_INHIBIT_MANAGERS,
-            MAX_IDLE_INHIBIT_MANAGERS_PER_CONNECTION,
-        )
-    }
-
     /// Protocol visibility assessment: the surface is alive and in the
     /// authority's presented visible set. Unmapped, hidden-workspace or
     /// lock-obscured surfaces keep their inhibitor record but are not honored.
@@ -178,15 +149,15 @@ impl SessionState {
     }
 
     fn idle_manager_removed(&mut self, manager_id: &ObjectId, connection: ConnectionId) {
-        self.idle
-            .managers
-            .retain(|record| !(record.id == *manager_id && record.connection == connection));
+        self.idle.managers.retain_compact(|record| {
+            !(record.id == *manager_id && record.connection == connection)
+        });
     }
 
     fn idle_inhibit_manager_removed(&mut self, manager_id: &ObjectId, connection: ConnectionId) {
-        self.idle
-            .inhibit_managers
-            .retain(|record| !(record.id == *manager_id && record.connection == connection));
+        self.idle.inhibit_managers.retain_compact(|record| {
+            !(record.id == *manager_id && record.connection == connection)
+        });
     }
 
     fn idle_notification_removed(&mut self, id: u64, connection: ConnectionId) {
@@ -455,7 +426,7 @@ impl SessionState {
         let now_ms = self.monotonic_ms();
         self.idle
             .inhibitors
-            .retain(|record| record.surface != surface);
+            .retain_compact(|record| record.surface != surface);
         let (_, events) = self
             .idle
             .state
@@ -489,35 +460,21 @@ impl SessionState {
     }
 }
 
-impl GlobalDispatch<ExtIdleNotifierV1, (), SessionState> for SessionState {
-    fn bind(
-        state: &mut SessionState,
-        _dh: &DisplayHandle,
-        client: &Client,
-        resource: New<ExtIdleNotifierV1>,
-        _global_data: &(),
-        data_init: &mut DataInit<'_, SessionState>,
-    ) {
-        let connection = client_connection(client);
-        let manager = data_init.init(resource, IdleManagerData { connection });
-        if !manager.is_alive() {
-            return;
-        }
-        if !state.idle_manager_allowed(connection) {
-            manager.post_error(0u32, "ext idle notifier manager capacity exceeded");
-            return;
-        }
-        state.idle.managers.push(IdleManagerRecord {
-            id: manager.id(),
-            connection,
-        });
-    }
-}
+bounded_manager_global!(
+    ExtIdleNotifierV1,
+    idle,
+    managers,
+    IdleManagerRecord,
+    MAX_EXT_IDLE_MANAGERS,
+    MAX_EXT_IDLE_MANAGERS_PER_CONNECTION,
+    0u32,
+    "ext idle notifier manager capacity exceeded",
+);
 
 dispatch_request_destroyed!(
     ExtIdleNotifierV1,
     ext_idle_notifier_v1::Request,
-    IdleManagerData,
+    super::ConnectionData,
     |state, _client, manager, request, data, _dh, data_init| {
         match request {
             ext_idle_notifier_v1::Request::Destroy => {
@@ -567,35 +524,21 @@ dispatch_request_destroyed!(
     }
 );
 
-impl GlobalDispatch<ZwpIdleInhibitManagerV1, (), SessionState> for SessionState {
-    fn bind(
-        state: &mut SessionState,
-        _dh: &DisplayHandle,
-        client: &Client,
-        resource: New<ZwpIdleInhibitManagerV1>,
-        _global_data: &(),
-        data_init: &mut DataInit<'_, SessionState>,
-    ) {
-        let connection = client_connection(client);
-        let manager = data_init.init(resource, IdleInhibitManagerData { connection });
-        if !manager.is_alive() {
-            return;
-        }
-        if !state.idle_inhibit_manager_allowed(connection) {
-            manager.post_error(0u32, "idle inhibit manager capacity exceeded");
-            return;
-        }
-        state.idle.inhibit_managers.push(IdleInhibitManagerRecord {
-            id: manager.id(),
-            connection,
-        });
-    }
-}
+bounded_manager_global!(
+    ZwpIdleInhibitManagerV1,
+    idle,
+    inhibit_managers,
+    IdleInhibitManagerRecord,
+    MAX_IDLE_INHIBIT_MANAGERS,
+    MAX_IDLE_INHIBIT_MANAGERS_PER_CONNECTION,
+    0u32,
+    "idle inhibit manager capacity exceeded",
+);
 
 dispatch_request_destroyed!(
     ZwpIdleInhibitManagerV1,
     zwp_idle_inhibit_manager_v1::Request,
-    IdleInhibitManagerData,
+    super::ConnectionData,
     |state, _client, manager, request, data, _dh, data_init| {
         match request {
             zwp_idle_inhibit_manager_v1::Request::Destroy => {

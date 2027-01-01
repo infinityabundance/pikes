@@ -20991,3 +20991,54 @@ no host devices, no Python). Artifacts are fresh under `lab/artifacts/`.
   rebuilt (comparison candidate still D280); no click/type interaction run;
   no cursor-overlay or dmabuf capture claim; no parity or performance claim;
   the probe is observational evidence and does not gate session startup.
+
+## D289 — Bounded `xdg_wm_dialog_v1` (v1) authority global
+
+- **Commands run (orchestrator, bounded lab).** `./lab/run fmt`
+  (`fmt-1798846084`, exit 0); focused suites (architecture_budget 6, input 12,
+  layer_shell 8, presentation 13, session_lock 22/1 ignored, surface_hierarchy
+  28, surface_hints 10, wm 31, xdg_activation 7, xdg_dialog 10;
+  `shell-1798846089`, 147 passed / 0 failed / 1 ignored; subagent also ran
+  `--lib` 265 passed); full `./lab/run test` (`test-1798846101`, exit 0, 1,163
+  passed / 0 failed / 61 ignored); `./lab/run budget` (`budget-1798846177`,
+  `budget_verdict=PASS`); consumer audit (`shell-1798846183`, `verdict=PASS`,
+  `rows=107 citations=188 content_matches=107 citation_matches=188
+  uncovered_dynamic=0 uncovered_companion=0`); no live desktop/oracle/
+  comparison run in this increment.
+- **Budget evidence (`budget-1798846177`).** Authority SLOC 52,355/52,400
+  (45 headroom); max module 5,478/6,000; `session/mod.rs` raw 6,893/7,130;
+  renderer 2,367/2,400; adapter Rust 13,364/13,450; Lua shim 2,201/2,250;
+  deployment 72,599/72,800; authority stripped 4,685,688/4,700,000 B (14,312 B
+  headroom); hypr adapter stripped 695,256/695,800 B; deployment stripped
+  6,523,320/6,650,000 B; authority ready RSS 6,216/6,656 KiB; idle CPU 0 ns /
+  0 context switches.
+- **Behavior-preservation evidence.** Consolidation replaced structurally
+  identical code only: shared `ConnectionData` replaces 21 per-module
+  connection-only data structs (same field/ownership; only private `Debug`
+  strings dropped, no output/format path affected);
+  `resource_alive_for_client` is `is_alive() && same client` (in
+  `hyprland_mapping` the boolean result of the previous `same_client &&
+  is_alive()` conjunction is unchanged); `manager_global!`,
+  `bounded_manager_global!` and `init_connection_data!` expand to the same
+  liveness check, capacity check, `post_error(0u32, message)` and record push
+  with the same fields in the same order (manager error literals unchanged);
+  `scanned_protocol_module!` emits the same `generated::server` module layout
+  and scanner invocations as the removed per-file blocks;
+  `authority_global_expr!` is the same `create_global` call;
+  `RetainCompact::retain_compact` is an order-preserving predicate-once filter
+  equivalent to `Vec::retain`/`VecDeque::retain` for the bounded record
+  vectors it replaces; `#[inline(never)]` on cold CLI status helpers changes
+  inlining only. All existing tests pass unchanged; no wire format, error
+  literal, event order or journal format changed.
+- **Protocol semantics/bounds.** Global v1; manager `destroy` no-op;
+  `get_xdg_dialog` requires a live same-connection tracked `xdg_toplevel`;
+  duplicate posts `already_used` (0) on the manager with the existing dialog
+  attached; invalid/dead/foreign or over-limit (32 session / 8 per connection)
+  creation leaves the object inert; `set_modal`/`unset_modal` immediate modal
+  flag; `destroy`/`destroyed` removes association and modal state; toplevel/
+  xdg_surface/surface teardown and disconnect remove records.
+- **Non-claims.** Modal hint only; no input filtering, no `modal=` rule
+  matching, no parent-property marking, no observable input/rendering/rule
+  effect, no differential/oracle or live `wayland-info` measurement (D282
+  measured 22 interfaces; current code advertises 29 by construction); no
+  Verified parity claim; `requirements-v3.tsv`, budgets and adapter untouched.

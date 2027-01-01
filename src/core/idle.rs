@@ -32,6 +32,7 @@
 #![deny(unsafe_code)]
 
 use crate::core::{ConnectionId, SurfaceKey};
+use crate::RetainCompact;
 
 /// Global bound on live idle notification records across every connection.
 pub const MAX_IDLE_NOTIFICATIONS: usize = 64;
@@ -273,7 +274,7 @@ impl IdleState {
     /// destroy and manager/connection cleanup.
     pub fn remove_notification(&mut self, id: u64) -> bool {
         let before = self.notifications.len();
-        self.notifications.retain(|record| record.id != id);
+        self.notifications.retain_compact(|record| record.id != id);
         self.notifications.len() != before
     }
 
@@ -281,7 +282,7 @@ impl IdleState {
     pub fn remove_connection(&mut self, connection: ConnectionId) -> usize {
         let before = self.notifications.len();
         self.notifications
-            .retain(|record| record.connection != connection);
+            .retain_compact(|record| record.connection != connection);
         before - self.notifications.len()
     }
 
@@ -317,7 +318,7 @@ impl IdleState {
     /// events caused by the effective inhibition change.
     pub fn remove_inhibitor(&mut self, now_ms: u64, id: u64) -> (bool, Vec<IdleEvent>) {
         let before = self.inhibitors.len();
-        self.inhibitors.retain(|record| record.id != id);
+        self.inhibitors.retain_compact(|record| record.id != id);
         if self.inhibitors.len() == before {
             return (false, Vec::new());
         }
@@ -333,9 +334,10 @@ impl IdleState {
         surface: SurfaceKey,
     ) -> (usize, Vec<IdleEvent>) {
         let before = self.inhibitors.len();
-        self.inhibitors.retain(|record| record.surface != surface);
+        self.inhibitors
+            .retain_compact(|record| record.surface != surface);
         let window_before = self.window_inhibitors.len();
-        self.window_inhibitors.retain(|key| *key != surface);
+        self.window_inhibitors.retain_compact(|key| *key != surface);
         let removed =
             (before - self.inhibitors.len()) + (window_before - self.window_inhibitors.len());
         if removed == 0 {
@@ -379,7 +381,7 @@ impl IdleState {
     ) -> (usize, Vec<IdleEvent>) {
         let before = self.inhibitors.len();
         self.inhibitors
-            .retain(|record| record.connection != connection);
+            .retain_compact(|record| record.connection != connection);
         let removed = before - self.inhibitors.len();
         if removed == 0 {
             return (0, Vec::new());

@@ -79,6 +79,7 @@
 //!   never forwarded to clients.
 #![deny(unsafe_code)]
 
+use crate::RetainCompact;
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -2095,7 +2096,7 @@ impl Wm {
             true
         } else {
             let before = meta.tags.len();
-            meta.tags.retain(|existing| existing != tag);
+            meta.tags.retain_compact(|existing| existing != tag);
             meta.tags.len() != before
         }
     }

@@ -57,6 +57,7 @@
 //!   no-op and existing pointers stay usable. Virtual pointer state is
 //!   authority-owned and survives presentation-worker replacement.
 
+use crate::RetainCompact;
 use smithay::reexports::wayland_protocols_wlr::virtual_pointer::v1::server::zwlr_virtual_pointer_manager_v1::{
     self, ZwlrVirtualPointerManagerV1,
 };
@@ -89,22 +90,9 @@ struct VirtualPointerRecord {
 
 connection_owned!(VirtualPointerRecord);
 
-pub struct VirtualPointerManagerData {
-    connection: ConnectionId,
-}
-
-pub struct VirtualPointerData {
-    connection: ConnectionId,
-}
-
-debug_data!(
-    VirtualPointerManagerData => "VirtualPointerManagerData",
-    VirtualPointerData => "VirtualPointerData",
-);
-
 authority_global!(ZwlrVirtualPointerManagerV1, VIRTUAL_POINTER_MANAGER_VERSION);
 
-connection_global_dispatch!(ZwlrVirtualPointerManagerV1, VirtualPointerManagerData);
+connection_global_dispatch!(ZwlrVirtualPointerManagerV1);
 
 fn pointer_max_coordinate(dimension: u32) -> i32 {
     dimension.saturating_sub(1).min(MAX_POINTER_COORD as u32) as i32
@@ -141,7 +129,7 @@ fn pointer_absolute_coordinate(value: u32, extent: u32, dimension: u32) -> Optio
 dispatch_request!(
     ZwlrVirtualPointerManagerV1,
     zwlr_virtual_pointer_manager_v1::Request,
-    VirtualPointerManagerData,
+    super::ConnectionData,
     |state, client, _manager, request, data, _dh, data_init| {
         match request {
             zwlr_virtual_pointer_manager_v1::Request::Destroy => {}
@@ -177,7 +165,7 @@ dispatch_request!(
 dispatch_request_destroyed!(
     ZwlrVirtualPointerV1,
     zwlr_virtual_pointer_v1::Request,
-    VirtualPointerData,
+    super::ConnectionData,
     |state, _client, pointer, request, data, _dh, _data_init| {
         let live = state.virtual_pointer_live(&pointer.id(), data.connection);
         match request {
@@ -236,7 +224,7 @@ impl SessionState {
         id: New<ZwlrVirtualPointerV1>,
         data_init: &mut DataInit<'_, SessionState>,
     ) {
-        let pointer = data_init.init(id, VirtualPointerData { connection });
+        let pointer = data_init.init(id, super::ConnectionData { connection });
         if !pointer.is_alive() {
             return;
         }
@@ -269,7 +257,7 @@ impl SessionState {
     }
 
     fn virtual_pointer_removed(&mut self, pointer_id: &ObjectId, connection: ConnectionId) {
-        self.virtual_pointer.pointers.retain(|record| {
+        self.virtual_pointer.pointers.retain_compact(|record| {
             !(record.connection == connection && record.resource.id() == *pointer_id)
         });
     }

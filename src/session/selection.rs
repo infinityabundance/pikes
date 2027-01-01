@@ -9,6 +9,7 @@
 //! `ext-data-control` clients share the same ownership state and are admitted
 //! only through a fail-closed executable allowlist. See `docs/contracts.md` §40.
 
+use crate::RetainCompact;
 use std::collections::{HashMap, HashSet};
 use std::os::fd::{AsFd, OwnedFd};
 
@@ -269,10 +270,6 @@ pub(crate) struct SelectionState {
     generation: u64,
 }
 
-pub struct DataDeviceManagerData {
-    connection: ConnectionId,
-}
-
 pub struct DataDeviceData {
     connection: ConnectionId,
     seat: wl_seat::WlSeat,
@@ -280,20 +277,12 @@ pub struct DataDeviceData {
 
 pub struct DataSourceData;
 
-pub struct PrimaryManagerData {
-    connection: ConnectionId,
-}
-
 pub struct PrimaryDeviceData {
     connection: ConnectionId,
     seat: wl_seat::WlSeat,
 }
 
 pub struct PrimarySourceData;
-
-pub struct OfferData {
-    connection: ConnectionId,
-}
 
 pub struct ControlManagerData {
     connection: ConnectionId,
@@ -308,19 +297,6 @@ pub struct ControlDeviceData {
 pub struct ControlSourceData {
     authorized: bool,
 }
-
-debug_data!(
-    DataDeviceManagerData => "DataDeviceManagerData",
-    DataDeviceData => "DataDeviceData",
-    DataSourceData => "DataSourceData",
-    PrimaryManagerData => "PrimaryManagerData",
-    PrimaryDeviceData => "PrimaryDeviceData",
-    PrimarySourceData => "PrimarySourceData",
-    OfferData => "OfferData",
-    ControlManagerData => "ControlManagerData",
-    ControlDeviceData => "ControlDeviceData",
-    ControlSourceData => "ControlSourceData",
-);
 
 fn valid_mime_type(mime_type: &str) -> bool {
     !mime_type.is_empty()
@@ -492,11 +468,13 @@ impl SessionState {
         let version = device.emits_version();
         macro_rules! open_offer {
             ($offer:ty, $target:expr, $set:ident) => {{
-                let Ok(offer) = client.create_resource::<$offer, OfferData, SessionState>(
-                    &self.display_handle,
-                    version,
-                    OfferData { connection },
-                ) else {
+                let Ok(offer) = client
+                    .create_resource::<$offer, super::ConnectionData, SessionState>(
+                        &self.display_handle,
+                        version,
+                        super::ConnectionData { connection },
+                    )
+                else {
                     return false;
                 };
                 let id = offer.id();
@@ -1041,7 +1019,7 @@ impl SessionState {
     fn selection_remove_device(&mut self, device_id: &ObjectId) {
         self.selection
             .devices
-            .retain(|record| &record.id != device_id);
+            .retain_compact(|record| &record.id != device_id);
         self.selection.remove_offers_for_device(device_id);
     }
 }
@@ -1261,7 +1239,7 @@ macro_rules! selection_offer_dispatch {
         dispatch_request_destroyed!(
             $offer,
             $module::Request,
-            OfferData,
+            super::ConnectionData,
             |state, _client, offer, request, _data, _dh, _data_init| {
                 match request {
                     $module::Request::Receive { mime_type, fd } => {
@@ -1306,13 +1284,10 @@ macro_rules! data_control_global_dispatch {
     };
 }
 
-connection_global_dispatch!(
-    wl_data_device_manager::WlDataDeviceManager,
-    DataDeviceManagerData
-);
+connection_global_dispatch!(wl_data_device_manager::WlDataDeviceManager);
 plain_selection_manager_dispatch!(
     wl_data_device_manager::WlDataDeviceManager,
-    DataDeviceManagerData,
+    super::ConnectionData,
     wl_data_device_manager,
     CreateDataSource,
     GetDataDevice,
@@ -1361,7 +1336,7 @@ dispatch_request_destroyed!(
 dispatch_request_destroyed!(
     wl_data_offer::WlDataOffer,
     wl_data_offer::Request,
-    OfferData,
+    super::ConnectionData,
     |state, _client, offer, request, _data, _dh, _data_init| {
         match request {
             wl_data_offer::Request::Accept { mime_type, .. } => {
@@ -1382,10 +1357,10 @@ dispatch_request_destroyed!(
     }
 );
 
-connection_global_dispatch!(ZwpPrimarySelectionDeviceManagerV1, PrimaryManagerData);
+connection_global_dispatch!(ZwpPrimarySelectionDeviceManagerV1);
 plain_selection_manager_dispatch!(
     ZwpPrimarySelectionDeviceManagerV1,
-    PrimaryManagerData,
+    super::ConnectionData,
     zwp_primary_selection_device_manager_v1,
     CreateSource,
     GetDevice,

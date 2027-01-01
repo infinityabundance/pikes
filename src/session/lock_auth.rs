@@ -4,6 +4,7 @@
 
 use super::trust::peer_matches_trusted_executable;
 use super::*;
+use crate::RetainCompact;
 
 /// Lock-request peer admission policy: the explicit trusted-locker executable
 /// allowlist (and same-uid `/proc/<pid>/exe` check) is always required. The
@@ -49,13 +50,13 @@ impl SessionState {
 
     pub(super) fn prune_takeover_state(&mut self, now: Instant) {
         self.lock_takeover_challenges
-            .retain(|challenge| now <= challenge.deadline);
+            .retain_compact(|challenge| now <= challenge.deadline);
         if self.lock_takeover_challenges.len() > MAX_TAKEOVER_CHALLENGES {
             let excess = self.lock_takeover_challenges.len() - MAX_TAKEOVER_CHALLENGES;
             self.lock_takeover_challenges.drain(..excess);
         }
         self.lock_takeover_authorizations
-            .retain(|authorization| now <= authorization.deadline);
+            .retain_compact(|authorization| now <= authorization.deadline);
         if self.lock_takeover_authorizations.len() > MAX_TAKEOVER_AUTHORIZATIONS {
             let excess = self.lock_takeover_authorizations.len() - MAX_TAKEOVER_AUTHORIZATIONS;
             self.lock_takeover_authorizations.drain(..excess);
@@ -217,7 +218,8 @@ impl SessionState {
         let nonce = self.lock_takeover_nonce_next.max(1);
         self.lock_takeover_nonce_next = nonce.saturating_add(1);
         let pid = peer.pid.max(0) as u32;
-        self.lock_takeover_challenges.retain(|c| c.pid != pid);
+        self.lock_takeover_challenges
+            .retain_compact(|c| c.pid != pid);
         if self.lock_takeover_challenges.len() >= MAX_TAKEOVER_CHALLENGES {
             self.lock_takeover_challenges.remove(0);
         }
@@ -256,13 +258,15 @@ impl SessionState {
                 && challenge.nonce == nonce
                 && now <= challenge.deadline
         });
-        self.lock_takeover_challenges.retain(|c| c.pid != pid);
+        self.lock_takeover_challenges
+            .retain_compact(|c| c.pid != pid);
         if !matched {
             self.record_takeover_rejected();
             self.bump_state_generation();
             return "err invalid or expired takeover nonce\n".to_string();
         }
-        self.lock_takeover_authorizations.retain(|a| a.pid != pid);
+        self.lock_takeover_authorizations
+            .retain_compact(|a| a.pid != pid);
         if self.lock_takeover_authorizations.len() >= MAX_TAKEOVER_AUTHORIZATIONS {
             self.lock_takeover_authorizations.remove(0);
         }

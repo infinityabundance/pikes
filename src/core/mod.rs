@@ -116,6 +116,7 @@ pub mod surface;
 pub mod theme;
 pub mod wm;
 
+use crate::RetainCompact;
 use std::collections::{BTreeMap, BTreeSet};
 
 pub use damage::{full_surface_damage, partial_surface_damage, IpcRect, MAX_DAMAGE_RECTS};
@@ -1364,7 +1365,7 @@ impl SessionCore {
                     // and watermark. This commit is not in that frame; keep it
                     // queued and present it only after restoration completes.
                     self.restore_commits.push(PendingPresent { seq, layer });
-                    self.restore_removes.retain(|s| *s != layer.surface);
+                    self.restore_removes.retain_compact(|s| *s != layer.surface);
                 }
                 if let Some(old) = old {
                     if old.snapshot != layer.snapshot {
@@ -1374,7 +1375,7 @@ impl SessionCore {
             }
             Event::RemoveSurface { surface } => {
                 let was_visible = self.visible.remove(&surface);
-                self.visible_order.retain(|key| *key != surface);
+                self.visible_order.retain_compact(|key| *key != surface);
                 self.restore_synth.remove(&surface);
                 if let Some(old) = self.scene.remove(&surface) {
                     if was_visible {
@@ -1476,7 +1477,7 @@ impl SessionCore {
                     }
                     self.visible.remove(&surface);
                     self.restore_synth.remove(&surface);
-                    self.restore_removes.retain(|key| *key != surface);
+                    self.restore_removes.retain_compact(|key| *key != surface);
                 }
                 for layer in layers {
                     let old = self.scene.insert(layer.surface, layer);
@@ -1834,7 +1835,7 @@ impl SessionCore {
             }
             self.visible.remove(&surface);
             self.restore_synth.remove(&surface);
-            self.restore_removes.retain(|s| *s != surface);
+            self.restore_removes.retain_compact(|s| *s != surface);
         }
         for layer in &commits {
             let old = self.scene.insert(layer.surface, *layer);

@@ -42,6 +42,7 @@
 //! Inhibitor state is authority-owned and survives presentation-worker
 //! replacement.
 
+use crate::RetainCompact;
 use smithay::reexports::wayland_server::backend::ObjectId;
 use smithay::reexports::wayland_server::protocol::wl_seat::WlSeat;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
@@ -89,14 +90,6 @@ impl ShortcutsInhibitState {
     }
 }
 
-pub struct ShortcutsInhibitManagerData {
-    connection: ConnectionId,
-}
-
-pub struct ShortcutsInhibitorData {
-    connection: ConnectionId,
-}
-
 authority_global!(
     ZwpKeyboardShortcutsInhibitManagerV1,
     KEYBOARD_SHORTCUTS_INHIBIT_MANAGER_VERSION
@@ -139,7 +132,7 @@ impl SessionState {
         }
         self.shortcuts_inhibit
             .inhibitors
-            .retain(|record| record.surface != surface);
+            .retain_compact(|record| record.surface != surface);
     }
 
     pub(super) fn forget_shortcuts_inhibit_connection(&mut self, connection: ConnectionId) {
@@ -147,7 +140,7 @@ impl SessionState {
     }
 
     fn shortcuts_inhibitor_removed(&mut self, inhibitor_id: &ObjectId, connection: ConnectionId) {
-        self.shortcuts_inhibit.inhibitors.retain(|record| {
+        self.shortcuts_inhibit.inhibitors.retain_compact(|record| {
             !(record.connection == connection && record.resource.id() == *inhibitor_id)
         });
     }
@@ -217,7 +210,7 @@ impl SessionState {
         connection: ConnectionId,
         data_init: &mut DataInit<'_, SessionState>,
     ) {
-        let inhibitor = data_init.init(id, ShortcutsInhibitorData { connection });
+        let inhibitor = data_init.init(id, super::ConnectionData { connection });
         if !inhibitor.is_alive() {
             return;
         }
@@ -257,15 +250,12 @@ impl SessionState {
     }
 }
 
-connection_global_dispatch!(
-    ZwpKeyboardShortcutsInhibitManagerV1,
-    ShortcutsInhibitManagerData
-);
+connection_global_dispatch!(ZwpKeyboardShortcutsInhibitManagerV1);
 
 dispatch_request!(
     ZwpKeyboardShortcutsInhibitManagerV1,
     zwp_keyboard_shortcuts_inhibit_manager_v1::Request,
-    ShortcutsInhibitManagerData,
+    super::ConnectionData,
     |state, client, manager, request, data, _dh, data_init| {
         match request {
             zwp_keyboard_shortcuts_inhibit_manager_v1::Request::Destroy => {}
@@ -292,6 +282,6 @@ dispatch_request!(
 destroy_dispatch!(
     ZwpKeyboardShortcutsInhibitorV1,
     zwp_keyboard_shortcuts_inhibitor_v1,
-    ShortcutsInhibitorData,
+    super::ConnectionData,
     shortcuts_inhibitor_removed
 );

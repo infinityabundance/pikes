@@ -4234,6 +4234,45 @@ claim without evidence. Keep classifications honest and the authority razor-thin
   differential/live `wayland-info` run (D282 measured 22 interfaces; current
   code advertises 28 by construction); no Verified parity claim;
   `requirements-v3.tsv`, budgets and adapter untouched.
+  **D289 `xdg_wm_dialog_v1` (v1):** the staging xdg-dialog manager is now
+  advertised at v1 from `src/session/xdg_dialog.rs`. `get_xdg_dialog` validates
+  a live same-connection `xdg_toplevel` tracked by the existing xdg state
+  (`toplevel_map`/`xdg_records`/`surface_keys`/`surfaces`); a second dialog for
+  the same live toplevel posts `already_used` (0) on the manager resource,
+  leaves the existing dialog attached and makes the new object inert; dead/
+  foreign/untracked toplevels leave the new object inert (no protocol error);
+  bounds 32 session-wide / 8 per connection. `set_modal`/`unset_modal` set an
+  authority-owned modal hint immediately (not double-buffered, matching pinned
+  Hyprland `XDGDialog.cpp`); `destroy` removes the association and modal state
+  and allows re-creation; manager `destroy` is a no-op; toplevel/xdg_surface/
+  surface teardown and disconnect cleanup remove the record so object id reuse
+  cannot inherit state. Honest limitation: modal hint only — no input-event
+  filtering (protocol permits unfiltered delivery), adapter `modal=` rule
+  matching remains unintegrated, Hyprland parent-toplevel property marking not
+  reproduced; no observable input/rendering/rule effect. Module unit tests plus
+  `tests/xdg_dialog.rs` (7 real-client tests: bind/manager no-op/rebind, modal
+  set/unset/destroy/recreate, duplicate `already_used`, toplevel destroy/
+  disconnect/reuse cleanup, per-connection and session bounds, two-client
+  independence + foreign toplevel rejection, mapped presentation unchanged).
+  Consolidation: shared `ConnectionData` replaces 21 per-module connection-only
+  data structs across 13 session modules; `resource_alive_for_client`,
+  `init_connection_data!`, `manager_global!`, `bounded_manager_global!`,
+  `scanned_protocol_module!` and `authority_global_expr!` factor repeated
+  protocol plumbing; order-preserving `RetainCompact` replaces heavy
+  `Vec::retain` monomorphizations on bounded record vectors; cold CLI status
+  helpers marked `#[inline(never)]`. Fresh orchestrator verification: fmt PASS
+  (`fmt-1798846084`), focused suites 147 passed / 1 ignored
+  (`shell-1798846089`), full `./lab/run test` 1,163/0/61 (`test-1798846101`),
+  budget PASS (`budget-1798846177`): authority 52,355/52,400 (45 headroom),
+  max module 5,478/6,000, `session/mod.rs` raw 6,893/7,130, renderer
+  2,367/2,400, adapter 13,364/13,450 unchanged, deployment 72,599/72,800,
+  stripped authority 4,685,688/4,700,000 B (14,312 B headroom), deployment
+  stripped 6,523,320/6,650,000 B, RSS 6,216/6,656 KiB, idle CPU 0 ns / 0
+  context switches; consumer audit PASS (`shell-1798846183`, manifest
+  unchanged). No input filtering or `modal=` rule matching claimed, no
+  differential/live `wayland-info` run (D282 measured 22 interfaces; current
+  code advertises 29 by construction); no Verified parity claim;
+  `requirements-v3.tsv`, budgets and adapter untouched.
 - [ ] **Full-resolution real applications and capture.** Prove at 1440p, 4K and
   5K with real full-screen GTK, Qt, Chromium, wallpaper layer surfaces and
   multiple tiled/overlapping windows, plus capture, resizing, renderer recovery
@@ -4676,16 +4715,17 @@ claim without evidence. Keep classifications honest and the authority razor-thin
   authority relative-motion semantics, so the current missing list is also
   minus `zwp_relative_pointer_manager_v1`; the 18/71 counts remain the
   historical pre-D276..D279 measurement (no new oracle `wayland-info` run).
-  **D283..D287 note:** `zwp_pointer_constraints_v1` (D283),
+  **D283..D289 note:** `zwp_pointer_constraints_v1` (D283),
   `zwlr_screencopy_manager_v1` v3 (D284, wl_shm Xrgb8888 only, no cursor
   overlay/dmabuf), `zwlr_virtual_pointer_manager_v1` v2 (D285, immediate
   synthetic pointer application, no fabricated axis metadata events),
   `wp_presentation` v1 (D286, `presented` only from worker acks, refresh/seq
-  zero, flags zero) and `wp_content_type_manager_v1` + 
+  zero, flags zero), `wp_content_type_manager_v1` +
   `wp_tearing_control_manager_v1` v1 (D287, tracked hints without scanout or
-  tearing) are now advertised, so the current missing list is also minus those
-  six; the 18/71 counts remain the historical pre-D276..D287 measurement (D282
-  live `wayland-info` measured 22 interfaces; current code advertises 28 by
+  tearing) and `xdg_wm_dialog_v1` v1 (D289, modal hint tracked only) are now
+  advertised, so the current missing list is also minus those seven; the
+  18/71 counts remain the historical pre-D276..D289 measurement (D282 live
+  `wayland-info` measured 22 interfaces; current code advertises 29 by
   construction, not live-measured). Still
   open: comparison/harness image builds and live comparison run, the named
   workflow rows, protocol closure, and differential parity claims (none
@@ -4723,9 +4763,9 @@ claim without evidence. Keep classifications honest and the authority razor-thin
   candidate 149 ms is not a certification. D283 subsequently added
   `zwp_pointer_constraints_v1`, D284 added `zwlr_screencopy_manager_v1` v3,
   D285 added `zwlr_virtual_pointer_manager_v1` v2, D286 added
-  `wp_presentation` v1 and D287 added `wp_content_type_manager_v1` +
-  `wp_tearing_control_manager_v1` v1 in code (28 interfaces by construction;
-  not live-measured in the comparison).
+  `wp_presentation` v1, D287 added `wp_content_type_manager_v1` +
+  `wp_tearing_control_manager_v1` v1 and D289 added `xdg_wm_dialog_v1` v1 in
+  code (29 interfaces by construction; not live-measured in the comparison).
 - [ ] **Fair timing comparison in the same emulator.** Time menu open, workspace
   switch and wallpaper change on Hyprland and Pikes under identical emulated
   hardware, reporting medians and tail observations honestly (emulator/TCG

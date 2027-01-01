@@ -9,6 +9,7 @@
 //! Clean session shutdown terminates all tracked process groups (TERM then
 //! KILL after a bounded grace). Adapter exit/replacement never affects them.
 
+use crate::RetainCompact;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::os::fd::OwnedFd;
 use std::os::unix::process::CommandExt;
@@ -393,7 +394,8 @@ impl SessionExec {
     }
 
     fn remember_group(&mut self, record: GroupRecord) {
-        self.recent_groups.retain(|entry| entry.pgid != record.pgid);
+        self.recent_groups
+            .retain_compact(|entry| entry.pgid != record.pgid);
         self.recent_groups.push_back(record);
         while self.recent_groups.len() > MAX_RECENT_GROUPS {
             self.recent_groups.pop_front();

@@ -12,6 +12,7 @@
 //! dropped every sync, and a closed handle is never reused after its window
 //! disappears.
 
+use crate::RetainCompact;
 use smithay::reexports::wayland_server::Resource;
 use smithay::wayland::foreign_toplevel_list::{
     ForeignToplevelHandle, ForeignToplevelListHandler, ForeignToplevelListState,
@@ -53,7 +54,7 @@ impl SessionState {
         }
         let list = &mut self.ext_foreign_toplevel_list;
         let mut handles = std::mem::take(&mut self.ext_foreign_toplevel.handles);
-        handles.retain(|record| {
+        handles.retain_compact(|record| {
             let alive = windows.contains(&record.key) && !record.handle.is_closed();
             if !alive {
                 list.remove_toplevel(&record.handle);

@@ -7,6 +7,7 @@
 //! wayland-server types; input focus, serials and event delivery are owned by
 //! the session authority and survive presentation-worker replacement.
 
+use crate::RetainCompact;
 use std::os::fd::AsFd;
 use std::time::{Duration, Instant};
 
@@ -131,20 +132,6 @@ pub struct KeyboardData;
 
 pub struct PointerData;
 
-debug_data!(
-    KeyboardData => "KeyboardData",
-    PointerData => "PointerData",
-    XdgPopupData => "XdgPopupData",
-    DecorationManagerData => "DecorationManagerData",
-    ToplevelDecorationData => "ToplevelDecorationData",
-    XdgWmBaseData => "XdgWmBaseData",
-    XdgSurfaceData => "XdgSurfaceData",
-    XdgToplevelData => "XdgToplevelData",
-    LayerShellData => "LayerShellData",
-    LayerSurfaceData => "LayerSurfaceData",
-    SessionLockManagerData => "SessionLockManagerData",
-);
-
 impl std::fmt::Debug for SeatBinding {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "SeatBinding(conn={})", self.connection.0)
@@ -152,47 +139,47 @@ impl std::fmt::Debug for SeatBinding {
 }
 
 pub(super) fn create_seat_global(dh: &DisplayHandle) {
-    let _ = dh.create_global::<SessionState, wl_seat::WlSeat, ()>(SEAT_VERSION, ());
+    authority_global_expr!(dh, wl_seat::WlSeat, SEAT_VERSION);
 }
 
 pub(super) fn create_data_device_manager_global(dh: &DisplayHandle) {
-    let _ = dh.create_global::<
-        SessionState,
+    authority_global_expr!(
+        dh,
         smithay::reexports::wayland_server::protocol::wl_data_device_manager::WlDataDeviceManager,
-        (),
-    >(selection::DATA_DEVICE_MANAGER_VERSION, ());
+        selection::DATA_DEVICE_MANAGER_VERSION
+    );
 }
 
 pub(super) fn create_primary_selection_global(dh: &DisplayHandle) {
-    let _ = dh.create_global::<
-        SessionState,
+    authority_global_expr!(
+        dh,
         wayland_protocols::wp::primary_selection::zv1::server::zwp_primary_selection_device_manager_v1::ZwpPrimarySelectionDeviceManagerV1,
-        (),
-    >(selection::PRIMARY_SELECTION_VERSION, ());
+        selection::PRIMARY_SELECTION_VERSION
+    );
 }
 
 /// Privileged data-control globals are advertised only when a non-empty
 /// `--trusted-data-control` executable allowlist is configured; bind still
 /// re-checks peer identity and keeps unauthorized managers inert.
 pub(super) fn create_data_control_globals(dh: &DisplayHandle) {
-    let _ = dh.create_global::<
-        SessionState,
+    authority_global_expr!(
+        dh,
         smithay::reexports::wayland_protocols_wlr::data_control::v1::server::zwlr_data_control_manager_v1::ZwlrDataControlManagerV1,
-        (),
-    >(selection::WLR_DATA_CONTROL_VERSION, ());
-    let _ = dh.create_global::<
-        SessionState,
+        selection::WLR_DATA_CONTROL_VERSION
+    );
+    authority_global_expr!(
+        dh,
         wayland_protocols::ext::data_control::v1::server::ext_data_control_manager_v1::ExtDataControlManagerV1,
-        (),
-    >(selection::EXT_DATA_CONTROL_VERSION, ());
+        selection::EXT_DATA_CONTROL_VERSION
+    );
 }
 
 pub(super) fn create_layer_shell_global(dh: &DisplayHandle) {
-    let _ = dh.create_global::<SessionState, ZwlrLayerShellV1, ()>(LAYER_SHELL_VERSION, ());
+    authority_global_expr!(dh, ZwlrLayerShellV1, LAYER_SHELL_VERSION);
 }
 
 pub(super) fn create_decoration_global(dh: &DisplayHandle) {
-    let _ = dh.create_global::<SessionState, ZxdgDecorationManagerV1, ()>(DECORATION_VERSION, ());
+    authority_global_expr!(dh, ZxdgDecorationManagerV1, DECORATION_VERSION);
 }
 
 impl CompositorHandler for SessionState {
@@ -391,13 +378,13 @@ dispatch_request_destroyed!(
     |state, _client, keyboard, request, _data, _dh, _data_init| {
         if matches!(request, wl_keyboard::Request::Release) {
             let id = keyboard.id();
-            state.keyboards.retain(|record| record.id != id);
+            state.keyboards.retain_compact(|record| record.id != id);
             state.record_seat_journal(SeatEventKind::KeyboardRelease, state.keyboards.len() as u32);
         }
     },
     |state, _client_id, resource, _data| {
         let id = resource.id();
-        state.keyboards.retain(|record| record.id != id);
+        state.keyboards.retain_compact(|record| record.id != id);
         state.record_seat_journal(SeatEventKind::KeyboardRelease, state.keyboards.len() as u32);
     }
 );
@@ -430,7 +417,7 @@ dispatch_request_destroyed!(
             }
             wl_pointer::Request::Release => {
                 let id = pointer.id();
-                state.pointers.retain(|record| record.id != id);
+                state.pointers.retain_compact(|record| record.id != id);
                 state.record_seat_journal(
                     SeatEventKind::PointerRelease,
                     state.pointers.len() as u32,
@@ -441,7 +428,7 @@ dispatch_request_destroyed!(
     },
     |state, _client_id, resource, _data| {
         let id = resource.id();
-        state.pointers.retain(|record| record.id != id);
+        state.pointers.retain_compact(|record| record.id != id);
         state.record_seat_journal(SeatEventKind::PointerRelease, state.pointers.len() as u32);
     }
 );
@@ -920,7 +907,7 @@ impl SessionState {
         retain_other_connections(&mut self.pointers, connection);
         self.input.clear_serial_grants_for_connection(connection);
         self.seat_bindings
-            .retain(|(_, owner, _)| *owner != connection);
+            .retain_compact(|(_, owner, _)| *owner != connection);
         if self.config.wm_enabled {
             // WM mode reconciles visible geometry/focus per removed surface in
             // remove_surface_key; hidden windows are not in the interactive set.
@@ -1908,7 +1895,10 @@ dispatch_request_destroyed!(
         let surface_id = data.wl_surface.id();
         match request {
             xdg_surface::Request::Destroy => {
-                if state.xdg_records.remove(&surface_id).is_some() {
+                if let Some(record) = state.xdg_records.remove(&surface_id) {
+                    if let Some(toplevel) = record.toplevel {
+                        state.xdg_dialog.forget_toplevel(&toplevel.id());
+                    }
                     xdg_surface.post_error(
                         xdg_surface::Error::DefunctRoleObject,
                         "xdg_surface destroyed before its role",
@@ -2089,7 +2079,11 @@ dispatch_request_destroyed!(
     |state, _client_id, resource, data| {
         let surface_id = data.wl_surface.id();
         state.xdg_surface_map.remove(&resource.id());
-        state.xdg_records.remove(&surface_id);
+        if let Some(record) = state.xdg_records.remove(&surface_id) {
+            if let Some(toplevel) = record.toplevel {
+                state.xdg_dialog.forget_toplevel(&toplevel.id());
+            }
+        }
         state.on_xdg_surface_gone(&surface_id);
     }
 );
@@ -2147,6 +2141,7 @@ dispatch_request_destroyed!(
                 let surface_id = data.wl_surface.id();
                 state.xdg_records.remove(&surface_id);
                 state.toplevel_map.remove(&_toplevel.id());
+                state.xdg_dialog.forget_toplevel(&_toplevel.id());
                 if let Some(decoration) = state.decoration_records.remove(&surface_id) {
                     decoration.decoration.post_error(
                         zxdg_toplevel_decoration_v1::Error::Orphaned,
@@ -2163,6 +2158,7 @@ dispatch_request_destroyed!(
     },
     |state, _client_id, resource, data| {
         state.toplevel_map.remove(&resource.id());
+        state.xdg_dialog.forget_toplevel(&resource.id());
         let surface_id = data.wl_surface.id();
         if state.xdg_records.remove(&surface_id).is_some() {
             if let Some(key) = state.surface_keys.get(&surface_id).copied() {
@@ -2832,7 +2828,7 @@ impl std::fmt::Debug for SessionLockSurfaceData {
 }
 
 pub(super) fn create_session_lock_global(dh: &DisplayHandle) {
-    let _ = dh.create_global::<SessionState, ExtSessionLockManagerV1, ()>(1, ());
+    authority_global_expr!(dh, ExtSessionLockManagerV1, 1);
 }
 
 unit_global_dispatch!(ExtSessionLockManagerV1, SessionLockManagerData);

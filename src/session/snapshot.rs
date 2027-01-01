@@ -4,6 +4,7 @@
 
 use super::*;
 use crate::core::MAX_AGGREGATE_OUTPUT_SNAPSHOT_BYTES;
+use crate::RetainCompact;
 
 pub enum SnapshotStorage {
     Sealed(File),
@@ -542,7 +543,7 @@ impl SessionState {
         let mutable = matches!(&entry.storage, SnapshotStorage::Mutable(_));
         self.snapshots.insert(snapshot_id, entry);
         self.mutable_snapshots
-            .retain(|(surface, _)| *surface != key);
+            .retain_compact(|(surface, _)| *surface != key);
         if mutable {
             self.mutable_snapshots.push((key, snapshot_id));
         }

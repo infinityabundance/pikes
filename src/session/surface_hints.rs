@@ -55,7 +55,8 @@
 //!   locked. Hint state is authority-owned and survives presentation-worker
 //!   replacement (it has no worker involvement at all).
 
-use smithay::reexports::wayland_server::backend::{ClientId, ObjectId};
+use crate::RetainCompact;
+use smithay::reexports::wayland_server::backend::ObjectId;
 use smithay::reexports::wayland_server::{
     Client, DataInit, Dispatch, DisplayHandle, GlobalDispatch, New, Resource, WEnum,
 };
@@ -70,7 +71,7 @@ use wayland_protocols::wp::tearing_control::v1::server::wp_tearing_control_v1::{
     self, WpTearingControlV1,
 };
 
-use super::{connection_capacity_allowed, retain_other_connections, ConnectionOwned, SessionState};
+use super::{connection_capacity_allowed, retain_other_connections, SessionState};
 use crate::core::{ConnectionId, SurfaceKey};
 
 const MAX_SURFACE_HINT_RECORDS: usize = 32;
@@ -129,11 +130,7 @@ struct HintRecord {
     entries: [Option<HintEntry>; 2],
 }
 
-impl ConnectionOwned for HintRecord {
-    fn connection(&self) -> ConnectionId {
-        self.connection
-    }
-}
+connection_owned!(HintRecord);
 
 enum HintAttach {
     Attached,
@@ -264,7 +261,8 @@ impl SurfaceHintsState {
 
     #[inline(never)]
     fn forget_surface(&mut self, surface: SurfaceKey) {
-        self.records.retain(|record| record.surface != surface);
+        self.records
+            .retain_compact(|record| record.surface != surface);
     }
 
     #[inline(never)]
@@ -273,18 +271,12 @@ impl SurfaceHintsState {
     }
 }
 
-pub struct SurfaceHintData {
-    connection: ConnectionId,
-}
-
-debug_data!(SurfaceHintData => "SurfaceHintData");
-
-connection_global_dispatch!(WpContentTypeManagerV1, SurfaceHintData);
-connection_global_dispatch!(WpTearingControlManagerV1, SurfaceHintData);
+connection_global_dispatch!(WpContentTypeManagerV1);
+connection_global_dispatch!(WpTearingControlManagerV1);
 
 pub(super) fn create_globals(dh: &DisplayHandle) {
-    let _ = dh.create_global::<SessionState, WpContentTypeManagerV1, ()>(1, ());
-    let _ = dh.create_global::<SessionState, WpTearingControlManagerV1, ()>(1, ());
+    authority_global_expr!(dh, WpContentTypeManagerV1, 1);
+    authority_global_expr!(dh, WpTearingControlManagerV1, 1);
 }
 
 fn hint_value<T: Into<u32>>(value: WEnum<T>) -> Option<u32> {
@@ -296,27 +288,17 @@ fn hint_value<T: Into<u32>>(value: WEnum<T>) -> Option<u32> {
 
 macro_rules! hint_manager_dispatch {
     ($manager:ty, $module:ident, $get:ident, $kind:expr, $error:expr, $message:expr $(,)?) => {
-        impl Dispatch<$manager, SurfaceHintData, SessionState> for SessionState {
-            fn request(
-                state: &mut SessionState,
-                client: &Client,
-                manager: &$manager,
-                request: $module::Request,
-                data: &SurfaceHintData,
-                _dh: &DisplayHandle,
-                data_init: &mut DataInit<'_, SessionState>,
-            ) {
+        dispatch_request!(
+            $manager,
+            $module::Request,
+            super::ConnectionData,
+            |state, client, manager, request, data, _dh, data_init| {
                 let (id, surface) = match request {
                     $module::Request::Destroy => return,
                     $module::Request::$get { id, surface } => (id, surface),
                     _ => return,
                 };
-                let object = data_init.init(
-                    id,
-                    SurfaceHintData {
-                        connection: data.connection,
-                    },
-                );
+                let object = init_connection_data!(data_init, id, data.connection);
                 if !object.is_alive() {
                     return;
                 }
@@ -332,22 +314,17 @@ macro_rules! hint_manager_dispatch {
                     HintAttach::Attached | HintAttach::Inert => {}
                 }
             }
-        }
+        );
     };
 }
 
 macro_rules! hint_object_dispatch {
     ($object:ty, $module:ident, $set:ident, $arg:ident, $kind:expr $(,)?) => {
-        impl Dispatch<$object, SurfaceHintData, SessionState> for SessionState {
-            fn request(
-                state: &mut SessionState,
-                _client: &Client,
-                object: &$object,
-                request: $module::Request,
-                data: &SurfaceHintData,
-                _dh: &DisplayHandle,
-                _data_init: &mut DataInit<'_, SessionState>,
-            ) {
+        dispatch_request_destroyed!(
+            $object,
+            $module::Request,
+            super::ConnectionData,
+            |state, _client, object, request, data, _dh, _data_init| {
                 match request {
                     $module::Request::Destroy => {
                         state
@@ -363,19 +340,13 @@ macro_rules! hint_object_dispatch {
                     }
                     _ => {}
                 }
-            }
-
-            fn destroyed(
-                state: &mut SessionState,
-                _client_id: ClientId,
-                object: &$object,
-                data: &SurfaceHintData,
-            ) {
+            },
+            |state, _client_id, object, data| {
                 state
                     .surface_hints
                     .destroy($kind, &object.id(), data.connection);
             }
-        }
+        );
     };
 }
 

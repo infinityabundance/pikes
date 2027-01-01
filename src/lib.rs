@@ -20,3 +20,34 @@ pub mod omarchy;
 pub mod output;
 pub mod session;
 pub mod supervisor;
+
+/// Order-preserving bounded in-place filter for small record vectors.
+pub(crate) trait RetainCompact<T> {
+    fn retain_compact(&mut self, keep: impl FnMut(&T) -> bool);
+}
+
+impl<T> RetainCompact<T> for Vec<T> {
+    fn retain_compact(&mut self, mut keep: impl FnMut(&T) -> bool) {
+        let mut index = 0usize;
+        while index < self.len() {
+            if keep(&self[index]) {
+                index += 1;
+            } else {
+                drop(self.remove(index));
+            }
+        }
+    }
+}
+
+impl<T> RetainCompact<T> for std::collections::VecDeque<T> {
+    fn retain_compact(&mut self, mut keep: impl FnMut(&T) -> bool) {
+        let mut index = 0usize;
+        while index < self.len() {
+            if keep(&self[index]) {
+                index += 1;
+            } else {
+                drop(self.remove(index));
+            }
+        }
+    }
+}

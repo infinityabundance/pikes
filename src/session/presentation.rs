@@ -47,6 +47,7 @@
 //!   commits follow the normal accepted path and are reported only when the
 //!   secure lock frame is acknowledged.
 
+use crate::RetainCompact;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
@@ -60,7 +61,6 @@ use wayland_protocols::wp::presentation_time::server::wp_presentation_feedback::
     self, WpPresentationFeedback,
 };
 
-use super::window_identity::client_connection;
 use super::{connection_capacity_allowed, SessionState};
 use crate::core::{ConnectionId, Effect, SnapshotId, StateError};
 
@@ -143,37 +143,19 @@ pub(super) fn monotonic_timestamp() -> (u32, u32, u32) {
     ((secs >> 32) as u32, secs as u32, nsec)
 }
 
-pub struct PresentationData {
-    connection: ConnectionId,
-}
-
-debug_data!(PresentationData => "PresentationData");
-
 authority_global!(WpPresentation, PRESENTATION_VERSION);
 
-impl GlobalDispatch<WpPresentation, (), SessionState> for SessionState {
-    fn bind(
-        _state: &mut SessionState,
-        _dh: &DisplayHandle,
-        client: &Client,
-        resource: New<WpPresentation>,
-        _global_data: &(),
-        data_init: &mut DataInit<'_, SessionState>,
-    ) {
-        let presentation = data_init.init(
-            resource,
-            PresentationData {
-                connection: client_connection(client),
-            },
-        );
+manager_global!(
+    WpPresentation,
+    |_state, _client, resource, presentation, _connection| {
         presentation.clock_id(PRESENTATION_CLOCK_ID);
     }
-}
+);
 
 dispatch_request!(
     WpPresentation,
     wp_presentation::Request,
-    PresentationData,
+    super::ConnectionData,
     |state, client, _presentation, request, data, _dh, data_init| {
         match request {
             wp_presentation::Request::Destroy => {}
@@ -336,7 +318,7 @@ impl SessionState {
     pub(super) fn forget_presentation_connection(&mut self, connection: ConnectionId) {
         self.presentation
             .records
-            .retain(|record| record.connection != connection);
+            .retain_compact(|record| record.connection != connection);
     }
 
     /// Track a client's frame callbacks and presentation feedback against a

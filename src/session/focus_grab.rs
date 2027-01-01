@@ -36,27 +36,9 @@
 //! the click dismisses the popup without activating underlying content. Pointer
 //! motion never clears the grab.
 
-mod generated {
-    #![allow(dead_code, non_camel_case_types, unused_unsafe, unused_variables)]
-    #![allow(non_upper_case_globals, non_snake_case, unused_imports)]
-    #![allow(missing_docs, clippy::all)]
+scanned_protocol_module!("protocols/hyprland/hyprland-focus-grab-v1.xml", [], []);
 
-    pub mod server {
-        use wayland_server;
-        use wayland_server::protocol::*;
-
-        pub mod __interfaces {
-            use wayland_server::backend as wayland_backend;
-            use wayland_server::protocol::__interfaces::*;
-
-            wayland_scanner::generate_interfaces!("protocols/hyprland/hyprland-focus-grab-v1.xml");
-        }
-        use self::__interfaces::*;
-
-        wayland_scanner::generate_server_code!("protocols/hyprland/hyprland-focus-grab-v1.xml");
-    }
-}
-
+use crate::RetainCompact;
 use smithay::reexports::wayland_server::backend::ObjectId;
 
 use smithay::reexports::wayland_server::{
@@ -65,7 +47,6 @@ use smithay::reexports::wayland_server::{
 
 use self::generated::server::hyprland_focus_grab_manager_v1::{self, HyprlandFocusGrabManagerV1};
 use self::generated::server::hyprland_focus_grab_v1::{self, HyprlandFocusGrabV1};
-use super::window_identity::client_connection;
 use super::{
     connection_capacity_allowed, retain_other_connections, SessionLockPhase, SessionState,
 };
@@ -104,14 +85,6 @@ struct FocusGrabRecord {
 
 connection_owned!(FocusGrabManagerRecord, FocusGrabRecord);
 
-pub struct FocusGrabManagerData {
-    connection: ConnectionId,
-}
-
-pub struct FocusGrabData {
-    connection: ConnectionId,
-}
-
 impl FocusGrabState {
     pub(super) fn grab_count(&self) -> usize {
         self.grabs.len()
@@ -125,15 +98,6 @@ impl FocusGrabState {
 impl SessionState {
     pub(super) fn focus_grab_locked(&self) -> bool {
         self.input.lock_active() || self.lock_phase != SessionLockPhase::Unlocked
-    }
-
-    fn focus_grab_manager_allowed(&self, connection: ConnectionId) -> bool {
-        connection_capacity_allowed(
-            self.focus_grab.managers.iter(),
-            connection,
-            MAX_HYPRLAND_FOCUS_GRAB_MANAGERS,
-            MAX_HYPRLAND_FOCUS_GRAB_MANAGERS_PER_CONNECTION,
-        )
     }
 
     fn focus_grab_capacity_allowed(&self, manager_id: &ObjectId, connection: ConnectionId) -> bool {
@@ -154,9 +118,9 @@ impl SessionState {
     }
 
     fn focus_grab_manager_removed(&mut self, manager_id: &ObjectId, connection: ConnectionId) {
-        self.focus_grab
-            .managers
-            .retain(|manager| manager.id != *manager_id || manager.connection != connection);
+        self.focus_grab.managers.retain_compact(|manager| {
+            manager.id != *manager_id || manager.connection != connection
+        });
         for grab in &mut self.focus_grab.grabs {
             if grab.connection == connection && grab.manager_id.as_ref() == Some(manager_id) {
                 grab.manager_id = None;
@@ -313,8 +277,8 @@ impl SessionState {
         for grab in &mut self.focus_grab.grabs {
             let pending_before = grab.pending.len();
             let committed_before = grab.committed.len();
-            grab.pending.retain(|surface| *surface != key);
-            grab.committed.retain(|surface| *surface != key);
+            grab.pending.retain_compact(|surface| *surface != key);
+            grab.committed.retain_compact(|surface| *surface != key);
             if grab.pending.len() != pending_before || grab.committed.len() != committed_before {
                 any_changed = true;
             }
@@ -435,54 +399,30 @@ authority_global!(
     HYPRLAND_FOCUS_GRAB_MANAGER_VERSION
 );
 
-impl GlobalDispatch<HyprlandFocusGrabManagerV1, (), SessionState> for SessionState {
-    fn bind(
-        state: &mut SessionState,
-        _dh: &DisplayHandle,
-        client: &Client,
-        resource: New<HyprlandFocusGrabManagerV1>,
-        _global_data: &(),
-        data_init: &mut DataInit<'_, SessionState>,
-    ) {
-        let connection = client_connection(client);
-        let manager = data_init.init(resource, FocusGrabManagerData { connection });
-        if !manager.is_alive() {
-            return;
-        }
-        if !state.focus_grab_manager_allowed(connection) {
-            manager.post_error(0u32, "hyprland focus grab manager capacity exceeded");
-            return;
-        }
-        state.focus_grab.managers.push(FocusGrabManagerRecord {
-            id: manager.id(),
-            connection,
-        });
-    }
-}
+bounded_manager_global!(
+    HyprlandFocusGrabManagerV1,
+    focus_grab,
+    managers,
+    FocusGrabManagerRecord,
+    MAX_HYPRLAND_FOCUS_GRAB_MANAGERS,
+    MAX_HYPRLAND_FOCUS_GRAB_MANAGERS_PER_CONNECTION,
+    0u32,
+    "hyprland focus grab manager capacity exceeded",
+);
 
 dispatch_request_destroyed!(
     HyprlandFocusGrabManagerV1,
     hyprland_focus_grab_manager_v1::Request,
-    FocusGrabManagerData,
+    super::ConnectionData,
     |state, _client, manager, request, data, _dh, data_init| {
         match request {
             hyprland_focus_grab_manager_v1::Request::CreateGrab { grab } => {
                 if !state.focus_grab_capacity_allowed(&manager.id(), data.connection) {
-                    let _ = data_init.init(
-                        grab,
-                        FocusGrabData {
-                            connection: data.connection,
-                        },
-                    );
+                    let _ = init_connection_data!(data_init, grab, data.connection);
                     manager.post_error(0u32, "hyprland focus grab capacity exceeded");
                     return;
                 }
-                let resource = data_init.init(
-                    grab,
-                    FocusGrabData {
-                        connection: data.connection,
-                    },
-                );
+                let resource = init_connection_data!(data_init, grab, data.connection);
                 if !resource.is_alive() {
                     return;
                 }
@@ -508,7 +448,7 @@ dispatch_request_destroyed!(
 dispatch_request_destroyed!(
     HyprlandFocusGrabV1,
     hyprland_focus_grab_v1::Request,
-    FocusGrabData,
+    super::ConnectionData,
     |state, client, grab, request, data, _dh, _data_init| {
         match request {
             hyprland_focus_grab_v1::Request::AddSurface { surface } => {
@@ -541,7 +481,7 @@ dispatch_request_destroyed!(
                         record.id == grab.id() && record.connection == data.connection
                     })
                 {
-                    record.pending.retain(|candidate| *candidate != key);
+                    record.pending.retain_compact(|candidate| *candidate != key);
                 }
             }
             hyprland_focus_grab_v1::Request::Commit => {

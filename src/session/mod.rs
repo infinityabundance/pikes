@@ -3,7 +3,10 @@
 
 #[macro_use]
 mod protocol;
-pub(super) use protocol::{connection_capacity_allowed, retain_other_connections, ConnectionOwned};
+pub(super) use protocol::{
+    connection_capacity_allowed, resource_alive_for_client, retain_other_connections,
+    ConnectionData, ConnectionOwned,
+};
 
 mod activation;
 mod adapter_ipc;
@@ -41,6 +44,8 @@ mod virtual_pointer;
 mod wayland;
 mod window_identity;
 mod wm;
+mod xdg_dialog;
+use crate::RetainCompact;
 use admission::AdmissionPhase;
 #[cfg(feature = "lab-hooks")]
 pub use hooks::{
@@ -1034,7 +1039,14 @@ impl WorkerSceneShadow {
 
 /// Retain only reader epochs that are still live.
 fn retain_live_reader_epochs(epochs: &mut BTreeSet<u64>, live: &BTreeSet<u64>) {
-    epochs.retain(|epoch| live.contains(epoch));
+    let stale: Vec<u64> = epochs
+        .iter()
+        .copied()
+        .filter(|e| !live.contains(e))
+        .collect();
+    for epoch in stale {
+        epochs.remove(&epoch);
+    }
 }
 
 /// True if an arena slot may be recycled. Every reader epoch must either have
@@ -1171,6 +1183,7 @@ pub struct SessionState {
     pub(crate) virtual_pointer: virtual_pointer::VirtualPointerState,
     presentation: presentation::PresentationState,
     pub(crate) surface_hints: surface_hints::SurfaceHintsState,
+    pub(crate) xdg_dialog: xdg_dialog::XdgDialogState,
     pub(crate) idle: idle::IdleAuthority,
     pub(crate) focus_grab: focus_grab::FocusGrabState,
     pub(crate) foreign_toplevel: foreign_toplevel::ForeignToplevelState,
@@ -1395,10 +1408,7 @@ impl SessionState {
         client: &Client,
         connection: ConnectionId,
     ) -> Option<SurfaceKey> {
-        if !surface
-            .client()
-            .is_some_and(|owner| owner.id() == client.id())
-        {
+        if !resource_alive_for_client(surface, client) {
             return None;
         }
         self.authority_surface_key(surface, connection)
@@ -1880,7 +1890,8 @@ impl SessionState {
         let Some(entry) = self.snapshots.remove(&id) else {
             return;
         };
-        self.mutable_snapshots.retain(|(_, mapped)| *mapped != id);
+        self.mutable_snapshots
+            .retain_compact(|(_, mapped)| *mapped != id);
         if let SnapshotStorage::Arena {
             offset, alloc_len, ..
         } = entry.storage
@@ -3424,6 +3435,7 @@ impl SessionState {
             self.forget_virtual_pointer_connection(connection);
             self.forget_presentation_connection(connection);
             self.forget_surface_hints_connection(connection);
+            self.xdg_dialog.forget_connection(connection);
             self.forget_global_shortcuts_connection(connection);
             self.forget_idle_connection(connection);
             self.forget_screencopy_connection(connection);
@@ -3475,10 +3487,14 @@ impl SessionState {
             let id = key_surface.id();
             self.xdg_surface_map.remove(&id);
             self.toplevel_map.retain(|_, value| *value != id);
-            if let Some(record) = self.xdg_records.get(&id) {
-                if let Some(toplevel) = &record.toplevel {
-                    self.toplevel_map.remove(&toplevel.id());
-                }
+            let toplevel_id = self
+                .xdg_records
+                .get(&id)
+                .and_then(|record| record.toplevel.as_ref())
+                .map(Resource::id);
+            if let Some(toplevel_id) = toplevel_id {
+                self.toplevel_map.remove(&toplevel_id);
+                self.xdg_dialog.forget_toplevel(&toplevel_id);
             }
         }
         self.committed_surfaces.remove(&key);
@@ -4260,7 +4276,7 @@ impl SessionState {
 
     fn drop_lock_surface_by_key(&mut self, key: SurfaceKey) {
         self.lock_content_order
-            .retain(|content_key| *content_key != key);
+            .retain_compact(|content_key| *content_key != key);
         self.refresh_lock_scene_after_surface_removal();
         self.sync_lock_input();
         self.maybe_confirm_lock();
@@ -4289,7 +4305,7 @@ impl SessionState {
             return true;
         }
         self.lock_content_order
-            .retain(|content_key| *content_key != key);
+            .retain_compact(|content_key| *content_key != key);
         self.refresh_lock_scene_after_surface_removal();
         self.sync_lock_input();
         self.record_lock_journal(
@@ -5771,6 +5787,7 @@ pub fn run_session(mut config: SessionConfig) -> Result<(), String> {
     virtual_pointer::create_global(&dh);
     presentation::create_global(&dh);
     surface_hints::create_globals(&dh);
+    xdg_dialog::create_global(&dh);
     idle::create_global(&dh);
     let output_manager_state = OutputManagerState::new_with_xdg_output::<SessionState>(&dh);
 
@@ -5842,6 +5859,7 @@ pub fn run_session(mut config: SessionConfig) -> Result<(), String> {
         virtual_pointer: virtual_pointer::VirtualPointerState::default(),
         presentation: presentation::PresentationState::default(),
         surface_hints: surface_hints::SurfaceHintsState::default(),
+        xdg_dialog: xdg_dialog::XdgDialogState::default(),
         idle: idle::IdleAuthority::default(),
         focus_grab: focus_grab::FocusGrabState::default(),
         foreign_toplevel: foreign_toplevel::ForeignToplevelState::default(),
@@ -6378,6 +6396,7 @@ mod tests {
         virtual_pointer::create_global(&dh);
         presentation::create_global(&dh);
         surface_hints::create_globals(&dh);
+        xdg_dialog::create_global(&dh);
         let output_manager_state = OutputManagerState::new_with_xdg_output::<SessionState>(&dh);
         let output = Output::new(
             "HEADLESS-1".to_string(),
@@ -6434,6 +6453,7 @@ mod tests {
             virtual_pointer: virtual_pointer::VirtualPointerState::default(),
             presentation: presentation::PresentationState::default(),
             surface_hints: surface_hints::SurfaceHintsState::default(),
+            xdg_dialog: xdg_dialog::XdgDialogState::default(),
             idle: idle::IdleAuthority::default(),
             focus_grab: focus_grab::FocusGrabState::default(),
             foreign_toplevel: foreign_toplevel::ForeignToplevelState::default(),

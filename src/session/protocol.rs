@@ -1,4 +1,123 @@
+use crate::RetainCompact;
+use smithay::reexports::wayland_server::{Client, Resource};
+
 use crate::core::ConnectionId;
+
+/// True when a protocol resource is alive and owned by the requesting client.
+#[inline(never)]
+pub(crate) fn resource_alive_for_client<R: Resource>(resource: &R, client: &Client) -> bool {
+    resource.is_alive()
+        && resource
+            .client()
+            .is_some_and(|owner| owner.id() == client.id())
+}
+
+/// Protocol object user data that only records the owning connection.
+pub(crate) struct ConnectionData {
+    pub(crate) connection: ConnectionId,
+}
+
+/// Initialize a per-connection protocol data object.
+macro_rules! init_connection_data {
+    ($data_init:ident, $id:expr, $connection:expr) => {
+        $data_init.init(
+            $id,
+            $crate::session::ConnectionData {
+                connection: $connection,
+            },
+        )
+    };
+}
+
+/// Register a manager global that records the binding connection and runs its
+/// liveness-guarded bind body.
+macro_rules! manager_global {
+    (
+        $interface:ty,
+        |$state:ident, $client:ident, $resource:ident, $manager:ident, $connection:ident|
+        $body:block $(,)?
+    ) => {
+        impl GlobalDispatch<$interface, (), SessionState> for SessionState {
+            fn bind(
+                $state: &mut SessionState,
+                _dh: &DisplayHandle,
+                $client: &Client,
+                $resource: New<$interface>,
+                _global_data: &(),
+                data_init: &mut DataInit<'_, SessionState>,
+            ) {
+                let $connection = $crate::session::window_identity::client_connection($client);
+                let $manager = init_connection_data!(data_init, $resource, $connection);
+                if !$manager.is_alive() {
+                    return;
+                }
+                $body
+            }
+        }
+    };
+}
+
+/// Register a manager global whose bind enforces session-wide and
+/// per-connection capacity, posts the capacity error, and records the manager.
+macro_rules! bounded_manager_global {
+    (
+        $interface:ty,
+        $field:ident, $records:ident, $record:ident,
+        $max:expr, $max_per:expr, $error:expr, $message:expr $(, $extra:ident: $value:expr)* $(,)?
+    ) => {
+        manager_global!(
+            $interface,
+            |state, _client, resource, manager, connection| {
+                if !connection_capacity_allowed(
+                    state.$field.$records.iter(),
+                    connection,
+                    $max,
+                    $max_per,
+                ) {
+                    manager.post_error($error, $message);
+                    return;
+                }
+                state.$field.$records.push($record {
+                    id: manager.id(),
+                    connection,
+                    $($extra: $value,)*
+                });
+            }
+        );
+    };
+}
+
+/// Generate the server-side protocol module for a repository XML file.
+macro_rules! scanned_protocol_module {
+    (
+        $xml:literal,
+        [$($server_extra:item)*],
+        [$($iface_extra:item)*]
+    ) => {
+        mod generated {
+            #![allow(dead_code, non_camel_case_types, unused_unsafe, unused_variables)]
+            #![allow(non_upper_case_globals, non_snake_case, unused_imports)]
+            #![allow(missing_docs, clippy::all)]
+
+            pub mod server {
+                $($server_extra)*
+                use wayland_server;
+                use wayland_server::protocol::*;
+
+                pub mod __interfaces {
+                    $($iface_extra)*
+                    use wayland_server::backend as wayland_backend;
+                    use wayland_server::protocol::__interfaces::*;
+
+                    wayland_scanner::generate_interfaces!($xml);
+                }
+                use self::__interfaces::*;
+
+                wayland_scanner::generate_server_code!($xml);
+            }
+        }
+    };
+}
 
 /// Register a global whose manager object carries only a unit data marker.
 macro_rules! unit_global_dispatch {
@@ -20,7 +139,7 @@ macro_rules! unit_global_dispatch {
 
 /// Register a global whose manager object records the binding connection.
 macro_rules! connection_global_dispatch {
-    ($interface:ty, $data:ident) => {
+    ($interface:ty) => {
         impl GlobalDispatch<$interface, (), SessionState> for SessionState {
             fn bind(
                 _state: &mut SessionState,
@@ -30,24 +149,13 @@ macro_rules! connection_global_dispatch {
                 _global_data: &(),
                 data_init: &mut DataInit<'_, SessionState>,
             ) {
-                data_init.init(
+                init_connection_data!(
+                    data_init,
                     resource,
-                    $data {
-                        connection: $crate::session::window_identity::client_connection(client),
-                    },
+                    $crate::session::window_identity::client_connection(client)
                 );
             }
         }
-    };
-}
-
-macro_rules! debug_data {
-    ($($ty:ty => $name:expr),* $(,)?) => {
-        $(impl std::fmt::Debug for $ty {
-            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                f.write_str($name)
-            }
-        })*
     };
 }
 
@@ -55,16 +163,11 @@ macro_rules! debug_data {
 /// keyed by `(object id, connection)`.
 macro_rules! destroy_dispatch {
     ($interface:ty, $module:ident, $data:ty, $removed:ident) => {
-        impl Dispatch<$interface, $data, SessionState> for SessionState {
-            fn request(
-                state: &mut SessionState,
-                _client: &Client,
-                resource: &$interface,
-                request: $module::Request,
-                data: &$data,
-                _dh: &DisplayHandle,
-                _data_init: &mut DataInit<'_, SessionState>,
-            ) {
+        dispatch_request_destroyed!(
+            $interface,
+            $module::Request,
+            $data,
+            |state, _client, resource, request, data, _dh, _data_init| {
                 #[allow(unreachable_patterns)]
                 match request {
                     $module::Request::Destroy => {
@@ -72,17 +175,11 @@ macro_rules! destroy_dispatch {
                     }
                     _ => {}
                 }
-            }
-
-            fn destroyed(
-                state: &mut SessionState,
-                _client_id: smithay::reexports::wayland_server::backend::ClientId,
-                resource: &$interface,
-                data: &$data,
-            ) {
+            },
+            |state, _client_id, resource, data| {
                 state.$removed(&resource.id(), data.connection);
             }
-        }
+        );
     };
 }
 
@@ -136,11 +233,18 @@ macro_rules! dispatch_request_destroyed {
     };
 }
 
+/// Register one versioned authority global on a display handle.
+macro_rules! authority_global_expr {
+    ($dh:expr, $interface:ty, $version:expr) => {
+        let _ = $dh.create_global::<SessionState, $interface, ()>($version, ());
+    };
+}
+
 /// Register one versioned authority global.
 macro_rules! authority_global {
     ($interface:ty, $version:expr) => {
         pub(super) fn create_global(dh: &DisplayHandle) {
-            let _ = dh.create_global::<SessionState, $interface, ()>($version, ());
+            authority_global_expr!(dh, $interface, $version);
         }
     };
 }
@@ -184,5 +288,5 @@ pub(crate) fn retain_other_connections<T: ConnectionOwned>(
     records: &mut Vec<T>,
     connection: ConnectionId,
 ) {
-    records.retain(|record| record.connection() != connection);
+    records.retain_compact(|record| record.connection() != connection);
 }
