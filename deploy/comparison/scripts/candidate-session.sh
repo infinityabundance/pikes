@@ -248,7 +248,7 @@ env XDG_RUNTIME_DIR="$RUNTIME" WAYLAND_DISPLAY="$WAYLAND_DISPLAY" \
     --config "$HOME/.config/hypr/hyprland.lua" --home "$HOME" \
     --omarchy-path /usr/share/omarchy --lua /usr/bin/lua \
     --log "$EVIDENCE/lua-adapter.log" --lua-timeout-ms 20000 \
-    --config-mode trusted \
+    --callback-timeout-ms 8000 --config-mode trusted \
     > "$EVIDENCE/lua-adapter.out" 2>&1 &
 lua_pid=$!
 i=0

@@ -67,7 +67,7 @@ const INSTALL_RESPONSE_TIMEOUT: Duration = Duration::from_millis(3000);
 const CONNECT_ATTEMPTS: u32 = 200;
 const CONNECT_RETRY: Duration = Duration::from_millis(10);
 const MAX_RUNTIME_LINE_BYTES: usize = 4096;
-const CALLBACK_TIMEOUT: Duration = Duration::from_millis(250);
+const DEFAULT_CALLBACK_TIMEOUT_MS: u64 = 250;
 const STATE_CTL_TIMEOUT: Duration = Duration::from_millis(250);
 const WATCH_BACKOFF_BASE: Duration = Duration::from_millis(100);
 const WATCH_BACKOFF_MAX: Duration = Duration::from_millis(1000);
@@ -94,12 +94,13 @@ struct Options {
     log: Option<PathBuf>,
     work_dir: Option<PathBuf>,
     lua_timeout_ms: u64,
+    callback_timeout: Duration,
     trusted_config: bool,
 }
 
 fn usage() -> ! {
     eprintln!(
-        "usage: pikes-compat-lua --runtime-dir DIR --config PATH [--home DIR] [--omarchy-path PATH] [--lua PATH] [--log PATH] [--work-dir DIR] [--lua-timeout-ms N] [--config-mode trusted|discovery] [--version]"
+        "usage: pikes-compat-lua --runtime-dir DIR --config PATH [--home DIR] [--omarchy-path PATH] [--lua PATH] [--log PATH] [--work-dir DIR] [--lua-timeout-ms N] [--callback-timeout-ms N] [--config-mode trusted|discovery] [--version]"
     );
     std::process::exit(2);
 }
@@ -115,6 +116,14 @@ fn next_path(args: &[String], i: &mut usize, flag: &str) -> Result<PathBuf, Stri
     Ok(PathBuf::from(next_value(args, i, flag)?))
 }
 
+fn parse_ms(args: &[String], i: &mut usize, flag: &str) -> Result<u64, String> {
+    let raw = next_value(args, i, flag)?;
+    let parsed = raw
+        .parse::<u64>()
+        .map_err(|_| format!("invalid {flag}: {raw}"))?;
+    Ok(parsed.clamp(MIN_LUA_TIMEOUT_MS, MAX_LUA_TIMEOUT_MS))
+}
+
 fn parse_options(args: &[String]) -> Result<Options, String> {
     let mut runtime_dir = None;
     let mut config = None;
@@ -124,6 +133,7 @@ fn parse_options(args: &[String]) -> Result<Options, String> {
     let mut log = None;
     let mut work_dir = None;
     let mut lua_timeout_ms = DEFAULT_LUA_TIMEOUT_MS;
+    let mut callback_timeout = Duration::from_millis(DEFAULT_CALLBACK_TIMEOUT_MS);
     let mut trusted_config = true;
     let mut i = 0;
     while i < args.len() {
@@ -135,12 +145,10 @@ fn parse_options(args: &[String]) -> Result<Options, String> {
             "--lua" => lua = Some(next_value(args, &mut i, "--lua")?),
             "--log" => log = Some(next_path(args, &mut i, "--log")?),
             "--work-dir" => work_dir = Some(next_path(args, &mut i, "--work-dir")?),
-            "--lua-timeout-ms" => {
-                let raw = next_value(args, &mut i, "--lua-timeout-ms")?;
-                let parsed: u64 = raw
-                    .parse()
-                    .map_err(|_| format!("invalid --lua-timeout-ms value: {raw}"))?;
-                lua_timeout_ms = parsed.clamp(MIN_LUA_TIMEOUT_MS, MAX_LUA_TIMEOUT_MS);
+            "--lua-timeout-ms" => lua_timeout_ms = parse_ms(args, &mut i, "--lua-timeout-ms")?,
+            "--callback-timeout-ms" => {
+                callback_timeout =
+                    Duration::from_millis(parse_ms(args, &mut i, "--callback-timeout-ms")?);
             }
             "--config-mode" => {
                 trusted_config = match next_value(args, &mut i, "--config-mode")?.as_str() {
@@ -179,6 +187,7 @@ fn parse_options(args: &[String]) -> Result<Options, String> {
         log,
         work_dir,
         lua_timeout_ms,
+        callback_timeout,
         trusted_config,
     })
 }
@@ -769,6 +778,18 @@ struct PendingCall {
     event: Option<String>,
     invoke: Option<PendingInvoke>,
     counts: ActionCounts,
+}
+
+impl PendingCall {
+    fn new(callback_id: u32, event: Option<String>, deadline: Instant) -> Self {
+        Self {
+            callback_id,
+            deadline,
+            event,
+            invoke: None,
+            counts: ActionCounts::default(),
+        }
+    }
 }
 
 struct EvalClient {
@@ -1844,6 +1865,7 @@ impl Adapter {
             _ => {}
         }
         let state_line = self.refresh_state();
+        let timeout = self.opts.callback_timeout;
         let Some(runtime) = self.runtime.as_mut() else {
             return;
         };
@@ -1857,13 +1879,7 @@ impl Adapter {
             runtime.kill();
             return;
         }
-        runtime.pending_call = Some(PendingCall {
-            callback_id,
-            deadline: now + CALLBACK_TIMEOUT,
-            event: None,
-            invoke: None,
-            counts: ActionCounts::default(),
-        });
+        runtime.pending_call = Some(PendingCall::new(callback_id, None, now + timeout));
     }
 
     fn deliver_queued_action(&mut self, runtime: &mut LuaRuntime, now: Instant) -> bool {
@@ -1877,6 +1893,7 @@ impl Adapter {
             return false;
         }
         let state_line = self.refresh_state();
+        let timeout = self.opts.callback_timeout;
         let result = runtime
             .write_line(&format!("state {state_line}"))
             .and_then(|_| runtime.write_line(&format!("call {callback_id}")));
@@ -1887,13 +1904,7 @@ impl Adapter {
             runtime.kill();
             return true;
         }
-        runtime.pending_call = Some(PendingCall {
-            callback_id,
-            deadline: now + CALLBACK_TIMEOUT,
-            event: None,
-            invoke: None,
-            counts: ActionCounts::default(),
-        });
+        runtime.pending_call = Some(PendingCall::new(callback_id, None, now + timeout));
         true
     }
 
@@ -1921,6 +1932,7 @@ impl Adapter {
             return false;
         }
         let state_line = self.refresh_state();
+        let timeout = self.opts.callback_timeout;
         if self.locked_now() {
             let dropped = 1 + self.event_queue.len();
             self.event_queue.clear();
@@ -1949,13 +1961,11 @@ impl Adapter {
             runtime.kill();
             return false;
         }
-        runtime.pending_call = Some(PendingCall {
-            callback_id: pending.callback_id,
-            deadline: now + CALLBACK_TIMEOUT,
-            event: Some(pending.event),
-            invoke: None,
-            counts: ActionCounts::default(),
-        });
+        runtime.pending_call = Some(PendingCall::new(
+            pending.callback_id,
+            Some(pending.event),
+            now + timeout,
+        ));
         true
     }
 
@@ -2632,13 +2642,8 @@ impl Adapter {
                                 .log(&format!("event callback_dropped reason=write id={id}"));
                             kill_reason = Some("write");
                         } else {
-                            runtime.pending_call = Some(PendingCall {
-                                callback_id: id,
-                                deadline: now + CALLBACK_TIMEOUT,
-                                event: None,
-                                invoke: None,
-                                counts: ActionCounts::default(),
-                            });
+                            runtime.pending_call =
+                                Some(PendingCall::new(id, None, now + self.opts.callback_timeout));
                         }
                     }
                 }
@@ -3553,6 +3558,52 @@ fn run_main() -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn callback_timeout_option_defaults_to_250ms_and_clamps() {
+        let parse = |extra: &[&str]| {
+            let args: Vec<String> = [
+                "--runtime-dir",
+                "/run/user/1000",
+                "--config",
+                "/tmp/hyprland.lua",
+                "--home",
+                "/tmp",
+                "--lua-timeout-ms",
+                "4000",
+            ]
+            .iter()
+            .chain(extra.iter())
+            .map(|s| s.to_string())
+            .collect();
+            parse_options(&args)
+        };
+        let defaults = parse(&[]).expect("default options");
+        assert_eq!(defaults.lua_timeout_ms, 4000);
+        assert_eq!(
+            defaults.callback_timeout,
+            Duration::from_millis(DEFAULT_CALLBACK_TIMEOUT_MS)
+        );
+        assert_eq!(
+            parse(&["--callback-timeout-ms", "8000"])
+                .expect("configured")
+                .callback_timeout,
+            Duration::from_millis(8000)
+        );
+        assert_eq!(
+            parse(&["--callback-timeout-ms", "1"])
+                .expect("low clamp")
+                .callback_timeout,
+            Duration::from_millis(MIN_LUA_TIMEOUT_MS)
+        );
+        assert_eq!(
+            parse(&["--callback-timeout-ms", "999999"])
+                .expect("high clamp")
+                .callback_timeout,
+            Duration::from_millis(MAX_LUA_TIMEOUT_MS)
+        );
+        assert!(parse(&["--callback-timeout-ms", "abc"]).is_err());
+    }
 
     #[test]
     fn notify_wake_coalesces_would_block_and_reports_closed_pipe() {
