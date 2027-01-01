@@ -601,6 +601,17 @@ ev "result=RAN"
     fi
     st="$(/usr/bin/pikes ctl --runtime-dir "$RUNTIME" omarchy-state 2>/dev/null || true)"
     printf '%s\n' "$st" > "$EVIDENCE/omarchy-state-settled.txt" 2>/dev/null || true
+    # Real unmodified stock consumer against the Pikes display: grim must capture
+    # through the authority's zwlr_screencopy_manager_v1 (wl_shm Xrgb8888 path).
+    if timeout 12 env XDG_RUNTIME_DIR="$RUNTIME" WAYLAND_DISPLAY="$pikes_socket" \
+            /usr/bin/grim "$EVIDENCE/pikes-screencopy.png" >"$EVIDENCE/pikes-screencopy.log" 2>&1; then
+        printf 'pikes_screencopy_grim=ok bytes=%s sha256=%s\n' \
+            "$(stat -c %s "$EVIDENCE/pikes-screencopy.png" 2>/dev/null || echo 0)" \
+            "$(sha256sum "$EVIDENCE/pikes-screencopy.png" 2>/dev/null | awk '{print $1}')" \
+            >> "$EVIDENCE/observation.txt" 2>/dev/null || true
+    else
+        printf 'pikes_screencopy_grim=fail\n' >> "$EVIDENCE/observation.txt" 2>/dev/null || true
+    fi
 ) &
 
 # Keep the viewer session alive until the Pikes authority exits.

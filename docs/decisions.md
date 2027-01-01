@@ -22425,3 +22425,36 @@ Omarchy edit, no diagnose schema change (`field_count=76`), no minification.
   `wayland-info` run (D282 measured 22 interfaces; current code advertises 28
   by construction); no Verified parity claim; `requirements-v3.tsv`, budgets
   and adapter untouched.
+
+## D288 — Live standalone deployment refreshed; real `grim` screencopy through Pikes
+
+- **Decision.** Refresh the maintainer's running standalone Omarchy-on-Pikes
+  desktop with the current D284–D287 binaries (the explicitly authorized host
+  Docker deployment phase) and add a bounded, non-intrusive evidence probe to
+  `viewer-session.sh` that runs the unmodified stock `grim` against the Pikes
+  display (`$pikes_socket`) with a 12 s timeout, recording
+  `pikes_screencopy_grim=ok bytes=… sha256=…` or `fail` in the evidence volume.
+  This validates D284 `zwlr_screencopy_manager_v1` with a real upstream
+  consumer instead of synthetic tests only.
+- **Alternatives.** Capturing only against the cage viewer display (rejected:
+  that exercises wlroots cage, not Pikes); adding a Pikes-specific capture
+  helper (rejected: must be the unmodified stock consumer); failing the boot
+  on probe failure (rejected: probe is observational evidence, session health
+  is already gated by the existing readiness checks); deleting/recreating
+  volumes for a clean run (rejected: persistent user preferences must
+  survive).
+- **Acceptance.** `deploy/validate.sh` PASS=151/FAIL=0 (`shell-1798841418`);
+  context rebuilt in the bounded lab (`shell-1798841423`, `pikes_sha256`
+  `86485e7c…`); image rebuilt and container recreated over persisted volumes;
+  guest `result=RAN`, `session_ready=yes`, 5 mapped layers, 46 global
+  shortcuts, 232 bindings, terminal mapped, D-Bus/PipeWire/Pulse/portals
+  ready, `pikes-status.txt` `epoch=1`, `worker_presenter=nested`; real
+  `pikes_screencopy_grim=ok bytes=78571
+  sha256=08aa203ecbde3a9261b59a18022efd97b128950653dca31d90831251026cba41`
+  with empty `pikes-screencopy.log` and a 1280x720 8-bit RGB PNG;
+  `desktop_capture_settled=ok`; VNC banner `RFB 003.008` on
+  `127.0.0.1:5900`. One image build attempt failed transiently in the
+  package/git fetch layer and succeeded on retry without changes.
+- **Non-claims.** No live `wayland-info` protocol-count measurement in the
+  desktop, no oracle/comparison rebuild, no click/type interaction run, no
+  parity/performance claim, no cursor-overlay or dmabuf capture claim.

@@ -20944,3 +20944,50 @@ no host devices, no Python). Artifacts are fresh under `lab/artifacts/`.
   measurement (D282 measured 22 interfaces; current code advertises 28 by
   construction); no Verified parity claim; `requirements-v3.tsv`, budgets and
   adapter untouched.
+
+## D288 — Live standalone deployment refreshed to D284–D287; real `grim` screencopy through Pikes
+
+- **Commands run (authorized host Docker phase + bounded lab).**
+  `./lab/run doctor` PASS (`doctor-1798841415`); `./lab/run shell -- sh -c 'cd
+  /pikes && sh -n deploy/pikes/scripts/viewer-session.sh && sh
+  deploy/validate.sh'` PASS=151 FAIL=0 (`shell-1798841418`); `sh
+  deploy/pikes/scripts/build-context.sh` PASS (`shell-1798841423`, 40.2 s,
+  context `pikes_sha256=86485e7cc58e5f62ee5cf9104fc79f14bf51246962afd195ce155ff4e88845ae`,
+  `pikes-compat-lua_sha256=86ddbeb52964adeb411d8e79c8b472ff8a50dd0459bd6fd9ec11d6720436d9a9`,
+  `pikes-compat-hypr_sha256=fddd3a66ecfe3599ae5c79003afb2a02e08eec490d20896e45381f66e6faa31b`,
+  Cargo.lock `47da123a…`, rust 1.100.1); `docker compose -f deploy/pikes/compose.yaml
+  build` failed once transiently (exit 1 in package/git fetch layer, 8m17s)
+  and succeeded on retry (`--progress=plain`, 3m24s, image `664e0ae96114`);
+  `docker compose -f deploy/pikes/compose.yaml up -d --no-build` recreated
+  `pikes-desktop-desktop-1` (StartedAt 2027-01-01T22:23:10Z,
+  `127.0.0.1:5900->5900/tcp`), named volumes preserved. Evidence polled from
+  `/var/lib/pikes-desktop/evidence/observation.txt`.
+- **Live evidence.** `result=RAN`, `session_ready=yes ctl_socket=yes
+  wait_halfs=85`, `pikes_session_ready=yes wayland_socket=/run/user/1000/wayland-1`,
+  `theme_source=persisted theme_name=vantablack`, background persisted
+  (`0-dot-hands.webp` 236,190 B), Quickshell 0.3.2, `shell_launcher=
+  autostart_omarchy_launch_shell main_shell_running=yes`, terminal mapped,
+  `pikes_status_layer_count=5 layer_mapped=5 global_shortcuts=46`, 232
+  bindings, D-Bus/PipeWire/Pulse/portals ready. `pikes-status.txt`: `ok`,
+  `phase=running`, `admission=admitted`, `presenter=worker`,
+  `worker_presenter=nested`, `presenter_failures=0`, `epoch=1`,
+  `worker_pid=258`, `workers_spawned=1`, `restarts=0`,
+  `accepted_connections=3`, `active_connections=2`, `commits=15`,
+  `rejected_commits=0`, `presented_seq=17`, `presentation_accepted=1`,
+  `layer_count=5`, `wm_tx_accepted=23`, `output_size=1280x720`,
+  `bindings_records=232`, `lock_phase=unlocked`, `journal_dropped=0`.
+- **Real consumer screencopy through Pikes.** New bounded probe in
+  `deploy/pikes/scripts/viewer-session.sh` (12 s timeout) ran unmodified
+  `/usr/bin/grim` with `WAYLAND_DISPLAY=$pikes_socket` (Pikes display):
+  `pikes_screencopy_grim=ok bytes=78571
+  sha256=08aa203ecbde3a9261b59a18022efd97b128950653dca31d90831251026cba41`,
+  `pikes-screencopy.log` 0 bytes, `pikes-screencopy.png` PNG 1280x720 8-bit
+  RGB; `desktop_capture_settled=ok` (cage display) also OK and byte-identical
+  for the same static scene. VNC probe returned `52 46 42 20 30 30 33 2e 30
+  30 38 0a` (`RFB 003.008\n`). Disk remained above thresholds (`/run` 9.9 GiB
+  free, `/` 10.0 GiB free); no volumes removed.
+- **Honest scope/non-claims.** No live `wayland-info` protocol-count
+  measurement inside the desktop; oracle and comparison images were not
+  rebuilt (comparison candidate still D280); no click/type interaction run;
+  no cursor-overlay or dmabuf capture claim; no parity or performance claim;
+  the probe is observational evidence and does not gate session startup.

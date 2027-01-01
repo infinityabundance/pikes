@@ -4486,6 +4486,31 @@ claim without evidence. Keep classifications honest and the authority razor-thin
   `relative_pointers`) present and VNC listening on `127.0.0.1:5900`. Oracle
   and comparison images were not rebuilt; no live `wayland-info`, click/type
   interaction or parity/performance claim in this increment.
+  **D288 live refresh to D284–D287 binaries + real consumer screencopy:**
+  `deploy/validate.sh` PASS=151/FAIL=0 (`shell-1798841418`);
+  `sh deploy/pikes/scripts/build-context.sh` rebuilt the release binaries in
+  the bounded lab (`shell-1798841423`; context `pikes_sha256=86485e7c…`,
+  lua `86ddbeb5…`, hypr `fddd3a66…`, Cargo.lock `47da123a…`, rust 1.100.1);
+  `docker compose -f deploy/pikes/compose.yaml build` failed once transiently
+  in the package/git fetch layer and succeeded on retry (image
+  `664e0ae96114`), `up -d --no-build` recreated `pikes-desktop-desktop-1`
+  over the persisted volumes (StartedAt 2027-01-01T22:23:10Z,
+  `127.0.0.1:5900->5900/tcp`). Guest evidence: `result=RAN`,
+  `session_ready=yes`, `pikes_session_ready=yes` (`/run/user/1000/wayland-1`),
+  binary hash matches context, `theme_source=persisted theme_name=vantablack`
+  background persisted, Quickshell 0.3.2 shell running, 5 mapped layers, 46
+  global shortcuts, 232 bindings, terminal mapped, PipeWire/Pulse/portals
+  ready, `pikes-status.txt` `epoch=1`, `worker_presenter=nested`, 0 failures.
+  New bounded probe in `viewer-session.sh` runs unmodified stock `grim`
+  against the **Pikes** display (`$pikes_socket`) with a 12 s timeout:
+  `pikes_screencopy_grim=ok bytes=78571
+  sha256=08aa203ecbde3a9261b59a18022efd97b128950653dca31d90831251026cba41`,
+  `pikes-screencopy.log` empty, PNG 1280x720 8-bit RGB,
+  `desktop_capture_settled=ok` still OK, VNC banner `RFB 003.008`. This is
+  the first real unmodified-consumer evidence for D284
+  `zwlr_screencopy_manager_v1` (wl_shm Xrgb8888 path; no cursor overlay, no
+  dmabuf). Oracle/comparison images were not rebuilt in this increment; no
+  parity/performance claim.
 - [ ] **Pause packaging expansion once the above image fixes are done.** The
   next value is desktop behaviour, not more package scaffolding.
 
