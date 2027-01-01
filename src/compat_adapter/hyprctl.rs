@@ -23,7 +23,10 @@
 //!   `getoption NAME` commands only (blank-line separated JSON chunks).
 //! * `--batch "dispatch EXPR ; dispatch EXPR ..."` for up to 16 bounded
 //!   semicolon-separated closed dispatch requests (one `ok`/error line per
-//!   command, matching the stock window-pop script's batch contract).
+//!   command, matching the stock window-pop script's batch contract), or a
+//!   closed mixed query batch of `j/getoption NAME`, `devices`, `binds` and
+//!   `dispatch EXPR` chunks joined with blank lines (pinned keybindings cache
+//!   query).
 //! * `binds` and `-j binds` forwarded as the bounded adapter `binds`/`j/binds`
 //!   queries (installed configured records: `key`, `keycode`, `modmask`,
 //!   `description`, opaque `dispatcher: __lua`, empty `arg`), with the plain
@@ -50,7 +53,7 @@
 //! Arguments are bounded in count/length/total bytes and restricted to
 //! printable ASCII without control characters. Output JSON bytes are stable.
 
-pub use crate::hypr::json_string;
+pub use crate::hypr::{json_string, valid_window_ref_token};
 
 use std::fmt::Write as _;
 
@@ -59,6 +62,7 @@ pub const MAX_ARG_BYTES: usize = 2048;
 pub const MAX_TOTAL_ARG_BYTES: usize = 4096;
 pub const MAX_BATCH_OPTIONS: usize = 8;
 pub const MAX_BATCH_DISPATCH: usize = 16;
+pub const MAX_BATCH_RESPONSE_BYTES: usize = 512 * 1024;
 pub const MAX_RESPONSE_BYTES: usize = 256 * 1024;
 pub const MAX_ERROR_BYTES: usize = 240;
 
@@ -111,44 +115,41 @@ pub enum OptionName {
     DecorationShadowEnabled,
 }
 
+const OPTION_NAMES: [(OptionName, &str); 10] = [
+    (OptionName::DecorationRounding, "decoration:rounding"),
+    (OptionName::GeneralGapsOut, "general:gaps_out"),
+    (OptionName::AnimationsEnabled, "animations:enabled"),
+    (OptionName::InputKbLayout, "input:kb_layout"),
+    (OptionName::InputKbVariant, "input:kb_variant"),
+    (OptionName::GeneralLayout, "general:layout"),
+    (OptionName::MiscDisableAutoreload, "misc:disable_autoreload"),
+    (OptionName::DebugSuppressErrors, "debug:suppress_errors"),
+    (OptionName::DecorationBlurEnabled, "decoration:blur:enabled"),
+    (
+        OptionName::DecorationShadowEnabled,
+        "decoration:shadow:enabled",
+    ),
+];
+
 impl OptionName {
     pub fn parse(name: &str) -> Option<Self> {
-        match name {
-            "decoration:rounding" => Some(OptionName::DecorationRounding),
-            "general:gaps_out" => Some(OptionName::GeneralGapsOut),
-            "animations:enabled" => Some(OptionName::AnimationsEnabled),
-            "input:kb_layout" => Some(OptionName::InputKbLayout),
-            "input:kb_variant" => Some(OptionName::InputKbVariant),
-            "general:layout" => Some(OptionName::GeneralLayout),
-            "misc:disable_autoreload" | "misc.disable_autoreload" => {
-                Some(OptionName::MiscDisableAutoreload)
-            }
-            "debug:suppress_errors" | "debug.suppress_errors" => {
-                Some(OptionName::DebugSuppressErrors)
-            }
-            "decoration:blur:enabled" | "decoration.blur.enabled" => {
-                Some(OptionName::DecorationBlurEnabled)
-            }
-            "decoration:shadow:enabled" | "decoration.shadow.enabled" => {
-                Some(OptionName::DecorationShadowEnabled)
-            }
-            _ => None,
-        }
+        let canonical = match name {
+            "misc.disable_autoreload" => "misc:disable_autoreload",
+            "debug.suppress_errors" => "debug:suppress_errors",
+            "decoration.blur.enabled" => "decoration:blur:enabled",
+            "decoration.shadow.enabled" => "decoration:shadow:enabled",
+            other => other,
+        };
+        OPTION_NAMES
+            .iter()
+            .find_map(|(option, text)| (*text == canonical).then_some(*option))
     }
 
     pub fn canonical(self) -> &'static str {
-        match self {
-            OptionName::DecorationRounding => "decoration:rounding",
-            OptionName::GeneralGapsOut => "general:gaps_out",
-            OptionName::AnimationsEnabled => "animations:enabled",
-            OptionName::InputKbLayout => "input:kb_layout",
-            OptionName::InputKbVariant => "input:kb_variant",
-            OptionName::GeneralLayout => "general:layout",
-            OptionName::MiscDisableAutoreload => "misc:disable_autoreload",
-            OptionName::DebugSuppressErrors => "debug:suppress_errors",
-            OptionName::DecorationBlurEnabled => "decoration:blur:enabled",
-            OptionName::DecorationShadowEnabled => "decoration:shadow:enabled",
-        }
+        OPTION_NAMES
+            .iter()
+            .find_map(|(option, text)| (*option == self).then_some(*text))
+            .unwrap_or("")
     }
 }
 
@@ -202,20 +203,6 @@ impl PropName {
     }
 }
 
-fn valid_window_ref_token(value: &str) -> bool {
-    if value.len() > 80 {
-        return false;
-    }
-    let Some(raw) = value.strip_prefix("address:") else {
-        return false;
-    };
-    let hex = raw
-        .strip_prefix("0x")
-        .or_else(|| raw.strip_prefix("0X"))
-        .unwrap_or(raw);
-    !hex.is_empty() && hex.len() <= 16 && hex.bytes().all(|byte| byte.is_ascii_hexdigit())
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WorkspaceMode {
     Dwindle,
@@ -245,6 +232,7 @@ pub enum Command {
     GetOption(OptionName),
     Batch(Vec<OptionName>),
     BatchDispatch(Vec<String>),
+    BatchMixed(Vec<Command>),
     GetProp { window: String, prop: PropName },
     Devices,
     DevicesPlain,
@@ -281,32 +269,58 @@ fn parse_batch(spec: &str) -> Result<Vec<OptionName>, ShmError> {
     Ok(options)
 }
 
-fn parse_batch_dispatch(spec: &str) -> Result<Vec<String>, ShmError> {
-    let mut expressions = Vec::new();
+fn parse_batch_mixed(spec: &str) -> Result<Command, ShmError> {
+    let mut chunks = Vec::new();
+    let mut all_dispatch = true;
     for raw in spec.split(';') {
         let chunk = raw.trim_matches(' ');
         if chunk.is_empty() {
             return Err(ShmError::InvalidBatch);
         }
-        let expression = chunk
-            .strip_prefix("dispatch ")
-            .ok_or(ShmError::InvalidBatch)?
-            .trim_matches(' ');
-        if expression.is_empty() {
+        let next = if let Some(expression) = chunk.strip_prefix("dispatch ") {
+            let expression = expression.trim_matches(' ');
+            if expression.is_empty() {
+                return Err(ShmError::InvalidBatch);
+            }
+            if expression.len() > MAX_ARG_BYTES {
+                return Err(ShmError::ArgTooLong);
+            }
+            Command::Dispatch(expression.to_string())
+        } else if let Some(name) = chunk.strip_prefix("j/getoption ") {
+            let name = name.trim_matches(' ');
+            if name.is_empty() || name.contains(' ') {
+                return Err(ShmError::InvalidBatch);
+            }
+            all_dispatch = false;
+            Command::GetOption(OptionName::parse(name).ok_or(ShmError::Unsupported)?)
+        } else if chunk == "devices" {
+            all_dispatch = false;
+            Command::DevicesPlain
+        } else if chunk == "binds" {
+            all_dispatch = false;
+            Command::Binds { json: false }
+        } else {
             return Err(ShmError::InvalidBatch);
-        }
-        if expression.len() > MAX_ARG_BYTES {
-            return Err(ShmError::ArgTooLong);
-        }
-        if expressions.len() >= MAX_BATCH_DISPATCH {
+        };
+        if chunks.len() >= MAX_BATCH_DISPATCH {
             return Err(ShmError::BatchTooLarge);
         }
-        expressions.push(expression.to_string());
+        chunks.push(next);
     }
-    if expressions.is_empty() {
+    if chunks.is_empty() {
         return Err(ShmError::InvalidBatch);
     }
-    Ok(expressions)
+    if !all_dispatch {
+        return Ok(Command::BatchMixed(chunks));
+    }
+    let expressions = chunks
+        .into_iter()
+        .map(|chunk| match chunk {
+            Command::Dispatch(expression) => expression,
+            _ => String::new(),
+        })
+        .collect();
+    Ok(Command::BatchDispatch(expressions))
 }
 
 /// Closed pinned `omarchy-hyprland-window-minimize` focus-without-warp
@@ -508,7 +522,7 @@ pub fn parse_args(args: &[String]) -> Result<Command, ShmError> {
             if json {
                 Ok(Command::Batch(parse_batch(words[1])?))
             } else {
-                Ok(Command::BatchDispatch(parse_batch_dispatch(words[1])?))
+                parse_batch_mixed(words[1])
             }
         }
         "getprop" => {
@@ -532,32 +546,27 @@ pub fn parse_args(args: &[String]) -> Result<Command, ShmError> {
         } else {
             Command::DevicesPlain
         }),
-        "reload" => {
+        "reload" | "configerrors" => {
             if json {
                 return Err(ShmError::UnexpectedJson);
             }
             if words.len() != 1 {
                 return Err(ShmError::Usage);
             }
-            Ok(Command::Reload)
-        }
-        "configerrors" => {
-            if json {
-                return Err(ShmError::UnexpectedJson);
-            }
-            if words.len() != 1 {
-                return Err(ShmError::Usage);
-            }
-            Ok(Command::ConfigErrors)
+            Ok(if command == "reload" {
+                Command::Reload
+            } else {
+                Command::ConfigErrors
+            })
         }
         "dispatch" => {
             if json {
                 return Err(ShmError::UnexpectedJson);
             }
-            if words.len() != 2 {
+            if words.len() < 2 {
                 return Err(ShmError::Usage);
             }
-            Ok(Command::Dispatch(words[1].to_string()))
+            Ok(Command::Dispatch(words[1..].join(" ")))
         }
         "eval" => {
             if json {
@@ -778,6 +787,29 @@ mod tests {
             parse_args(&args(&["dispatch", "hl.dsp.focus({ workspace = \"2\" })"])),
             Ok(Command::Dispatch(
                 "hl.dsp.focus({ workspace = \"2\" })".to_string()
+            ))
+        );
+        assert_eq!(
+            parse_args(&args(&[
+                "dispatch",
+                "resizeactive",
+                "exact",
+                "1300",
+                "900",
+                "address:0x1a"
+            ])),
+            Ok(Command::Dispatch(
+                "resizeactive exact 1300 900 address:0x1a".to_string()
+            ))
+        );
+        assert_eq!(
+            parse_args(&args(&[
+                "dispatch",
+                "hl.dsp.focus({ workspace = \"2\" })",
+                "extra"
+            ])),
+            Ok(Command::Dispatch(
+                "hl.dsp.focus({ workspace = \"2\" }) extra".to_string()
             ))
         );
         for expression in [
@@ -1168,7 +1200,6 @@ mod tests {
             vec!["getoption", "decoration:rounding"],
             vec!["--batch", "getoption decoration:rounding"],
             vec!["-j", "dispatch", "hl.dsp.focus({ workspace = \"2\" })"],
-            vec!["dispatch", "hl.dsp.focus({ workspace = \"2\" })", "extra"],
             vec!["-j", "-j", "monitors"],
             vec!["-i", "other", "-j", "monitors"],
             vec!["--instance", "0", "-j", "monitors"],
@@ -1260,6 +1291,65 @@ mod tests {
             parse_args(&args(&["--batch", many.as_str()])),
             Err(ShmError::BatchTooLarge)
         );
+    }
+
+    #[test]
+    fn parses_closed_mixed_query_batch_and_rejects_all_else() {
+        let pinned = "j/getoption input:kb_layout ; j/getoption input:kb_variant ; devices ; binds";
+        assert_eq!(
+            parse_args(&args(&["--batch", pinned])),
+            Ok(Command::BatchMixed(vec![
+                Command::GetOption(OptionName::InputKbLayout),
+                Command::GetOption(OptionName::InputKbVariant),
+                Command::DevicesPlain,
+                Command::Binds { json: false },
+            ]))
+        );
+        assert_eq!(
+            parse_args(&args(&[
+                "--batch",
+                "j/getoption misc.disable_autoreload ; dispatch hl.dsp.focus({ workspace = \"2\" })"
+            ])),
+            Ok(Command::BatchMixed(vec![
+                Command::GetOption(OptionName::MiscDisableAutoreload),
+                Command::Dispatch("hl.dsp.focus({ workspace = \"2\" })".to_string()),
+            ]))
+        );
+        let sixteen = (0..MAX_BATCH_DISPATCH)
+            .map(|_| "devices")
+            .collect::<Vec<_>>()
+            .join(" ; ");
+        assert!(matches!(
+            parse_args(&args(&["--batch", sixteen.as_str()])),
+            Ok(Command::BatchMixed(chunks)) if chunks.len() == MAX_BATCH_DISPATCH
+        ));
+        let seventeen = (0..=MAX_BATCH_DISPATCH)
+            .map(|_| "devices")
+            .collect::<Vec<_>>()
+            .join(" ; ");
+        assert_eq!(
+            parse_args(&args(&["--batch", seventeen.as_str()])),
+            Err(ShmError::BatchTooLarge)
+        );
+        for spec in [
+            "j/getoption",
+            "j/getoption input:kb_options",
+            "j/getoption input:kb_layout extra",
+            "getoption decoration:rounding",
+            "j/status",
+            "j/devices",
+            "devices extra",
+            "binds extra",
+            "devices ;",
+            "; binds",
+            "devices ;; binds",
+            "dispatch hl.dsp.focus({ workspace = \"1\" }) ; j/getoption input:kb_options",
+        ] {
+            assert!(
+                parse_args(&args(&["--batch", spec])).is_err(),
+                "must reject mixed batch {spec:?}"
+            );
+        }
     }
 
     #[test]

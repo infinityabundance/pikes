@@ -3710,7 +3710,7 @@ claim without evidence. Keep classifications honest and the authority razor-thin
   `input:kb_layout` and `input:kb_variant`, both implemented (Q23/Q24);
   unknown input option names remain rejected. **D259 exhaustive dynamic census
   and dispatch closure:** the independent inventory now has **107 consumer
-  contracts** (`Q01`..`Q107`): **65 Implemented / 16 Partial / 26 Missing**
+  contracts** (`Q01`..`Q107`): **70 Implemented / 16 Partial / 21 Missing**
   (3 also Environment blocked), 0 Verified parity. D269 implemented pinned
   `hl.dsp.layout("togglesplit")` (Q87) and
   `hl.dsp.window.swap({ direction = "l|r|u|d" })` (Q88) via bounded
@@ -3758,7 +3758,7 @@ claim without evidence. Keep classifications honest and the authority razor-thin
   `ok global-shortcut` even when no live shortcut matches (never claiming the
   shortcut ran), while locked/no-WM dispatch is rejected and malformed/extra/
   object/quote/backslash/control forms are rejected. Inventory now
-  **65 Implemented / 16 Partial / 26 Missing**, 0 Verified parity. **D273
+  **70 Implemented / 16 Partial / 21 Missing**, 0 Verified parity. **D273
   binds-consumer closure:** Q19 `binds` is now Implemented. The Lua adapter
   derives the pinned non-modifier key token (trimmed last non-modifier token,
   case preserved) and control-free description into the 8-token `rec` metadata
@@ -3771,12 +3771,41 @@ claim without evidence. Keep classifications honest and the authority razor-thin
   `binds`/`j/binds` in pinned plain/JSON shape (`dispatcher: __lua`, empty
   `arg`, truthful option booleans, xkb evdev+8 keycodes, pointer pseudo-key
   fallback labels) and the `hyprctl` shim forwards both (response cap 256 KiB,
-  empty plain table accepted honestly). Inventory now **65 Implemented / 16
-  Partial / 26 Missing**, 0 Verified parity; Q83 batch queries, the
-  `binds_count` differential (Pikes reports installed configured records only
-  and currently skips 20 stock binds via separate contracts),
-  submaps/release/longPress/catch_all bind flags and comparison rows remain
-  open, and no Verified parity is claimed.
+  empty plain table accepted honestly). Inventory now **70 Implemented / 16
+  Partial / 21 Missing**, 0 Verified parity. **D274 legacy pixel resize/move
+  fallback and mixed query batch closure:** Q67 `resizewindowpixel exact` and
+  Q68 `movewindowpixel exact` comma forms map to existing
+  `DispatchAction::ResizeFloat`/`MoveFloat` (`omarchy-float-resize`/
+  `omarchy-float-move`; floating-only authority guard rejects tiled targets);
+  Q70 `resizeactive exact` maps to `ResizeFloat` and non-exact deltas (non-zero,
+  <=1024 per axis) map to `ResizeWindow` with the existing focused-window
+  authority guard; Q71 `moveactive` maps to absolute `MoveFloat` matching the
+  pinned paired `hl.dsp.window.move({ window, x, y })` primary and script
+  target coordinates (no relative claim); optional addresses default to the
+  focused snapshot window and malformed/extra/unknown/out-of-bounds/non-exact
+  forms remain rejected. The `hyprctl` shim now joins multi-argument
+  `dispatch` tokens like stock hyprctl so pinned fallback invocations reach
+  the adapter. Q83 `--batch "j/getoption ... ; devices ; binds"` pins a closed
+  mixed query batch (<=16 `j/getoption` supported options, `devices`, `binds`,
+  `dispatch`) executed through existing shim paths, blank-line joined, bounded
+  to 512 KiB total, failing honestly on any chunk error; all-dispatch and
+  `-j` getoption batch semantics are unchanged. Open: non-exact
+  `resizewindowpixel`/`movewindowpixel` grammar, arbitrary batch query names,
+  `resizeactive`/`moveactive` relative-motion semantics not evidenced by the
+  pinned consumers, the `binds_count` differential, submaps/release/longPress/
+  catch_all bind flags, and all comparison/Verified-parity rows. Measured fresh
+  bounded lab (`budget-1798813466` PASS): authority 52,266/52,400 SLOC
+  unchanged, renderer 2,397/2,400, nested 1,339/1,365, adapter Rust
+  13,416/13,450 (behavior-preserving adapter consolidation first reduced
+  13,449 -> 13,328 before the features; no ceiling revised), Lua shim
+  2,201/2,250, client presentation 3,166/3,300, deployment 72,584/72,800;
+  authority stripped 4,611,528/4,700,000 B, Lua adapter 1,160,760/1,220,000 B,
+  Hypr adapter 691,152/695,800 B, deployment stripped 6,463,440/6,650,000 B;
+  ready RSS 6,316/6,656 KiB, idle 0 ns/0 ctx; full `./lab/run test` PASS,
+  `./lab/run fmt` PASS, focused clippy `-D warnings` PASS,
+  `ipc_consumer_audit.sh` PASS (107 rows), manifest rows Q67/Q68/Q70/Q71/Q83
+  Implemented; Q83 batch queries previously listed here are closed, and no
+  Verified parity is claimed.
 - [ ] **Full-resolution real applications and capture.** Prove at 1440p, 4K and
   5K with real full-screen GTK, Qt, Chromium, wallpaper layer surfaces and
   multiple tiled/overlapping windows, plus capture, resizing, renderer recovery

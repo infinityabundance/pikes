@@ -292,7 +292,7 @@ fn parse_slot(raw: &str) -> Option<usize> {
         return None;
     }
     let value: usize = raw.parse().ok()?;
-    (value < 10).then_some(value)
+    (value < MAX_WORKSPACE_SLOTS as usize).then_some(value)
 }
 
 fn parse_relative(raw: &str) -> Option<i32> {
@@ -300,7 +300,7 @@ fn parse_relative(raw: &str) -> Option<i32> {
         Some(rest) => (true, rest),
         None => (false, raw),
     };
-    if digits.len() != 1 || !digits.bytes().all(|b| b.is_ascii_digit()) || digits == "0" {
+    if digits.len() != 1 || !all_digits(digits, 1) || digits == "0" {
         return None;
     }
     let value: i32 = digits.parse().ok()?;
@@ -499,11 +499,7 @@ pub fn valid_rule_workspace(text: &str) -> bool {
         return true;
     }
     let parse = |part: &str| -> Option<u32> {
-        if part.is_empty()
-            || part.len() > 2
-            || part.starts_with('0')
-            || !part.bytes().all(|b| b.is_ascii_digit())
-        {
+        if !all_digits(part, 2) || part.starts_with('0') {
             return None;
         }
         let value: u32 = part.parse().ok()?;
@@ -894,6 +890,23 @@ fn parse_count(raw: &str) -> Result<usize, String> {
         .map_err(|_| "invalid shim numeric field".to_string())
 }
 
+fn expect_fields(fields: &[&str], len: usize, error: &str) -> Result<(), String> {
+    if fields.len() != len {
+        return Err(error.to_string());
+    }
+    Ok(())
+}
+
+fn parse_callback_id(raw: &str, what: &str) -> Result<u32, String> {
+    let id: u32 = raw
+        .parse()
+        .map_err(|_| format!("invalid {what} callback id"))?;
+    if id == 0 || id as usize > MAX_CALLBACKS {
+        return Err(format!("{what} callback id out of range"));
+    }
+    Ok(id)
+}
+
 /// Parse the bounded line protocol emitted by `hl_shim.lua`. Refuses an
 /// errored/overflowed/unsupported-Lua run rather than accepting partial data.
 pub fn parse_shim_output(text: &str) -> Result<ShimReport, String> {
@@ -948,19 +961,12 @@ pub fn parse_shim_output(text: &str) -> Result<ShimReport, String> {
                 timers.push(timer);
             }
             "on" => {
-                if fields.len() != 3 {
-                    return Err("malformed shim on record".to_string());
-                }
+                expect_fields(&fields, 3, "malformed shim on record")?;
                 let event = unescape(fields[1], 64)?;
                 if !event_allowed(&event) {
                     return Err("unsupported shim event".to_string());
                 }
-                let callback_id: u32 = fields[2]
-                    .parse()
-                    .map_err(|_| "invalid event callback id".to_string())?;
-                if callback_id == 0 || callback_id as usize > MAX_CALLBACKS {
-                    return Err("event callback id out of range".to_string());
-                }
+                let callback_id = parse_callback_id(fields[2], "event")?;
                 if events.len() >= MAX_EVENT_REGISTRATIONS {
                     return Err("too many shim event registrations".to_string());
                 }
@@ -972,9 +978,7 @@ pub fn parse_shim_output(text: &str) -> Result<ShimReport, String> {
                 events.push(ShimEvent { event, callback_id });
             }
             "env" => {
-                if fields.len() != 3 {
-                    return Err("malformed shim env record".to_string());
-                }
+                expect_fields(&fields, 3, "malformed shim env record")?;
                 let name = unescape(fields[1], MAX_ENV_NAME_BYTES)?;
                 if !valid_env_name(&name) {
                     return Err("invalid shim env name".to_string());
@@ -1001,27 +1005,17 @@ pub fn parse_shim_output(text: &str) -> Result<ShimReport, String> {
                 envs.insert(name, value);
             }
             "symbol" => {
-                if fields.len() != 3 {
-                    return Err("malformed shim symbol record".to_string());
-                }
+                expect_fields(&fields, 3, "malformed shim symbol record")?;
                 if fields[1] != "universal_paste" {
                     return Err("unsupported shim symbol".to_string());
                 }
                 if universal_paste.is_some() {
                     return Err("duplicate shim symbol".to_string());
                 }
-                let id: u32 = fields[2]
-                    .parse()
-                    .map_err(|_| "invalid symbol callback id".to_string())?;
-                if id == 0 || id as usize > MAX_CALLBACKS {
-                    return Err("symbol callback id out of range".to_string());
-                }
-                universal_paste = Some(id);
+                universal_paste = Some(parse_callback_id(fields[2], "symbol")?);
             }
             "cfgval" => {
-                if fields.len() != 3 {
-                    return Err("malformed shim config value".to_string());
-                }
+                expect_fields(&fields, 3, "malformed shim config value")?;
                 let value = unescape(fields[2], 256)?;
                 if value.bytes().any(|b| !b.is_ascii_graphic()) {
                     return Err("invalid_config".to_string());
@@ -1029,9 +1023,7 @@ pub fn parse_shim_output(text: &str) -> Result<ShimReport, String> {
                 config_values.insert(unescape(fields[1], 128)?, value);
             }
             "workspace_layout" => {
-                if fields.len() != 3 {
-                    return Err("malformed shim workspace layout".to_string());
-                }
+                expect_fields(&fields, 3, "malformed shim workspace layout")?;
                 let workspace = parse_strict_slot(fields[1])
                     .ok_or_else(|| "invalid shim workspace layout".to_string())?;
                 if !matches!(fields[2], "dwindle" | "scrolling") {
@@ -1050,9 +1042,7 @@ pub fn parse_shim_output(text: &str) -> Result<ShimReport, String> {
                 counts.insert(key, value as u64);
             }
             "bind" => {
-                if fields.len() != 6 {
-                    return Err("malformed shim bind record".to_string());
-                }
+                expect_fields(&fields, 6, "malformed shim bind record")?;
                 if raw_binds.len() >= MAX_RAW_BINDS {
                     return Err("too many shim bind records".to_string());
                 }
@@ -1154,20 +1144,15 @@ fn parse_rule_move(value: &str) -> Result<Option<(i32, i32)>, String> {
     let (x, y) = value
         .split_once('x')
         .ok_or_else(|| "invalid rule move".to_string())?;
-    let parse = |part: &str| -> Result<i32, String> {
-        let digits = part.strip_prefix('-').unwrap_or(part);
-        if digits.is_empty()
-            || digits.len() > 5
-            || !digits.bytes().all(|b| b.is_ascii_digit())
-            || (digits.len() > 1 && digits.starts_with('0'))
-        {
-            return Err("invalid rule move".to_string());
-        }
-        let n: i32 = part.parse().map_err(|_| "invalid rule move".to_string())?;
-        if n.unsigned_abs() > MAX_RULE_COORD as u32 {
-            return Err("rule move out of range".to_string());
-        }
-        Ok(n)
+    let parse = |part: &str| {
+        parse_i32_field(
+            part,
+            5,
+            false,
+            "invalid rule move",
+            MAX_RULE_COORD as u32,
+            "rule move out of range",
+        )
     };
     Ok(Some((parse(x)?, parse(y)?)))
 }
@@ -1180,7 +1165,7 @@ fn parse_opacity_milli(token: &str) -> Result<u16, String> {
         Some((whole, frac)) => (whole, Some(frac)),
         None => (token, None),
     };
-    if whole.is_empty() || !whole.bytes().all(|b| b.is_ascii_digit()) || whole.len() > 2 {
+    if !all_digits(whole, 2) {
         return Err("invalid opacity token".to_string());
     }
     let whole_value: u32 = whole
@@ -1189,7 +1174,7 @@ fn parse_opacity_milli(token: &str) -> Result<u16, String> {
     let frac_value = match frac {
         None => 0u32,
         Some(frac) => {
-            if frac.is_empty() || frac.len() > 3 || !frac.bytes().all(|b| b.is_ascii_digit()) {
+            if !all_digits(frac, 3) {
                 return Err("invalid opacity token".to_string());
             }
             let padded = format!("{frac:0<3}");
@@ -1384,19 +1369,15 @@ fn parse_rule_fields(fields: &[&str]) -> Result<WindowRule, String> {
         };
     let size_expr = raw_expr(24, size_expr)?;
     let move_expr = raw_expr(25, move_expr)?;
-    let unsupported = {
-        let raw = text(15)?;
-        if raw.is_empty() || raw.len() > 5 || !raw.bytes().all(|b| b.is_ascii_digit()) {
-            return Err("invalid rule unsupported count".to_string());
-        }
-        let n: u32 = raw
-            .parse()
-            .map_err(|_| "invalid rule unsupported count".to_string())?;
-        if n > MAX_RULE_UNSUPPORTED {
-            return Err("rule unsupported count out of range".to_string());
-        }
-        n
-    };
+    let unsupported = parse_u32_field(
+        &text(15)?,
+        5,
+        false,
+        "invalid rule unsupported count",
+        0,
+        MAX_RULE_UNSUPPORTED,
+        "rule unsupported count out of range",
+    )?;
     let props = RuleProps {
         float: parse_rule_bool(&text(6)?)?,
         center: parse_rule_bool(&text(7)?)?,
@@ -1406,15 +1387,15 @@ fn parse_rule_fields(fields: &[&str]) -> Result<WindowRule, String> {
         maximize: parse_rule_bool(&text(11)?)?,
         border_size: match text(12)?.as_str() {
             "" => None,
-            raw => {
-                if raw.len() > 3 || !raw.bytes().all(|b| b.is_ascii_digit()) {
-                    return Err("invalid rule border".to_string());
-                }
-                let n: u32 = raw.parse().map_err(|_| "invalid rule border".to_string())?;
-                (n <= MAX_RULE_BORDER)
-                    .then_some(Some(n))
-                    .ok_or_else(|| "rule border out of range".to_string())?
-            }
+            raw => Some(parse_u32_field(
+                raw,
+                3,
+                false,
+                "invalid rule border",
+                0,
+                MAX_RULE_BORDER,
+                "rule border out of range",
+            )?),
         },
         no_initial_focus: parse_rule_bool(&text(13)?)?,
         tile: match text(14)?.as_str() {
@@ -1549,20 +1530,7 @@ pub fn encode_hex_field(value: &str, max_bytes: usize) -> Result<String, String>
     if value.is_empty() {
         return Ok("-".to_string());
     }
-    let mut out = String::with_capacity(value.len() * 2);
-    for byte in value.as_bytes() {
-        let _ = write!(out, "{byte:02x}");
-    }
-    Ok(out)
-}
-
-fn hex_digit(byte: u8) -> Option<u8> {
-    match byte {
-        b'0'..=b'9' => Some(byte - b'0'),
-        b'a'..=b'f' => Some(byte - b'a' + 10),
-        b'A'..=b'F' => Some(byte - b'A' + 10),
-        _ => None,
-    }
+    Ok(crate::state::hex_bytes(value.as_bytes()))
 }
 
 pub fn decode_hex_field(
@@ -1576,20 +1544,57 @@ pub fn decode_hex_field(
     if value.is_empty() || !value.len().is_multiple_of(2) || value.len() > max_bytes * 2 {
         return Err("invalid policy hex".to_string());
     }
-    let raw = value.as_bytes();
-    let mut bytes = Vec::with_capacity(raw.len() / 2);
-    let mut i = 0;
-    while i < raw.len() {
-        let hi = hex_digit(raw[i]).ok_or_else(|| "invalid policy hex".to_string())?;
-        let lo = hex_digit(raw[i + 1]).ok_or_else(|| "invalid policy hex".to_string())?;
-        bytes.push((hi << 4) | lo);
-        i += 2;
-    }
+    let bytes = crate::state::hex_pairs(value).ok_or_else(|| "invalid policy hex".to_string())?;
     let text = String::from_utf8(bytes).map_err(|_| "policy hex is not utf-8".to_string())?;
     if text.chars().any(char::is_control) {
         return Err("policy hex contains control characters".to_string());
     }
     Ok(text)
+}
+
+fn all_digits(raw: &str, max_len: usize) -> bool {
+    !raw.is_empty() && raw.len() <= max_len && raw.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn parse_u32_field(
+    raw: &str,
+    max_len: usize,
+    no_leading_zero: bool,
+    invalid: &str,
+    min: u32,
+    max: u32,
+    out_of_range: &str,
+) -> Result<u32, String> {
+    if !all_digits(raw, max_len) || (no_leading_zero && raw.len() > 1 && raw.starts_with('0')) {
+        return Err(invalid.to_string());
+    }
+    let value: u32 = raw.parse().map_err(|_| invalid.to_string())?;
+    if value < min || value > max {
+        return Err(out_of_range.to_string());
+    }
+    Ok(value)
+}
+
+fn parse_i32_field(
+    raw: &str,
+    max_len: usize,
+    reject_neg_zero: bool,
+    invalid: &str,
+    max_abs: u32,
+    out_of_range: &str,
+) -> Result<i32, String> {
+    let digits = raw.strip_prefix('-').unwrap_or(raw);
+    if !all_digits(digits, max_len)
+        || (digits.len() > 1 && digits.starts_with('0'))
+        || (reject_neg_zero && raw.starts_with('-') && digits == "0")
+    {
+        return Err(invalid.to_string());
+    }
+    let value: i64 = raw.parse().map_err(|_| invalid.to_string())?;
+    if value < -i64::from(max_abs) || value > i64::from(max_abs) {
+        return Err(out_of_range.to_string());
+    }
+    Ok(value as i32)
 }
 
 fn parse_positive_u64(raw: &str, what: &str) -> Result<u64, String> {
@@ -1625,20 +1630,15 @@ fn parse_policy_tags(text: &str) -> Result<Vec<String>, String> {
 }
 
 fn parse_policy_monitor_dim(raw: &str) -> Result<u32, String> {
-    if raw.is_empty()
-        || raw.len() > 5
-        || !raw.bytes().all(|b| b.is_ascii_digit())
-        || (raw.len() > 1 && raw.starts_with('0'))
-    {
-        return Err("invalid policy dimension".to_string());
-    }
-    let value: u32 = raw
-        .parse()
-        .map_err(|_| "invalid policy dimension".to_string())?;
-    if value == 0 || value > MAX_POLICY_MONITOR_DIM {
-        return Err("policy dimension out of range".to_string());
-    }
-    Ok(value)
+    parse_u32_field(
+        raw,
+        5,
+        true,
+        "invalid policy dimension",
+        1,
+        MAX_POLICY_MONITOR_DIM,
+        "policy dimension out of range",
+    )
 }
 
 fn parse_policy_window_dims(w: &str, h: &str) -> Result<Option<(u32, u32)>, String> {
@@ -1812,16 +1812,15 @@ pub fn parse_policy_request(line: &str) -> Result<PolicyRequest, String> {
     }
     let token = parse_positive_u64(fields[1], "token")?;
     let generation = parse_positive_u64(fields[2], "generation")?;
-    if fields[3].is_empty() || fields[3].len() > 2 || !fields[3].bytes().all(|b| b.is_ascii_digit())
-    {
-        return Err("invalid policy workspace".to_string());
-    }
-    let workspace: u32 = fields[3]
-        .parse()
-        .map_err(|_| "invalid policy workspace".to_string())?;
-    if workspace == 0 || workspace > MAX_POLICY_WORKSPACE {
-        return Err("policy workspace out of range".to_string());
-    }
+    let workspace = parse_u32_field(
+        fields[3],
+        2,
+        false,
+        "invalid policy workspace",
+        1,
+        MAX_POLICY_WORKSPACE,
+        "policy workspace out of range",
+    )?;
     let tags = if matches!(fields.len(), 7 | 9 | 11) {
         parse_policy_tags(&decode_hex_field(
             fields[6],
@@ -1993,56 +1992,43 @@ pub fn parse_policy_result(line: &str) -> Result<(u64, u64, PolicyResult), Strin
     let mode = PolicyMode::from_u8(fields[8]).ok_or_else(|| "invalid policy mode".to_string())?;
     let border_size = match fields[9] {
         "-" => None,
-        raw => {
-            if raw.len() > 3 || !raw.bytes().all(|b| b.is_ascii_digit()) {
-                return Err("invalid policy border".to_string());
-            }
-            let n: u32 = raw
-                .parse()
-                .map_err(|_| "invalid policy border".to_string())?;
-            if n > MAX_RULE_BORDER {
-                return Err("policy border out of range".to_string());
-            }
-            Some(n)
-        }
+        raw => Some(parse_u32_field(
+            raw,
+            3,
+            false,
+            "invalid policy border",
+            0,
+            MAX_RULE_BORDER,
+            "policy border out of range",
+        )?),
     };
-    let unsupported: u32 = if fields[11].is_empty()
-        || fields[11].len() > 5
-        || !fields[11].bytes().all(|b| b.is_ascii_digit())
-    {
-        return Err("invalid policy unsupported count".to_string());
-    } else {
-        let n: u32 = fields[11]
-            .parse()
-            .map_err(|_| "invalid policy unsupported count".to_string())?;
-        if n > MAX_RULE_UNSUPPORTED {
-            return Err("policy unsupported count out of range".to_string());
-        }
-        n
-    };
+    let unsupported = parse_u32_field(
+        fields[11],
+        5,
+        false,
+        "invalid policy unsupported count",
+        0,
+        MAX_RULE_UNSUPPORTED,
+        "policy unsupported count out of range",
+    )?;
     let opacity = if fields.len() >= 14 {
         match (fields[12], fields[13]) {
             ("-", "-") => None,
             (active_raw, inactive_raw) => {
-                if active_raw.is_empty()
-                    || active_raw.len() > 4
-                    || !active_raw.bytes().all(|b| b.is_ascii_digit())
-                    || inactive_raw.is_empty()
-                    || inactive_raw.len() > 4
-                    || !inactive_raw.bytes().all(|b| b.is_ascii_digit())
-                {
+                if !all_digits(active_raw, 4) || !all_digits(inactive_raw, 4) {
                     return Err("invalid policy opacity".to_string());
                 }
-                let active: u16 = active_raw
+                let active: u32 = active_raw
                     .parse()
                     .map_err(|_| "invalid policy opacity".to_string())?;
-                let inactive: u16 = inactive_raw
+                let inactive: u32 = inactive_raw
                     .parse()
                     .map_err(|_| "invalid policy opacity".to_string())?;
-                if active > MAX_OPACITY_MILLI || inactive > MAX_OPACITY_MILLI {
+                if active > u32::from(MAX_OPACITY_MILLI) || inactive > u32::from(MAX_OPACITY_MILLI)
+                {
                     return Err("policy opacity out of range".to_string());
                 }
-                Some((active, inactive))
+                Some((active as u16, inactive as u16))
             }
         }
     } else {
@@ -2107,15 +2093,8 @@ pub fn parse_policy_result(line: &str) -> Result<(u64, u64, PolicyResult), Strin
 }
 
 fn parse_timer_fields(fields: &[&str]) -> Result<ShimTimer, String> {
-    if fields.len() != 3 {
-        return Err("malformed shim timer record".to_string());
-    }
-    let callback_id: u32 = fields[0]
-        .parse()
-        .map_err(|_| "invalid timer callback id".to_string())?;
-    if callback_id == 0 || callback_id as usize > MAX_CALLBACKS {
-        return Err("timer callback id out of range".to_string());
-    }
+    expect_fields(fields, 3, "malformed shim timer record")?;
+    let callback_id = parse_callback_id(fields[0], "timer")?;
     let timeout_ms: u32 = fields[1]
         .parse()
         .map_err(|_| "invalid timer timeout".to_string())?;
@@ -2152,39 +2131,26 @@ fn parse_action_window(raw: &str) -> Result<Option<String>, String> {
 }
 
 fn parse_action_int(raw: &str, max_abs: i32) -> Result<i32, String> {
-    let digits = raw.strip_prefix('-').unwrap_or(raw);
-    if digits.is_empty()
-        || digits.len() > 10
-        || !digits.bytes().all(|byte| byte.is_ascii_digit())
-        || (digits.len() > 1 && digits.starts_with('0'))
-        || (raw.starts_with('-') && digits == "0")
-    {
-        return Err("invalid action integer".to_string());
-    }
-    let value: i64 = raw
-        .parse()
-        .map_err(|_| "invalid action integer".to_string())?;
-    if value < -i64::from(max_abs) || value > i64::from(max_abs) {
-        return Err("action integer out of range".to_string());
-    }
-    Ok(value as i32)
+    parse_i32_field(
+        raw,
+        10,
+        true,
+        "invalid action integer",
+        max_abs as u32,
+        "action integer out of range",
+    )
 }
 
 fn parse_action_u32(raw: &str, min: u32, max: u32) -> Result<u32, String> {
-    if raw.is_empty()
-        || raw.len() > 10
-        || !raw.bytes().all(|byte| byte.is_ascii_digit())
-        || (raw.len() > 1 && raw.starts_with('0'))
-    {
-        return Err("invalid action dimension".to_string());
-    }
-    let value: u32 = raw
-        .parse()
-        .map_err(|_| "invalid action dimension".to_string())?;
-    if value < min || value > max {
-        return Err("action dimension out of range".to_string());
-    }
-    Ok(value)
+    parse_u32_field(
+        raw,
+        10,
+        true,
+        "invalid action dimension",
+        min,
+        max,
+        "action dimension out of range",
+    )
 }
 
 fn parse_action_workspace(raw: &str) -> Result<String, String> {
@@ -2473,14 +2439,10 @@ pub fn parse_runtime_rule(line: &str) -> Result<WindowRule, String> {
 /// Parse the accepted runtime dwindle workspace-rule line:
 /// `workspace_rule_dwindle <1..10>`.
 pub fn parse_runtime_workspace_rule_dwindle(line: &str) -> Result<u32, String> {
-    if line.len() > 64 || line.chars().any(char::is_control) {
-        return Err("malformed runtime workspace rule".to_string());
+    match parse_runtime_workspace_rule_layout(line)? {
+        (workspace, "dwindle") => Ok(workspace),
+        _ => Err("malformed runtime workspace rule".to_string()),
     }
-    let fields: Vec<&str> = line.split_whitespace().collect();
-    if fields.len() != 2 || fields[0] != "workspace_rule_dwindle" {
-        return Err("malformed runtime workspace rule".to_string());
-    }
-    parse_action_u32(fields[1], 1, MAX_WORKSPACE_SLOTS)
 }
 
 /// Parse the closed runtime tiled-layout workspace-rule lines emitted by the
@@ -2538,11 +2500,7 @@ pub enum EvalRequest {
 }
 
 fn parse_strict_slot(raw: &str) -> Option<u32> {
-    if raw.is_empty()
-        || raw.len() > 2
-        || raw.starts_with('0')
-        || !raw.bytes().all(|byte| byte.is_ascii_digit())
-    {
+    if !all_digits(raw, 2) || raw.starts_with('0') {
         return None;
     }
     let value: u32 = raw.parse().ok()?;
@@ -2652,46 +2610,17 @@ pub fn parse_key_token(token: &str) -> Option<u32> {
     }
     if upper.len() == 1 {
         let ch = upper.as_bytes()[0];
-        let keycode = match ch {
-            b'A' => 30,
-            b'B' => 48,
-            b'C' => 46,
-            b'D' => 32,
-            b'E' => 18,
-            b'F' => 33,
-            b'G' => 34,
-            b'H' => 35,
-            b'I' => 23,
-            b'J' => 36,
-            b'K' => 37,
-            b'L' => 38,
-            b'M' => 50,
-            b'N' => 49,
-            b'O' => 24,
-            b'P' => 25,
-            b'Q' => 16,
-            b'R' => 19,
-            b'S' => 31,
-            b'T' => 20,
-            b'U' => 22,
-            b'V' => 47,
-            b'W' => 17,
-            b'X' => 45,
-            b'Y' => 21,
-            b'Z' => 44,
-            b'1' => 2,
-            b'2' => 3,
-            b'3' => 4,
-            b'4' => 5,
-            b'5' => 6,
-            b'6' => 7,
-            b'7' => 8,
-            b'8' => 9,
-            b'9' => 10,
-            b'0' => 11,
-            _ => return None,
-        };
-        return Some(keycode);
+        for (row, base) in [
+            (&b"1234567890"[..], 2),
+            (&b"QWERTYUIOP"[..], 16),
+            (&b"ASDFGHJKL"[..], 30),
+            (&b"ZXCVBNM"[..], 44),
+        ] {
+            if let Some(index) = row.iter().position(|&key| key == ch) {
+                return Some(base + index as u32);
+            }
+        }
+        return None;
     }
     let keycode = match upper.as_str() {
         "RETURN" | "ENTER" => 28,
@@ -3008,6 +2937,14 @@ pub fn translate(report: &ShimReport, alias_prefix: &str) -> Result<Translation,
     if candidates.len() > MAX_BINDINGS {
         return Err("too_many_bindings".to_string());
     }
+    let alias_for = |suffix: &str| -> Result<String, String> {
+        let alias = format!("{alias_prefix}-{suffix}");
+        if validate_alias(&alias) {
+            Ok(alias)
+        } else {
+            Err("invalid_alias".to_string())
+        }
+    };
     let mut bindings = Vec::with_capacity(candidates.len());
     let mut aliases = Vec::new();
     let mut native_count = 0usize;
@@ -3019,18 +2956,12 @@ pub fn translate(report: &ShimReport, alias_prefix: &str) -> Result<Translation,
                 WireAction::Native(native)
             }
             CandidateAction::Exec(command) => {
-                let alias = format!("{alias_prefix}-{}", bindings.len());
-                if !validate_alias(&alias) {
-                    return Err("invalid_alias".to_string());
-                }
+                let alias = alias_for(&bindings.len().to_string())?;
                 aliases.push((alias.clone(), command));
                 WireAction::Alias(alias)
             }
             CandidateAction::Callback(id) => {
-                let alias = format!("{alias_prefix}-{}", bindings.len());
-                if !validate_alias(&alias) {
-                    return Err("invalid_alias".to_string());
-                }
+                let alias = alias_for(&bindings.len().to_string())?;
                 aliases.push((alias.clone(), encode_callback_target(id)));
                 WireAction::Alias(alias)
             }
@@ -3053,16 +2984,10 @@ pub fn translate(report: &ShimReport, alias_prefix: &str) -> Result<Translation,
         Some(id) if id == 0 || id as usize > MAX_CALLBACKS => {
             return Err("invalid_symbol".to_string())
         }
-        Some(id) => {
-            let alias = format!("{alias_prefix}-u");
-            if !validate_alias(&alias) {
-                return Err("invalid_alias".to_string());
-            }
-            Some(ActionAlias {
-                alias,
-                command: encode_callback_target(id),
-            })
-        }
+        Some(id) => Some(ActionAlias {
+            alias: alias_for("u")?,
+            command: encode_callback_target(id),
+        }),
     };
     let alias_count = aliases.len();
     Ok(Translation {

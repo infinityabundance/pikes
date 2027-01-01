@@ -238,12 +238,7 @@ impl EventKind {
 }
 
 fn hex_text(value: &str) -> String {
-    let mut out = String::with_capacity(value.len() * 2);
-    for byte in value.bytes() {
-        use std::fmt::Write as _;
-        let _ = write!(out, "{byte:02x}");
-    }
-    out
+    hex_bytes(value.as_bytes())
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -562,6 +557,22 @@ pub fn parse_u32_digits(value: &str, max: u32, what: &str) -> Result<u32, String
     Ok(parsed)
 }
 
+fn nonzero_u32(value: &str, max: u32, what: &str) -> Result<u32, String> {
+    let parsed = parse_u32_digits(value, max, what)?;
+    if parsed == 0 {
+        return Err(format!("{what} must be non-zero"));
+    }
+    Ok(parsed)
+}
+
+fn nonzero_u64(value: &str, max_len: usize, what: &str) -> Result<u64, String> {
+    let parsed = parse_u64_digits(value, max_len, what)?;
+    if parsed == 0 {
+        return Err(format!("{what} must be non-zero"));
+    }
+    Ok(parsed)
+}
+
 pub fn parse_i32_signed(value: &str, max: u32, what: &str) -> Result<i32, String> {
     let magnitude = parse_u32_digits(value.strip_prefix('-').unwrap_or(value), max, what)? as i32;
     let sign = if value.starts_with('-') { -1 } else { 1 };
@@ -626,6 +637,15 @@ fn validate_layout_value(value: &str, allow_empty: bool, what: &str) -> Result<S
     Ok(value.to_string())
 }
 
+pub fn hex_bytes(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(out, "{byte:02x}");
+    }
+    out
+}
+
 pub fn hex_val(byte: u8) -> Option<u8> {
     match byte {
         b'0'..=b'9' => Some(byte - b'0'),
@@ -635,19 +655,27 @@ pub fn hex_val(byte: u8) -> Option<u8> {
     }
 }
 
-pub fn decode_hex_text(value: &str, max_bytes: usize) -> Result<String, String> {
-    if !value.len().is_multiple_of(2) || value.len() > max_bytes.saturating_mul(2) {
-        return Err("invalid hex text length".to_string());
+pub fn hex_pairs(value: &str) -> Option<Vec<u8>> {
+    if !value.len().is_multiple_of(2) {
+        return None;
     }
     let raw = value.as_bytes();
     let mut bytes = Vec::with_capacity(raw.len() / 2);
     let mut i = 0;
     while i < raw.len() {
-        let hi = hex_val(raw[i]).ok_or_else(|| "invalid hex text".to_string())?;
-        let lo = hex_val(raw[i + 1]).ok_or_else(|| "invalid hex text".to_string())?;
+        let hi = hex_val(raw[i])?;
+        let lo = hex_val(raw[i + 1])?;
         bytes.push((hi << 4) | lo);
         i += 2;
     }
+    Some(bytes)
+}
+
+pub fn decode_hex_text(value: &str, max_bytes: usize) -> Result<String, String> {
+    if !value.len().is_multiple_of(2) || value.len() > max_bytes.saturating_mul(2) {
+        return Err("invalid hex text length".to_string());
+    }
+    let bytes = hex_pairs(value).ok_or_else(|| "invalid hex text".to_string())?;
     let text = String::from_utf8(bytes).map_err(|_| "hex text is not utf-8".to_string())?;
     if text.chars().any(char::is_control) {
         return Err("hex text contains control characters".to_string());
@@ -749,13 +777,7 @@ pub fn parse_state_response(response: &str) -> Result<Snapshot, String> {
             "session_id" => {
                 session_id = Some(validate_token(value, MAX_TOKEN_BYTES, "session_id")?)
             }
-            "pid" => {
-                let parsed = parse_u32_digits(value, u32::MAX, "pid")?;
-                if parsed == 0 {
-                    return Err("pid must be non-zero".to_string());
-                }
-                pid = Some(parsed);
-            }
+            "pid" => pid = Some(nonzero_u32(value, u32::MAX, "pid")?),
             "wl_socket" => wl_socket = Some(validate_token(value, MAX_TOKEN_BYTES, "wl_socket")?),
             "session_time" => {
                 session_time = Some(parse_u32_digits(value, u32::MAX, "session_time")?)
@@ -764,40 +786,20 @@ pub fn parse_state_response(response: &str) -> Result<Snapshot, String> {
                 output_name = Some(validate_token(value, MAX_TOKEN_BYTES, "output_name")?)
             }
             "output_width" => {
-                let width = parse_u32_digits(value, MAX_DIM, "output width")?;
-                if width == 0 {
-                    return Err("output width must be non-zero".to_string());
-                }
-                output_width = Some(width);
+                output_width = Some(nonzero_u32(value, MAX_DIM, "output width")?);
             }
             "output_height" => {
-                let height = parse_u32_digits(value, MAX_DIM, "output height")?;
-                if height == 0 {
-                    return Err("output height must be non-zero".to_string());
-                }
-                output_height = Some(height);
+                output_height = Some(nonzero_u32(value, MAX_DIM, "output height")?);
             }
             "output_scale" => {
-                let scale = parse_u32_digits(value, 16, "output scale")?;
-                if scale == 0 {
-                    return Err("output scale must be non-zero".to_string());
-                }
-                output_scale = Some(scale);
+                output_scale = Some(nonzero_u32(value, 16, "output scale")?);
             }
             "wm" => wm = Some(parse_bool01(value, "wm")?),
             "workspace" => {
-                let ws = parse_u32_digits(value, MAX_WORKSPACES, "workspace")?;
-                if ws == 0 {
-                    return Err("workspace must be non-zero".to_string());
-                }
-                workspace = Some(ws);
+                workspace = Some(nonzero_u32(value, MAX_WORKSPACES, "workspace")?);
             }
             "workspace_count" => {
-                let count = parse_u32_digits(value, MAX_WORKSPACES, "workspace_count")?;
-                if count == 0 {
-                    return Err("workspace_count must be non-zero".to_string());
-                }
-                workspace_count = Some(count);
+                workspace_count = Some(nonzero_u32(value, MAX_WORKSPACES, "workspace_count")?);
             }
             "workspace_entry" => {
                 if workspaces.len() >= MAX_WORKSPACES as usize {
@@ -807,10 +809,7 @@ pub fn parse_state_response(response: &str) -> Result<Snapshot, String> {
                 if fields.len() != 3 && fields.len() != 4 {
                     return Err("malformed workspace_entry".to_string());
                 }
-                let id = parse_u32_digits(fields[0], MAX_WORKSPACES, "workspace id")?;
-                if id == 0 {
-                    return Err("workspace id must be non-zero".to_string());
-                }
+                let id = nonzero_u32(fields[0], MAX_WORKSPACES, "workspace id")?;
                 let active = parse_bool01(fields[1], "workspace active")?;
                 let windows =
                     parse_u32_digits(fields[2], MAX_WORKSPACE_WINDOWS, "workspace windows")?;
@@ -969,10 +968,7 @@ pub fn parse_state_response(response: &str) -> Result<Snapshot, String> {
                 }
                 let fields = split_fields(value, 10, "window entry")?;
                 let key = validate_key(fields[0])?;
-                let ws = parse_u32_digits(fields[1], MAX_WORKSPACES, "window workspace")?;
-                if ws == 0 {
-                    return Err("window workspace must be non-zero".to_string());
-                }
+                let ws = nonzero_u32(fields[1], MAX_WORKSPACES, "window workspace")?;
                 // Scrolling columns may touch or extend beyond the output edge,
                 // so tiled window coordinates are signed like Hyprland's.
                 let x = parse_i32_signed(fields[2], MAX_DIM, "window x")?;
@@ -1014,10 +1010,7 @@ pub fn parse_state_response(response: &str) -> Result<Snapshot, String> {
                 if fields[0] != pending_key {
                     return Err("window_meta key mismatch".to_string());
                 }
-                let id: u64 = parse_u64_digits(fields[1], 20, "window_meta id")?;
-                if id == 0 {
-                    return Err("window_meta id must be non-zero".to_string());
-                }
+                let id: u64 = nonzero_u64(fields[1], 20, "window_meta id")?;
                 if windows.iter().any(|window| window.id == id) {
                     return Err("duplicate window_meta id".to_string());
                 }

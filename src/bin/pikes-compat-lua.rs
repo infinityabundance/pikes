@@ -46,6 +46,7 @@ use rustix::event::{poll, PollFd, PollFlags, Timespec};
 use rustix::net::sockopt::socket_peercred;
 use rustix::process::geteuid;
 
+use ctl::next_value;
 use protocol::{
     decode_callback_target, encode_install_with_env_reload, encode_policy_result,
     parse_eval_request, parse_hello_response, parse_install_error, parse_install_response,
@@ -103,13 +104,6 @@ fn usage() -> ! {
         "usage: pikes-compat-lua --runtime-dir DIR --config PATH [--home DIR] [--omarchy-path PATH] [--lua PATH] [--log PATH] [--work-dir DIR] [--lua-timeout-ms N] [--callback-timeout-ms N] [--config-mode trusted|discovery] [--version]"
     );
     std::process::exit(2);
-}
-
-fn next_value(args: &[String], i: &mut usize, flag: &str) -> Result<String, String> {
-    *i += 1;
-    args.get(*i)
-        .cloned()
-        .ok_or_else(|| format!("missing value for {flag}"))
 }
 
 fn next_path(args: &[String], i: &mut usize, flag: &str) -> Result<PathBuf, String> {
@@ -437,16 +431,42 @@ fn bounded_utf8(value: &str, max_bytes: usize) -> &str {
     &value[..end]
 }
 
-fn hex_encode(bytes: &[u8]) -> String {
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        out.push_str(&format!("{byte:02x}"));
-    }
-    out
+fn hex_text(value: &str, max_bytes: usize) -> String {
+    state::hex_bytes(bounded_utf8(value, max_bytes).as_bytes())
 }
 
-fn hex_text(value: &str, max_bytes: usize) -> String {
-    hex_encode(bounded_utf8(value, max_bytes).as_bytes())
+fn write_state_call(
+    runtime: &mut LuaRuntime,
+    payload: &str,
+    state_line: &str,
+) -> Result<(), String> {
+    runtime
+        .write_line(&format!("state {state_line}"))
+        .and_then(|_| runtime.write_line(payload))
+}
+
+fn count_reasons(counts: &BTreeMap<String, u64>, prefix: &str) -> String {
+    counts
+        .iter()
+        .filter(|(key, _)| key.starts_with(prefix))
+        .map(|(key, count)| format!("{}:{count}", &key[prefix.len()..]))
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+fn exec_response_pid(response: &str) -> u32 {
+    response
+        .strip_prefix("ok exec pid=")
+        .and_then(|rest| rest.split_whitespace().next())
+        .and_then(|raw| raw.parse::<u32>().ok())
+        .unwrap_or(0)
+}
+
+fn exec_error_reason(response: &str) -> &str {
+    response
+        .strip_prefix("err exec ")
+        .unwrap_or("rejected")
+        .trim()
 }
 
 fn event_map(report: &protocol::ShimReport) -> BTreeMap<String, Vec<u32>> {
@@ -1314,13 +1334,7 @@ impl Adapter {
             report.counts.get("env_rejected").copied().unwrap_or(0)
         ));
         if deferred > 0 {
-            let reasons = report
-                .counts
-                .iter()
-                .filter(|(key, _)| key.starts_with("event_deferred_"))
-                .map(|(key, count)| format!("{}:{count}", &key["event_deferred_".len()..]))
-                .collect::<Vec<_>>()
-                .join(",");
+            let reasons = count_reasons(&report.counts, "event_deferred_");
             self.logger.log(&format!(
                 "event event_deferred total={deferred} reasons={}",
                 bounded_utf8(&reasons, 320)
@@ -1332,13 +1346,7 @@ impl Adapter {
             .copied()
             .unwrap_or(0);
         if unsupported > 0 {
-            let reasons = report
-                .counts
-                .iter()
-                .filter(|(key, _)| key.starts_with("window_rule_unsupported_"))
-                .map(|(key, count)| format!("{}:{count}", &key["window_rule_unsupported_".len()..]))
-                .collect::<Vec<_>>()
-                .join(",");
+            let reasons = count_reasons(&report.counts, "window_rule_unsupported_");
             let bounded = bounded_utf8(&reasons, 640);
             self.logger.log(&format!(
                 "event rule_unsupported total={unsupported} reasons={bounded}"
@@ -1683,14 +1691,8 @@ impl Adapter {
             self.eval_respond("err runtime_unavailable");
             return;
         };
-        let result = runtime
-            .write_line(&format!("state {state_line}"))
-            .and_then(|_| {
-                runtime.write_line(&format!(
-                    "invoke {seq} workspace_mode {workspace} {mode_token}"
-                ))
-            });
-        if let Err(error) = result {
+        let call = format!("invoke {seq} workspace_mode {workspace} {mode_token}");
+        if let Err(error) = write_state_call(runtime, &call, &state_line) {
             self.logger.log(&format!(
                 "event workspace_mode result=rejected reason=runtime_ended detail={}",
                 runtime_reason(&error)
@@ -1842,10 +1844,8 @@ impl Adapter {
         let Some(runtime) = self.runtime.as_mut() else {
             return;
         };
-        let result = runtime
-            .write_line(&format!("state {state_line}"))
-            .and_then(|_| runtime.write_line(&format!("call {callback_id}")));
-        if result.is_err() {
+        let call = format!("call {callback_id}");
+        if write_state_call(runtime, &call, &state_line).is_err() {
             self.logger.log(&format!(
                 "event callback_dropped reason=write id={callback_id}"
             ));
@@ -1867,10 +1867,8 @@ impl Adapter {
         }
         let state_line = self.refresh_state();
         let timeout = self.opts.callback_timeout;
-        let result = runtime
-            .write_line(&format!("state {state_line}"))
-            .and_then(|_| runtime.write_line(&format!("call {callback_id}")));
-        if result.is_err() {
+        let call = format!("call {callback_id}");
+        if write_state_call(runtime, &call, &state_line).is_err() {
             self.logger.log(&format!(
                 "event callback_dropped reason=write id={callback_id}"
             ));
@@ -1913,15 +1911,11 @@ impl Adapter {
             self.drop_locked_callback(pending.callback_id);
             return true;
         }
-        let result = runtime
-            .write_line(&format!("state {state_line}"))
-            .and_then(|_| {
-                runtime.write_line(&format!(
-                    "call {} {} {}",
-                    pending.event, pending.callback_id, pending.payload
-                ))
-            });
-        if result.is_err() {
+        let call = format!(
+            "call {} {} {}",
+            pending.event, pending.callback_id, pending.payload
+        );
+        if write_state_call(runtime, &call, &state_line).is_err() {
             self.logger.log(&format!(
                 "event callback_dropped reason=write id={}",
                 pending.callback_id
@@ -2587,10 +2581,8 @@ impl Adapter {
                             runtime.timers.remove(&id);
                         }
                         let state_line = self.refresh_state();
-                        let result = runtime
-                            .write_line(&format!("state {state_line}"))
-                            .and_then(|_| runtime.write_line(&format!("call {id}")));
-                        if result.is_err() {
+                        let call = format!("call {id}");
+                        if write_state_call(&mut runtime, &call, &state_line).is_err() {
                             self.logger
                                 .log(&format!("event callback_dropped reason=write id={id}"));
                             kill_reason = Some("write");
@@ -2691,7 +2683,7 @@ impl Adapter {
         command: &str,
         startup: Option<u32>,
     ) -> Result<String, &'static str> {
-        let mut request = format!("session-exec {}", hex_encode(command.as_bytes()));
+        let mut request = format!("session-exec {}", state::hex_bytes(command.as_bytes()));
         if let Some(index) = startup {
             request.push_str(&format!(" startup {index}"));
         }
@@ -2708,7 +2700,7 @@ impl Adapter {
         let hex = if value.is_empty() {
             "-".to_string()
         } else {
-            hex_encode(value.as_bytes())
+            state::hex_bytes(value.as_bytes())
         };
         let request = format!("session-env {name} {hex} runtime");
         match ctl::ctl_request_bounded(&self.opts.runtime_dir, &request, ACTION_CTL_TIMEOUT) {
@@ -2743,21 +2735,14 @@ impl Adapter {
                 ActionClass::Accepted
             }
             Ok(response) if response.starts_with("ok exec pid=") => {
-                let pid = response
-                    .strip_prefix("ok exec pid=")
-                    .and_then(|rest| rest.split_whitespace().next())
-                    .and_then(|raw| raw.parse::<u32>().ok())
-                    .unwrap_or(0);
+                let pid = exec_response_pid(&response);
                 self.logger.log(&format!(
                     "event exec_cmd result=spawned pid={pid} bytes={bytes} source={source}"
                 ));
                 ActionClass::Accepted
             }
             Ok(response) => {
-                let reason = response
-                    .strip_prefix("err exec ")
-                    .unwrap_or("rejected")
-                    .trim();
+                let reason = exec_error_reason(&response);
                 let class = match reason {
                     "full" => {
                         self.logger.log(&format!(
@@ -2831,21 +2816,14 @@ impl Adapter {
         let bytes = exec.len();
         match self.session_exec_request(&exec, None) {
             Ok(response) if response.starts_with("ok exec pid=") => {
-                let pid = response
-                    .strip_prefix("ok exec pid=")
-                    .and_then(|rest| rest.split_whitespace().next())
-                    .and_then(|raw| raw.parse::<u32>().ok())
-                    .unwrap_or(0);
+                let pid = exec_response_pid(&response);
                 self.logger.log(&format!(
                     "event dispatch alias={} result=spawned pid={pid} bytes={bytes} source=alias",
                     log_escape(alias)
                 ));
             }
             Ok(response) => {
-                let reason = response
-                    .strip_prefix("err exec ")
-                    .unwrap_or("rejected")
-                    .trim();
+                let reason = exec_error_reason(&response);
                 match reason {
                     "full" => self.logger.log(&format!(
                         "event dispatch alias={} result=full bytes={bytes} source=alias",
@@ -2878,6 +2856,42 @@ impl Adapter {
         }
     }
 
+    fn install_response_malformed(&mut self, error: &str) -> ReplyDisposition {
+        self.logger.log(&format!(
+            "event install_response_malformed reason={}",
+            log_escape(error)
+        ));
+        ReplyDisposition::Inconsistent
+    }
+
+    fn log_ack_outcome(
+        &mut self,
+        token: u64,
+        expected_token: u64,
+        outcome: AckOutcome,
+    ) -> ReplyDisposition {
+        match outcome {
+            AckOutcome::Duplicate => {
+                self.logger
+                    .log(&format!("event install_response_duplicate token={token}"));
+                ReplyDisposition::Ignored
+            }
+            AckOutcome::Stale => {
+                self.logger.log(&format!(
+                    "event install_response_stale token={token} expected={expected_token}"
+                ));
+                ReplyDisposition::Ignored
+            }
+            AckOutcome::Inconsistent => {
+                self.logger.log(&format!(
+                    "event install_response_inconsistent token={token} expected={expected_token}"
+                ));
+                ReplyDisposition::Inconsistent
+            }
+            _ => ReplyDisposition::Ignored,
+        }
+    }
+
     fn apply_install_reply(
         &mut self,
         line: &str,
@@ -2896,26 +2910,9 @@ impl Adapter {
                         ));
                         ReplyDisposition::Rejected(reason)
                     }
-                    AckOutcome::Duplicate => {
-                        self.logger
-                            .log(&format!("event install_response_duplicate token={token}"));
-                        ReplyDisposition::Ignored
-                    }
-                    AckOutcome::Stale => {
-                        self.logger.log(&format!(
-                            "event install_response_stale token={token} expected={expected_token}"
-                        ));
-                        ReplyDisposition::Ignored
-                    }
-                    _ => ReplyDisposition::Ignored,
+                    outcome => self.log_ack_outcome(token, expected_token, outcome),
                 },
-                Err(e) => {
-                    self.logger.log(&format!(
-                        "event install_response_malformed reason={}",
-                        log_escape(&e)
-                    ));
-                    ReplyDisposition::Inconsistent
-                }
+                Err(e) => self.install_response_malformed(&e),
             };
         }
         if !trimmed.starts_with("ok install ") {
@@ -2946,36 +2943,9 @@ impl Adapter {
                     }
                     ReplyDisposition::Committed(response)
                 }
-                AckOutcome::Duplicate => {
-                    self.logger.log(&format!(
-                        "event install_response_duplicate token={}",
-                        response.token
-                    ));
-                    ReplyDisposition::Ignored
-                }
-                AckOutcome::Stale => {
-                    self.logger.log(&format!(
-                        "event install_response_stale token={} expected={expected_token}",
-                        response.token
-                    ));
-                    ReplyDisposition::Ignored
-                }
-                AckOutcome::Inconsistent => {
-                    self.logger.log(&format!(
-                        "event install_response_inconsistent token={} expected={expected_token}",
-                        response.token
-                    ));
-                    ReplyDisposition::Inconsistent
-                }
-                _ => ReplyDisposition::Ignored,
+                outcome => self.log_ack_outcome(response.token, expected_token, outcome),
             },
-            Err(e) => {
-                self.logger.log(&format!(
-                    "event install_response_malformed reason={}",
-                    log_escape(&e)
-                ));
-                ReplyDisposition::Inconsistent
-            }
+            Err(e) => self.install_response_malformed(&e),
         }
     }
 

@@ -20169,3 +20169,26 @@ no host devices, no Python). Artifacts are fresh under `lab/artifacts/`.
   batched `--batch "... ; devices ; binds"` remains Missing. Adapter Rust SLOC
   is 13,449/13,450 (1 line headroom); further adapter work requires measured
   consolidation first.
+
+## D274 — Legacy pixel resize/move dispatch fallbacks and closed mixed query batch
+
+- **Validation actually run.** Subagent change independently reviewed and
+  re-verified: `./lab/run fmt` exit 0; lab shell focused targets
+  `pikes-compat-hypr` 40/0, `pikes-compat-lua` 4/0, `hypr_ipc_adapter` 39/0,
+  `compat_lua_adapter` 93/0, `omarchy_commands` 13/0, `working_day_court`
+  6/0/1 ignored and `sh /pikes/lab/ipc_consumer_audit.sh`: `rows=107
+  citations=188 content_matches=107 citation_matches=188 evidence_symbols=46
+  uncovered_dynamic=0 uncovered_companion=0 pinned_quickshell=0.3.2
+  verdict=PASS`; full `./lab/run test` PASS (`test-1798813607`, 67 s,
+  peak 537,583,616 B, oom_kill 0) 1,048/0/61; `./lab/run budget` PASS:
+  authority 52,266/52,400 (unchanged), adapter Rust 13,416/13,450 (was
+  13,449, consolidated to 13,328 before features), lua shim 2,201/2,250,
+  renderer 2,397/2,400, deployment 72,584/72,800, `budget_verdict=PASS`
+  (`budget-1793813677`); targeted clippy clean.
+- **Non-claims.** No differential/oracle or comparison run; Q67/Q68/Q70/Q71/Q83
+  are Implemented, not Verified parity. Q71 maps legacy `moveactive` as
+  absolute per the paired pinned Lua primary and script target coordinates;
+  Hyprland legacy relative-motion semantics are not claimed. Non-exact
+  `resizewindowpixel`/`movewindowpixel` forms and arbitrary batch query names
+  remain rejected. Inventory 70 Implemented / 16 Partial / 21 Missing, 0
+  Verified parity. Working-day `window_pop_legacy_fallback` remains SKIP.

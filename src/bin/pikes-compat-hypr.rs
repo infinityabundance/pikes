@@ -38,6 +38,7 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use ctl::next_value;
 use hypr::{classify_request, Request, Snapshot};
 use rustix::event::{poll, PollFd, PollFlags, Timespec};
 use rustix::net::listen;
@@ -100,13 +101,6 @@ fn usage() -> ! {
         "usage: pikes-compat-hypr --runtime-dir DIR --signature SIG [--interval-ms N] [--log PATH]"
     );
     std::process::exit(2);
-}
-
-fn next_value(args: &[String], i: &mut usize, flag: &str) -> Result<String, String> {
-    *i += 1;
-    args.get(*i)
-        .cloned()
-        .ok_or_else(|| format!("missing value for {flag}"))
 }
 
 fn validate_signature(signature: &str) -> Result<(), String> {
@@ -332,6 +326,29 @@ fn bound_socket_send_buffer(stream: &UnixStream) {
     let _ = set_socket_send_buffer_size(stream, SOCKET_SEND_BUFFER_BYTES);
 }
 
+fn write_budget(
+    stream: &mut UnixStream,
+    data: &[u8],
+    offset: &mut usize,
+    budget: usize,
+) -> Result<usize, ()> {
+    let mut written = 0usize;
+    while *offset < data.len() && written < budget {
+        let take = (budget - written).min(data.len() - *offset);
+        match stream.write(&data[*offset..*offset + take]) {
+            Ok(0) => return Err(()),
+            Ok(n) => {
+                *offset += n;
+                written += n;
+            }
+            Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+            Err(err) if err.kind() == ErrorKind::WouldBlock => break,
+            Err(_) => return Err(()),
+        }
+    }
+    Ok(written)
+}
+
 /// Check whether a nonblocking request socket still has readable bytes. This
 /// distinguishes a request that exhausted the per-iteration read budget from
 /// a socket drained to EAGAIN (the Hyprland request boundary).
@@ -531,19 +548,21 @@ fn binds_response(runtime_dir: &Path, logger: &mut Logger, json: bool) -> String
     }
 }
 
+fn devices_text(snapshot: &Snapshot, plain: bool) -> String {
+    let (layout, variant) = (
+        snapshot.keymap_layout.as_deref(),
+        snapshot.keymap_variant.as_deref(),
+    );
+    if plain {
+        hyprctl::devices_plain(layout, variant)
+    } else {
+        hyprctl::devices_json(layout, variant)
+    }
+}
+
 fn devices_response(runtime_dir: &Path, logger: &mut Logger, plain: bool) -> String {
     match fetch_snapshot(runtime_dir) {
-        Ok(live) => {
-            let (layout, variant) = (
-                live.keymap_layout.as_deref(),
-                live.keymap_variant.as_deref(),
-            );
-            if plain {
-                hyprctl::devices_plain(layout, variant)
-            } else {
-                hyprctl::devices_json(layout, variant)
-            }
-        }
+        Ok(live) => devices_text(&live, plain),
         Err(_) => {
             logger.log("event devices_unavailable");
             "err devices unavailable".to_string()
@@ -1035,40 +1054,19 @@ fn service_request_writes(
         }
         let mut dead = false;
         if revents.contains(PollFlags::OUT) {
-            let mut written = 0usize;
             let RequestClient {
                 stream,
                 response,
                 write_offset,
                 ..
             } = &mut clients[index];
-            loop {
-                if written >= MAX_REQUEST_WRITE_BYTES_PER_ITERATION {
-                    break;
-                }
-                if *write_offset >= response.len() {
-                    break;
-                }
-                let remaining = response.len() - *write_offset;
-                let budget = (MAX_REQUEST_WRITE_BYTES_PER_ITERATION - written).min(remaining);
-                let end = *write_offset + budget;
-                match stream.write(&response[*write_offset..end]) {
-                    Ok(0) => {
-                        dead = true;
-                        break;
-                    }
-                    Ok(n) => {
-                        *write_offset += n;
-                        written += n;
-                    }
-                    Err(err) if err.kind() == ErrorKind::Interrupted => continue,
-                    Err(err) if err.kind() == ErrorKind::WouldBlock => break,
-                    Err(_) => {
-                        dead = true;
-                        break;
-                    }
-                }
-            }
+            dead = write_budget(
+                stream,
+                response,
+                write_offset,
+                MAX_REQUEST_WRITE_BYTES_PER_ITERATION,
+            )
+            .is_err();
         }
         if dead {
             remove_request_client(clients, index, holds);
@@ -1197,22 +1195,10 @@ impl EventClient {
     }
 
     fn flush(&mut self, budget: usize, now: Instant) -> bool {
-        let mut written = 0usize;
-        while self.offset < self.queue.len() && written < budget {
-            let remaining = self.queue.len() - self.offset;
-            let take = (budget - written).min(remaining);
-            let end = self.offset + take;
-            match self.stream.write(&self.queue[self.offset..end]) {
-                Ok(0) => return false,
-                Ok(n) => {
-                    self.offset += n;
-                    written += n;
-                    self.last_progress = now;
-                }
-                Err(err) if err.kind() == ErrorKind::Interrupted => continue,
-                Err(err) if err.kind() == ErrorKind::WouldBlock => break,
-                Err(_) => return false,
-            }
+        match write_budget(&mut self.stream, &self.queue, &mut self.offset, budget) {
+            Ok(written) if written > 0 => self.last_progress = now,
+            Ok(_) => {}
+            Err(()) => return false,
         }
         if self.offset >= self.queue.len() {
             self.queue.clear();
@@ -1512,6 +1498,21 @@ fn shim_dir(path: &Path) -> Result<(), &'static str> {
     }
 }
 
+fn inspect_socket(path: &Path, require_socket: bool) -> Result<(), &'static str> {
+    match fs::symlink_metadata(path) {
+        Ok(meta)
+            if meta.file_type().is_symlink()
+                || meta.is_dir()
+                || (require_socket && !meta.file_type().is_socket()) =>
+        {
+            Err("socket_path_collision")
+        }
+        Ok(_) => Ok(()),
+        Err(err) if err.kind() == ErrorKind::NotFound => Err("socket_unavailable"),
+        Err(_) => Err("socket_path_inspect_failed"),
+    }
+}
+
 fn shim_discover_instance(xdg: &Path) -> Result<String, &'static str> {
     let hypr_dir = xdg.join("hypr");
     shim_dir(&hypr_dir)?;
@@ -1580,14 +1581,7 @@ fn shim_socket_path(instance: Option<&str>, discover: bool) -> Result<PathBuf, &
     let signature_dir = hypr_dir.join(&signature);
     shim_dir(&signature_dir)?;
     let socket = signature_dir.join(".socket.sock");
-    match fs::symlink_metadata(&socket) {
-        Ok(meta) if meta.file_type().is_symlink() || meta.is_dir() => {
-            return Err("socket_path_collision")
-        }
-        Ok(_) => {}
-        Err(err) if err.kind() == ErrorKind::NotFound => return Err("socket_unavailable"),
-        Err(_) => return Err("socket_path_inspect_failed"),
-    }
+    inspect_socket(&socket, false)?;
     Ok(socket)
 }
 
@@ -1648,16 +1642,7 @@ fn shim_eval_socket_path() -> Result<PathBuf, &'static str> {
     let xdg = xdg_runtime_dir()?;
     shim_dir(&xdg)?;
     let socket = xdg.join(EVAL_SOCKET_NAME);
-    match fs::symlink_metadata(&socket) {
-        Ok(meta)
-            if meta.file_type().is_symlink() || meta.is_dir() || !meta.file_type().is_socket() =>
-        {
-            return Err("socket_path_collision");
-        }
-        Ok(_) => {}
-        Err(err) if err.kind() == ErrorKind::NotFound => return Err("socket_unavailable"),
-        Err(_) => return Err("socket_path_inspect_failed"),
-    }
+    inspect_socket(&socket, true)?;
     Ok(socket)
 }
 
@@ -1739,15 +1724,7 @@ fn shim_devices(instance: Option<&str>, plain: bool) -> Result<String, String> {
         }
     } else {
         let snapshot = shim_authority_snapshot()?;
-        let (layout, variant) = (
-            snapshot.keymap_layout.as_deref(),
-            snapshot.keymap_variant.as_deref(),
-        );
-        Ok(if plain {
-            hyprctl::devices_plain(layout, variant)
-        } else {
-            hyprctl::devices_json(layout, variant)
-        })
+        Ok(devices_text(&snapshot, plain))
     }
 }
 
@@ -1844,6 +1821,22 @@ fn execute_shim(command: hyprctl::Command, instance: Option<&str>) -> Result<Str
                 }
             }
             Ok(lines.join("\n"))
+        }
+        hyprctl::Command::BatchMixed(chunks) => {
+            let mut responses = Vec::with_capacity(chunks.len());
+            let mut total = 0usize;
+            for chunk in chunks {
+                let response = execute_shim(chunk, instance)?;
+                let separator = if responses.is_empty() { 0 } else { 2 };
+                total = total
+                    .saturating_add(response.len())
+                    .saturating_add(separator);
+                if total > hyprctl::MAX_BATCH_RESPONSE_BYTES {
+                    return Err("batch response too large".to_string());
+                }
+                responses.push(response);
+            }
+            Ok(hyprctl::batch_json(&responses))
         }
         hyprctl::Command::GetProp { window, prop } => {
             let path = resolve(false)?;

@@ -1541,7 +1541,9 @@ fn hypr_ipc_dispatch_fullscreen_state_resize_and_focused_defaults() {
         "hl.dsp.window.fullscreen_state({ internal = 0, client = 3 })".to_string(),
         "fullscreenstate 1 2".to_string(),
         "fullscreenstate 0 3".to_string(),
-        "resizeactive 10 0".to_string(),
+        "resizeactive 0 0".to_string(),
+        "resizewindowpixel exact 0 10,address:0x1a".to_string(),
+        "moveactive 10".to_string(),
     ] {
         let response = adapter.dispatch(&expression);
         assert!(
@@ -6208,5 +6210,323 @@ fn binds_query_reports_metadata_and_shim_forwards_plain_and_json() {
         "fresh binds: {fresh:?}"
     );
     assert!(!fresh.contains("RETURN"));
+    sess.quit();
+}
+
+#[test]
+fn hypr_ipc_legacy_pixel_resize_move_and_shim_dispatch() {
+    let mut sess = SessionProc::launch_wm(1000, 3000, None);
+    sess.wait_epoch_running(1, T);
+    let xdg = create_private_xdg(&sess);
+    let signature = format!("hypr-legacy-pixel-{}", std::process::id());
+    let adapter = AdapterProc::spawn(&sess, &xdg, &signature);
+    let link = create_hyprctl_symlink(&xdg);
+    let work = create_shim_workdir(&xdg);
+    let mut alpha = WmFixtureClient::connect(&sess.socket_path, true).expect("connect alpha");
+    alpha.set_title("alpha-title");
+    alpha.set_app_id("pikes.alpha");
+    alpha
+        .commit_solid(COL_A, 320, 240, T)
+        .expect("commit alpha");
+    let (_, wins) = wait_authority(
+        &sess,
+        |_, windows| windows.len() == 1 && windows[0].visible,
+        "alpha mapped",
+    );
+    let key_a = wins[0].key.clone();
+    let id_a = wins[0].id;
+    let mut beta = WmFixtureClient::connect(&sess.socket_path, true).expect("connect beta");
+    beta.set_title("beta-title");
+    beta.set_app_id("pikes.beta");
+    beta.commit_solid(COL_B, 320, 240, T).expect("commit beta");
+    let (_, wins) = wait_authority(
+        &sess,
+        |_, windows| windows.len() == 2 && windows.iter().all(|window| window.visible),
+        "two mapped windows",
+    );
+    let (id_b, key_b) = wins
+        .iter()
+        .find(|window| window.id != id_a)
+        .map(|window| (window.id, window.key.clone()))
+        .expect("beta window");
+    let addr_a = format!("0x{id_a:x}");
+    let addr_b = format!("0x{id_b:x}");
+    let geom = |key: &str| -> Option<(i32, i32, u32, u32)> {
+        parse_wm_layout(&sess.status()).ok().and_then(|layout| {
+            layout
+                .iter()
+                .find(|entry| entry.key() == key)
+                .map(|entry| (entry.x, entry.y, entry.tile_w, entry.tile_h))
+        })
+    };
+    // Relative legacy resize maps to the focused tiled resize path.
+    let beta_before = geom(&key_b).expect("beta geometry");
+    assert_eq!(
+        adapter.dispatch(&format!("resizeactive -40 0 address:{addr_b}")),
+        "ok"
+    );
+    wait_layout(&sess, |layout| {
+        layout
+            .iter()
+            .any(|entry| entry.key() == key_b && entry.tile_w != beta_before.2)
+    });
+    assert_eq!(
+        adapter.dispatch(&format!(
+            "hl.dsp.window.float({{ window = \"address:{addr_a}\", action = \"on\" }})"
+        )),
+        "ok"
+    );
+    wait_authority(
+        &sess,
+        |_, windows| {
+            windows
+                .iter()
+                .any(|window| window.id == id_a && window.floating)
+        },
+        "alpha floating",
+    );
+
+    assert_eq!(
+        adapter.dispatch(&format!("resizewindowpixel exact 200 120,address:{addr_a}")),
+        "ok"
+    );
+    wait_layout(&sess, |layout| {
+        layout
+            .iter()
+            .any(|entry| entry.key() == key_a && entry.tile_w == 200 && entry.tile_h == 120)
+    });
+    assert_eq!(
+        adapter.dispatch(&format!("movewindowpixel exact 40 50,address:{addr_a}")),
+        "ok"
+    );
+    wait_layout(&sess, |layout| {
+        layout.iter().any(|entry| {
+            entry.key() == key_a
+                && (entry.x, entry.y, entry.tile_w, entry.tile_h) == (40, 50, 200, 120)
+        })
+    });
+    assert_eq!(
+        adapter.dispatch(&format!("resizeactive exact 180 100 address:{addr_a}")),
+        "ok"
+    );
+    wait_layout(&sess, |layout| {
+        layout.iter().any(|entry| {
+            entry.key() == key_a
+                && (entry.x, entry.y, entry.tile_w, entry.tile_h) == (40, 50, 180, 100)
+        })
+    });
+    assert_eq!(
+        adapter.dispatch(&format!("moveactive 30 35 address:{addr_a}")),
+        "ok"
+    );
+    wait_layout(&sess, |layout| {
+        layout.iter().any(|entry| {
+            entry.key() == key_a
+                && (entry.x, entry.y, entry.tile_w, entry.tile_h) == (30, 35, 180, 100)
+        })
+    });
+    assert_eq!(
+        adapter.dispatch(&format!(
+            "hl.dsp.focus({{ window = \"address:{addr_a}\" }})"
+        )),
+        "ok"
+    );
+    wait_authority(
+        &sess,
+        |map, wins| {
+            wins.iter()
+                .any(|window| window.id == id_a && window.visible)
+                && focused_id(map, wins) == Some(id_a)
+        },
+        "alpha focused",
+    );
+    assert_eq!(adapter.dispatch("moveactive 20 25"), "ok");
+    wait_layout(&sess, |layout| {
+        layout.iter().any(|entry| {
+            entry.key() == key_a
+                && (entry.x, entry.y, entry.tile_w, entry.tile_h) == (20, 25, 180, 100)
+        })
+    });
+    assert_eq!(adapter.dispatch("resizeactive exact 160 90"), "ok");
+    wait_layout(&sess, |layout| {
+        layout.iter().any(|entry| {
+            entry.key() == key_a
+                && (entry.x, entry.y, entry.tile_w, entry.tile_h) == (20, 25, 160, 90)
+        })
+    });
+
+    // Focus a tiled window for tiled exact errors and the focused guard.
+    assert_eq!(
+        adapter.dispatch(&format!(
+            "hl.dsp.focus({{ window = \"address:{addr_b}\" }})"
+        )),
+        "ok"
+    );
+    wait_authority(
+        &sess,
+        |map, wins| focused_id(map, wins) == Some(id_b),
+        "beta focused",
+    );
+    let alpha_before = geom(&key_a).expect("alpha geometry");
+    assert_eq!(
+        adapter.dispatch(&format!("resizeactive 40 0 address:{addr_a}")),
+        "err window not focused"
+    );
+    assert_eq!(geom(&key_a), Some(alpha_before));
+    let baseline = sess.ctl("omarchy-state");
+    let baseline_layout = sess.status()["wm_layout"].clone();
+    for expression in [
+        format!("resizewindowpixel exact 200 120,address:{addr_b}"),
+        format!("resizeactive exact 200 120 address:{addr_b}"),
+        format!("movewindowpixel exact 10 10,address:{addr_b}"),
+        format!("moveactive 10 10 address:{addr_b}"),
+    ] {
+        assert_eq!(adapter.dispatch(&expression), "err window not floating");
+    }
+    for expression in [
+        format!("resizewindowpixel 200 120,address:{addr_a}"),
+        format!("movewindowpixel exact 10 10,address:{addr_a} extra"),
+        "resizeactive 0 0".to_string(),
+        "moveactive 10 20 extra extra".to_string(),
+    ] {
+        let response = adapter.dispatch(&expression);
+        assert!(
+            response != "ok" && !response.starts_with("ok"),
+            "dispatch {expression:?} must be rejected: {response:?}"
+        );
+        assert!(response.len() <= 160 && !response.contains('\n'));
+    }
+    assert_eq!(sess.ctl("omarchy-state"), baseline);
+    assert_eq!(sess.status()["wm_layout"], baseline_layout);
+
+    // Multi-argument hyprctl dispatch joins tokens like stock hyprctl and
+    // reaches the exact legacy closed forms.
+    let exact_resize = format!("exact 150 80,address:{addr_a}");
+    let (ok, stdout, stderr) = run_shim(
+        &link,
+        &work,
+        &["dispatch", "resizewindowpixel", exact_resize.as_str()],
+        Some(&xdg),
+        Some(&signature),
+    );
+    assert!(
+        ok && stdout == "ok\n" && stderr.is_empty(),
+        "shim {stdout:?} {stderr:?}"
+    );
+    wait_layout(&sess, |layout| {
+        layout
+            .iter()
+            .any(|entry| entry.key() == key_a && entry.tile_w == 150 && entry.tile_h == 80)
+    });
+    let exact_move = format!("exact 35 45,address:{addr_a}");
+    let (ok, stdout, stderr) = run_shim(
+        &link,
+        &work,
+        &["dispatch", "movewindowpixel", exact_move.as_str()],
+        Some(&xdg),
+        Some(&signature),
+    );
+    assert!(
+        ok && stdout == "ok\n" && stderr.is_empty(),
+        "shim {stdout:?} {stderr:?}"
+    );
+    wait_layout(&sess, |layout| {
+        layout.iter().any(|entry| {
+            entry.key() == key_a
+                && (entry.x, entry.y, entry.tile_w, entry.tile_h) == (35, 45, 150, 80)
+        })
+    });
+    let addr_a_arg = format!("address:{addr_a}");
+    let (ok, stdout, stderr) = run_shim(
+        &link,
+        &work,
+        &[
+            "dispatch",
+            "resizeactive",
+            "exact",
+            "140",
+            "75",
+            addr_a_arg.as_str(),
+        ],
+        Some(&xdg),
+        Some(&signature),
+    );
+    assert!(
+        ok && stdout == "ok\n" && stderr.is_empty(),
+        "shim {stdout:?} {stderr:?}"
+    );
+    wait_layout(&sess, |layout| {
+        layout.iter().any(|entry| {
+            entry.key() == key_a
+                && (entry.x, entry.y, entry.tile_w, entry.tile_h) == (35, 45, 140, 75)
+        })
+    });
+    let (ok, stdout, stderr) = run_shim(
+        &link,
+        &work,
+        &["dispatch", "moveactive", "15", "22", addr_a_arg.as_str()],
+        Some(&xdg),
+        Some(&signature),
+    );
+    assert!(
+        ok && stdout == "ok\n" && stderr.is_empty(),
+        "shim {stdout:?} {stderr:?}"
+    );
+    wait_layout(&sess, |layout| {
+        layout.iter().any(|entry| {
+            entry.key() == key_a
+                && (entry.x, entry.y, entry.tile_w, entry.tile_h) == (15, 22, 140, 75)
+        })
+    });
+    let bad = format!("exact 0 80,address:{addr_a}");
+    let stderr = assert_shim_rejected(
+        &link,
+        &work,
+        &["dispatch", "resizewindowpixel", bad.as_str()],
+        Some(&xdg),
+        Some(&signature),
+        "legacy pixel dispatch rejected",
+    );
+    assert!(stderr.contains("dispatch rejected"), "stderr={stderr:?}");
+    sess.quit();
+}
+
+#[test]
+fn hyprctl_batch_mixed_query_reports_options_devices_and_binds() {
+    let mut sess = SessionProc::launch_wm(1000, 3000, None);
+    sess.wait_epoch_running(1, T);
+    let xdg = create_private_xdg(&sess);
+    let signature = format!("hypr-batch-query-{}", std::process::id());
+    let adapter = AdapterProc::spawn(&sess, &xdg, &signature);
+    let link = create_hyprctl_symlink(&xdg);
+    let work = create_shim_workdir(&xdg);
+    let mut script = ScriptActionAdapter::connect(&sess);
+    script.send_line("install 1 2");
+    script.send_line("rec 64 28 alias c1-0 - 52455455524e 5465726d696e616c");
+    script.send_line("rec 64 105 native focus_left - 4c454654 466f637573206c656674");
+    script.send_line("end 1");
+    let reply = script.recv();
+    assert!(
+        reply.starts_with("ok install token=1 gen=1 records=2 native=1 aliases=1 defaults=0"),
+        "install reply: {reply:?}"
+    );
+    let spec = "j/getoption input:kb_layout ; j/getoption input:kb_variant ; devices ; binds";
+    let (ok, stdout, stderr) = run_shim(
+        &link,
+        &work,
+        &["--batch", spec],
+        Some(&xdg),
+        Some(&signature),
+    );
+    assert!(ok, "mixed query batch failed: {stderr:?}");
+    assert!(stderr.is_empty(), "mixed query batch stderr={stderr:?}");
+    let layout = "{\"option\":\"input:kb_layout\",\"int\":0,\"str\":\"us\"}";
+    let variant = "{\"option\":\"input:kb_variant\",\"int\":0,\"str\":\"\"}";
+    let devices = adapter.request("devices", false);
+    let binds = adapter.request("binds", false);
+    assert!(!devices.is_empty() && binds.contains("\tdescription: Terminal\n"));
+    let expected = format!("{layout}\n\n{variant}\n\n{devices}\n\n{binds}");
+    assert_eq!(stdout, expected);
+    assert!(stdout.contains("active keymap: English (US)"));
     sess.quit();
 }

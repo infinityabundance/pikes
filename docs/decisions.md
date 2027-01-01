@@ -21476,3 +21476,50 @@ Omarchy edit, no diagnose schema change (`field_count=76`), no minification.
   command text or bumps state generation, plain/JSON shape diverges from the
   pinned format strings, truncation is silently accepted, or a stock menu
   consumer cannot recover its configured bind metadata.
+
+## D274 — Legacy pixel resize/move dispatch fallbacks and closed mixed query batch
+
+- **Decision.** Close the pinned Omarchy fallback dispatchers and keybinding
+  cache batch without authority changes:
+  - `hypr_ipc::parse_dispatch` accepts the exact pinned legacy forms:
+    `resizewindowpixel exact <w> <h>,address:<hex>` -> existing `ResizeFloat`
+    (`omarchy-float-resize`), `movewindowpixel exact <x> <y>,address:<hex>` ->
+    existing `MoveFloat` (`omarchy-float-move`), `resizeactive exact <w> <h>
+    [address]` -> `ResizeFloat`, `resizeactive <dx> <dy> [address]` ->
+    existing `ResizeWindow` (`omarchy-resize-window`, bounded non-zero deltas,
+    authority keeps its focused-window guard), and `moveactive <x> <y>
+    [address]` -> `MoveFloat` absolute matching the paired pinned primary
+    `hl.dsp.window.move({ window, x, y })` and script target coordinates (no
+    relative-delta claim). Unknown/malformed/non-exact/extra/oversized forms
+    reject; omitted addresses use the focused window; explicit unknown windows
+    reject.
+  - `hyprctl` joins multi-word `dispatch` arguments with single spaces like
+    stock `hyprctl` so pinned fallback calls (`hyprctl dispatch resizeactive
+    exact W H address:...`) reach the closed adapter parser instead of failing
+    in CLI arity; `parse_dispatch` remains the closed validation boundary.
+  - `hyprctl --batch` without `-j` accepts a closed mixed set of up to 16
+    chunks (`dispatch <expr>`, `j/getoption <supported option>`, `devices`,
+    `binds`), executes each through the existing shim path and joins responses
+    with blank lines; all-dispatch and `-j --batch` getoption forms are
+    unchanged; each/total output is bounded (512 KiB) and any chunk error fails
+    honestly. Pinned keybindings cache query (Q83) now succeeds instead of
+    falling back to separate queries.
+  - Behavior-preserving adapter consolidation (`state.rs` hex helpers,
+    `protocol.rs` field/callback parsing and alias creation, `hyprctl.rs`
+    canonical option table, `ctl.rs next_value`, duplicated socket/response/
+    logging helpers in both adapter binaries) freed ~121 SLOC before the
+    feature work; no ceilings revised, no authority changes.
+- **Alternatives.** Loosening authority floating/focused guards (rejected);
+  accepting arbitrary legacy dispatcher grammar or arbitrary batch queries
+  (rejected); keeping CLI arity rejection (rejected: it prevented pinned
+  fallback invocations from reaching the closed parser).
+- **Acceptance.** Unit mapping/rejection tables in `hypr_ipc.rs` and
+  `hyprctl.rs`; real adapter/session integration
+  `hypr_ipc_legacy_pixel_resize_move_and_shim_dispatch` and
+  `hyprctl_batch_mixed_query_reports_options_devices_and_binds`;
+  `ipc_consumer_audit.sh` PASS (`rows=107 citations=188 ... verdict=PASS`);
+  full `./lab/run test` 1,048/0/61; budget PASS: authority 52,266/52,400,
+  adapter Rust 13,416/13,450, deployment 72,584/72,800.
+- **Reverse if:** legacy forms accept unverified grammar or bypass authority
+  guards; multi-word dispatch joining broadens accepted dispatch semantics
+  beyond the closed parser; mixed batch accepts arbitrary or unbounded chunks.

@@ -13302,7 +13302,7 @@ fn run_shell_working_day(lines: &mut Vec<String>, lines_static: &mut Vec<String>
         t_pop.elapsed().as_millis()
     ));
     lines.push(
-        "scenario=window_pop_legacy_fallback result=SKIP reason=stock script legacy pin/togglefloating/resizeactive/moveactive/centerwindow/alterzorder/tagwindow fallbacks only run after primary hyprctl --batch failure and are not accepted by the closed shim; primary hl.dsp batch path is proven and locked/malformed failures are closed claim=pikes_only"
+        "scenario=window_pop_legacy_fallback result=SKIP reason=stock script legacy pin/togglefloating/resizeactive/moveactive/centerwindow/alterzorder/tagwindow fallbacks are now accepted by the closed shim/adapter in their pinned closed forms but only run after primary hyprctl --batch failure; this court proves the primary hl.dsp batch path and closed malformed/locked failures while the fallback path itself remains unexercised claim=pikes_only"
             .to_string(),
     );
 

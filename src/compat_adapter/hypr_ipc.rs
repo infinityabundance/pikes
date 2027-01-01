@@ -1524,7 +1524,7 @@ fn window_ref_hex(value: &str) -> Option<&str> {
         .then_some(hex)
 }
 
-fn valid_window_ref_token(value: &str) -> bool {
+pub fn valid_window_ref_token(value: &str) -> bool {
     value.len() <= 80 && window_ref_hex(value).is_some()
 }
 
@@ -1557,6 +1557,29 @@ fn parse_int_token(raw: &str) -> Result<i32, &'static str> {
         return Err(ERR_UNSUPPORTED);
     }
     raw.parse::<i32>().map_err(|_| ERR_UNSUPPORTED)
+}
+
+fn parse_dim_token(raw: &str) -> Result<u32, &'static str> {
+    let value = parse_int_token(raw)?;
+    if value <= 0 || value as u32 > MAX_DIM {
+        return Err(ERR_UNSUPPORTED);
+    }
+    Ok(value as u32)
+}
+
+fn parse_optional_window_token(
+    token: Option<&str>,
+    snapshot: &Snapshot,
+) -> Result<u64, &'static str> {
+    match token {
+        Some(token) => parse_window_ref(token, snapshot),
+        None => focus_window_id(snapshot).ok_or(ERR_UNSUPPORTED),
+    }
+}
+
+fn split_exact_pair(rest: &str) -> Result<(&str, &str), &'static str> {
+    let args = rest.strip_prefix("exact ").ok_or(ERR_UNSUPPORTED)?;
+    args.split_once(',').ok_or(ERR_UNSUPPORTED)
 }
 
 fn expect_int(value: &FieldValue) -> Result<i32, &'static str> {
@@ -1741,6 +1764,74 @@ pub fn parse_dispatch(
         }
         let window = focus_window_id(snapshot).ok_or(ERR_UNSUPPORTED)?;
         return fullscreen_state_action(window, client);
+    }
+    if let Some(rest) = trimmed.strip_prefix("resizewindowpixel ") {
+        let (dims, window) = split_exact_pair(rest)?;
+        let mut tokens = dims.split(' ');
+        let width = parse_dim_token(tokens.next().ok_or(ERR_UNSUPPORTED)?)?;
+        let height = parse_dim_token(tokens.next().ok_or(ERR_UNSUPPORTED)?)?;
+        if tokens.next().is_some() {
+            return Err(ERR_UNSUPPORTED);
+        }
+        return Ok(DispatchAction::ResizeFloat {
+            window: parse_window_ref(window, snapshot)?,
+            width,
+            height,
+        });
+    }
+    if let Some(rest) = trimmed.strip_prefix("movewindowpixel ") {
+        let (coords, window) = split_exact_pair(rest)?;
+        let mut tokens = coords.split(' ');
+        let x = parse_int_token(tokens.next().ok_or(ERR_UNSUPPORTED)?)?;
+        let y = parse_int_token(tokens.next().ok_or(ERR_UNSUPPORTED)?)?;
+        if tokens.next().is_some() || x.unsigned_abs() > MAX_DIM || y.unsigned_abs() > MAX_DIM {
+            return Err(ERR_UNSUPPORTED);
+        }
+        return Ok(DispatchAction::MoveFloat {
+            window: parse_window_ref(window, snapshot)?,
+            x,
+            y,
+        });
+    }
+    if let Some(rest) = trimmed.strip_prefix("resizeactive ") {
+        let tokens: Vec<&str> = rest.split(' ').collect();
+        let (exact, tail) = if tokens.first() == Some(&"exact") {
+            (true, &tokens[1..])
+        } else {
+            (false, &tokens[..])
+        };
+        if !(2..=3).contains(&tail.len()) {
+            return Err(ERR_UNSUPPORTED);
+        }
+        let window = parse_optional_window_token(tail.get(2).copied(), snapshot)?;
+        if exact {
+            return Ok(DispatchAction::ResizeFloat {
+                window,
+                width: parse_dim_token(tail[0])?,
+                height: parse_dim_token(tail[1])?,
+            });
+        }
+        let (x, y) = (parse_int_token(tail[0])?, parse_int_token(tail[1])?);
+        if (x == 0 && y == 0)
+            || x.unsigned_abs() > MAX_REL_STEP as u32
+            || y.unsigned_abs() > MAX_REL_STEP as u32
+        {
+            return Err(ERR_UNSUPPORTED);
+        }
+        return Ok(DispatchAction::ResizeWindow { window, x, y });
+    }
+    if let Some(rest) = trimmed.strip_prefix("moveactive ") {
+        let tokens: Vec<&str> = rest.split(' ').collect();
+        if !(2..=3).contains(&tokens.len()) {
+            return Err(ERR_UNSUPPORTED);
+        }
+        let x = parse_int_token(tokens[0])?;
+        let y = parse_int_token(tokens[1])?;
+        if x.unsigned_abs() > MAX_DIM || y.unsigned_abs() > MAX_DIM {
+            return Err(ERR_UNSUPPORTED);
+        }
+        let window = parse_optional_window_token(tokens.get(2).copied(), snapshot)?;
+        return Ok(DispatchAction::MoveFloat { window, x, y });
     }
     if let Some(rest) = trimmed.strip_prefix("o.workspaces.") {
         let mut parser = ExprParser::new(rest.as_bytes());
@@ -3486,7 +3577,6 @@ mod tests {
             "hl.dsp.window.set_prop({ prop = \"opacity\", value = \"0.5\", window = \"address:0x1a\" })",
             "hl.dsp.window.set_prop({ prop = \"opaque\", value = \"toggle\", window = \"address:0xdeadbeef\" })",
             "hl.dsp.window.set_prop({ prop = \"opaque\", value = \"toggle\" })",
-            "resizeactive 10 0",
             "o.universal_paste()",
             "o.universal_paste extra",
             "o.universal_paste2",
@@ -3498,6 +3588,99 @@ mod tests {
                 "expression must be rejected: {expression:?}"
             );
         }
+    }
+
+    #[test]
+    fn dispatch_legacy_pixel_resize_and_move_forms_map_and_reject() {
+        let mut alpha = win(0x1a, "1:10", 1, "pikes.alpha", "alpha", false, false);
+        alpha.focused = true;
+        let beta = win(0x1b, "1:11", 1, "pikes.beta", "beta", false, false);
+        let snapshot = snap("s1", 1, Some("1:10"), vec![alpha.clone(), beta]);
+        for (expression, expected) in [
+            (
+                "resizewindowpixel exact 200 120,address:0x1a",
+                "omarchy-float-resize 26 200 120",
+            ),
+            (
+                "resizewindowpixel exact 1300 900,address:1b",
+                "omarchy-float-resize 27 1300 900",
+            ),
+            (
+                "movewindowpixel exact 40 50,address:0x1a",
+                "omarchy-float-move 26 40 50",
+            ),
+            (
+                "movewindowpixel exact -10 20,address:1b",
+                "omarchy-float-move 27 -10 20",
+            ),
+            (
+                "resizeactive exact 200 120 address:0x1a",
+                "omarchy-float-resize 26 200 120",
+            ),
+            (
+                "resizeactive exact 200 120",
+                "omarchy-float-resize 26 200 120",
+            ),
+            (
+                "resizeactive 10 0 address:0x1a",
+                "omarchy-resize-window 26 10 0",
+            ),
+            ("resizeactive -10 0", "omarchy-resize-window 26 -10 0"),
+            (
+                "resizeactive 10 0 address:0x1b",
+                "omarchy-resize-window 27 10 0",
+            ),
+            (
+                "moveactive 40 50 address:0x1a",
+                "omarchy-float-move 26 40 50",
+            ),
+            ("moveactive -10 20", "omarchy-float-move 26 -10 20"),
+            ("moveactive 40 50 address:1b", "omarchy-float-move 27 40 50"),
+        ] {
+            let action = parse_dispatch(expression, &snapshot)
+                .unwrap_or_else(|err| panic!("{expression:?} rejected: {err}"));
+            assert_eq!(action.authority_line().as_deref(), Some(expected));
+        }
+        let rejected = [
+            "resizewindowpixel 200 120,address:0x1a",
+            "resizewindowpixel exact 0 120,address:0x1a",
+            "resizewindowpixel exact -1 120,address:0x1a",
+            "resizewindowpixel exact 16385 120,address:0x1a",
+            "resizewindowpixel exact 200 120,address:0xdeadbeef",
+            "resizewindowpixel exact 200 120,0x1a",
+            "resizewindowpixel exact 200 120 address:0x1a",
+            "resizewindowpixel exact 200 120,address:0x1a extra",
+            "resizewindowpixel exact 200  120,address:0x1a",
+            "movewindowpixel 40 50,address:0x1a",
+            "movewindowpixel exact 16385 0,address:0x1a",
+            "movewindowpixel exact 40 50,address:0xdeadbeef",
+            "movewindowpixel exact 40 50",
+            "movewindowpixel exact 40 50,address:0x1a extra",
+            "resizeactive exact 0 10",
+            "resizeactive exact 10 16385",
+            "resizeactive exact 10",
+            "resizeactive exactly 10 10",
+            "resizeactive 0 0",
+            "resizeactive 1025 0",
+            "resizeactive 0 -1025",
+            "resizeactive 10 10 extra extra",
+            "resizeactive 10 10 address:0xdeadbeef",
+            "moveactive 10",
+            "moveactive 16385 0",
+            "moveactive 10 20 extra extra",
+            "moveactive 10 20 address:0xdeadbeef",
+        ];
+        for expression in rejected {
+            assert!(
+                parse_dispatch(expression, &snapshot).is_err(),
+                "expression must be rejected: {expression:?}"
+            );
+        }
+        let no_focus = snap("s1", 1, None, vec![alpha]);
+        assert!(parse_dispatch("resizeactive 10 0", &no_focus).is_err());
+        assert!(parse_dispatch("resizeactive exact 10 10", &no_focus).is_err());
+        assert!(parse_dispatch("moveactive 10 20", &no_focus).is_err());
+        assert!(parse_dispatch("moveactive 10 20 address:0x1a", &no_focus).is_ok());
     }
 
     #[test]
