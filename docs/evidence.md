@@ -19879,9 +19879,45 @@ no host devices, no Python). Artifacts are fresh under `lab/artifacts/`.
   oom_kill 0): 1,028 passed / 0 failed / 61 ignored; `./lab/run budget` PASS
   (`budget-1798802279`): authority SLOC 52,378/52,400, renderer 2,397/2,400,
   adapter Rust 13,386/13,450, deployment 72,666/72,800, deployment stripped
-  6,429,112/6,650,000 B.
+  6,430,776/6,650,000 B.
 - **Non-claims.** The live comparison deployment was not re-run after this
   change, so no new differential-parity row is claimed; no live special
   workspace oracle query was performed (recorded as a follow-up); monitor
   hardware/availableModes and Wayland protocol interface differences remain
   open.
+
+## D259 — Exhaustive dynamic consumer inventory, per-citation audit and legacy dispatch closure
+
+- **Research actually run (read-only lab fixture inspection).** Enumerated the
+  17 dynamic uncovered call sites from `ipc_consumer_uncovered.tsv`, traced
+  each generic wrapper to its concrete call lines, inspected target-script
+  lines in the pinned `/usr/share/omarchy` fixture, and verified Pikes
+  implementation for each candidate against `src/compat_adapter/hypr_ipc.rs`,
+  `hyprctl.rs`, `src/bin/pikes-compat-hypr.rs` and tests. Verified additional
+  stock consumers: `migrations/*.sh` `hyprctl reload`, `default/input-methods/
+  typing_setup.py` reload, `default/splash/greeter.lua` `hl.dsp.exit()`,
+  `omarchy-hyprland-window-close-all` legacy `dispatch workspace`, and the
+  pinned Lua bind expressions replayed by `omarchy-menu-keybindings`.
+- **Validation actually run.** `lab/ipc_consumer_audit.sh` PASS
+  (`rows=107 citations=188 content_matches=107 citation_matches=188
+  evidence_symbols=46 hyprctl_files=115 dispatch_files=45 dynamic_lines=65
+  companion_lines=21 uncovered_dynamic=0 uncovered_companion=0
+  pinned_quickshell=0.3.2`, gate on by default); `pikes-compat-hypr` 32/0;
+  `hypr_ipc_adapter` 34/0; `working_day_court` 6/0 (1 ignored); full
+  `./lab/run test` PASS (artifact `test-1798803269`, 66 s, peak 542,302,208 B,
+  oom_kill 0) 1,028 passed / 0 failed / 61 ignored; `deploy/validate.sh`
+  PASS=151; `./lab/run budget` PASS: authority 52,378/52,400, renderer
+  2,397/2,400, adapter Rust 13,429/13,450, client presentation 3,166/3,300,
+  deployment 72,709/72,800, deployment stripped 6,430,776/6,650,000 B.
+- **Inventory classification counts.** 107 rows: 52 Implemented / 13 Partial /
+  42 Missing; 0 Verified parity (no differential row claimed). Live comparison
+  deployment was not re-run after these adapter additions.
+- **Recorded findings not implemented here.** Missing event contractions:
+  `monitoradded*`/`monitorremoved*` not emitted for stock monitor-watch;
+  companion runtime file `hypr/<sig>/hyprland.lock` not created. Remaining
+  Missing dispatch families: legacy pixel/relative resize/move, `sendshortcut`,
+  `hl.dsp.send_key_state`, `hl.dsp.dpms`, `hl.dsp.cursor.move`, `hl.device`,
+  plain `--batch` queries, stateful rule `eval`, multiline Lua function
+  dispatch, `layout`, `window.swap`, `cycle_next`, `bring_to_top`, `drag`,
+  field-less mouse `resize()`, `group.*`, `global`, relative workspace/monitor
+  focus, group move fields, `o.workspaces.move_*`, and `binds` (Q19).

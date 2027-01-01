@@ -1492,6 +1492,47 @@ pub fn parse_dispatch(
         let window = parse_window_ref(rest.trim_matches(' '), snapshot)?;
         return Ok(DispatchAction::FocusWindow(window));
     }
+    for (prefix, kind) in [("togglefloating ", 0u8), ("pin ", 1), ("centerwindow ", 2)] {
+        if let Some(rest) = trimmed.strip_prefix(prefix) {
+            let window = parse_window_ref(rest.trim_matches(' '), snapshot)?;
+            return Ok(match kind {
+                0 => DispatchAction::ToggleFloat(window),
+                1 => DispatchAction::PinWindow {
+                    window,
+                    pinned: None,
+                },
+                _ => DispatchAction::CenterFloat(window),
+            });
+        }
+    }
+    if let Some(rest) = trimmed.strip_prefix("alterzorder ") {
+        let (mode, window) = rest.split_once(' ').ok_or(ERR_UNSUPPORTED)?;
+        let top = match mode {
+            "top" => true,
+            "bottom" => false,
+            _ => return Err(ERR_UNSUPPORTED),
+        };
+        return Ok(DispatchAction::AlterZorder {
+            window: parse_window_ref(window.trim_matches(' '), snapshot)?,
+            top,
+        });
+    }
+    if let Some(rest) = trimmed.strip_prefix("tagwindow ") {
+        let (tag, window) = rest.split_once(' ').ok_or(ERR_UNSUPPORTED)?;
+        let add = match tag.as_bytes().first() {
+            Some(b'+') => true,
+            Some(b'-') => false,
+            _ => return Err(ERR_UNSUPPORTED),
+        };
+        if !valid_window_tag(&tag[1..]) {
+            return Err(ERR_UNSUPPORTED);
+        }
+        return Ok(DispatchAction::TagWindow {
+            window: parse_window_ref(window.trim_matches(' '), snapshot)?,
+            tag: tag[1..].to_string(),
+            add,
+        });
+    }
     if let Some(rest) = trimmed.strip_prefix("exec ") {
         return checked_exec_command(rest.trim_matches(' '));
     }
@@ -1554,6 +1595,13 @@ pub fn parse_dispatch(
     parser.skip_spaces();
     parser.expect("(")?;
     let path: Vec<&str> = path.iter().map(String::as_str).collect();
+    if path.as_slice() == ["window", "close"] && parser.peek() == Some(b')') {
+        parser.pos += 1;
+        parser.finish()?;
+        return Ok(DispatchAction::CloseWindow(
+            focus_window_id(snapshot).ok_or(ERR_UNSUPPORTED)?,
+        ));
+    }
     if path.as_slice() == ["workspace", "toggle_special"] {
         parser.skip_spaces();
         let name = parser.parse_string()?;
@@ -1628,11 +1676,7 @@ pub fn parse_dispatch(
         }
         ["window", "move"] => {
             if fields.contains_key("workspace") {
-                if fields.len() < 2
-                    || fields.len() > 3
-                    || !fields.contains_key("window")
-                    || !only_fields(&fields, &["workspace", "window", "follow"])
-                {
+                if fields.len() > 3 || !only_fields(&fields, &["workspace", "window", "follow"]) {
                     return Err(ERR_UNSUPPORTED);
                 }
                 let workspace_arg = expect_str(&fields["workspace"])?;
@@ -1640,7 +1684,7 @@ pub fn parse_dispatch(
                     Some(value) => expect_bool(value)?,
                     None => true,
                 };
-                let window = parse_window_field(&fields["window"], snapshot)?;
+                let window = resolve_window_field(&fields, snapshot)?;
                 if let Some(name) = workspace_arg.strip_prefix("special:") {
                     if !valid_special_name(name) {
                         return Err(ERR_UNSUPPORTED);
@@ -1712,12 +1756,11 @@ pub fn parse_dispatch(
             })
         }
         ["window", "close"] => {
-            if fields.len() != 1 || !fields.contains_key("window") {
+            if fields.len() > 1 || !only_fields(&fields, &["window"]) {
                 return Err(ERR_UNSUPPORTED);
             }
-            Ok(DispatchAction::CloseWindow(parse_window_field(
-                &fields["window"],
-                snapshot,
+            Ok(DispatchAction::CloseWindow(resolve_window_field(
+                &fields, snapshot,
             )?))
         }
         ["window", "float"] => {
@@ -2760,6 +2803,34 @@ mod tests {
                 "hl.dsp.window.close({ window = \"address:0x1a\" })",
                 Some("omarchy-close-window 26"),
             ),
+            ("hl.dsp.window.close()", Some("omarchy-close-window 26")),
+            (
+                "hl.dsp.window.move({ workspace = \"2\" })",
+                Some("omarchy-move-window 26 2 follow"),
+            ),
+            (
+                "hl.dsp.window.move({ workspace = \"special:scratchpad\", follow = false })",
+                Some("omarchy-move-window 26 special:scratchpad nofollow"),
+            ),
+            ("togglefloating address:0x1a", Some("omarchy-toggle-float 26")),
+            ("pin address:0x1a", Some("omarchy-pin-window 26 toggle")),
+            ("centerwindow address:0x1a", Some("omarchy-float-center 26")),
+            (
+                "alterzorder top address:0x1a",
+                Some("omarchy-alter-zorder 26 top"),
+            ),
+            (
+                "alterzorder bottom address:1a",
+                Some("omarchy-alter-zorder 26 bottom"),
+            ),
+            (
+                "tagwindow +pop address:0x1a",
+                Some("omarchy-tag-window 26 +pop"),
+            ),
+            (
+                "tagwindow -pop address:0x1a",
+                Some("omarchy-tag-window 26 -pop"),
+            ),
             (
                 "hl.dsp.window.float({ action = \"toggle\", window = \"address:0x1a\" })",
                 Some("omarchy-toggle-float 26"),
@@ -3074,7 +3145,6 @@ mod tests {
             "hl.dsp.window.move({ workspace = \"2\", follow = false, window = \"address:0x1a\", monitor = \"HEADLESS-1\" })",
             "hl.dsp.window.move({ workspace = \"2\", workspace = \"3\", window = \"address:0x1a\" })",
             "hl.dsp.window.close({ window = \"address:0x1a\", extra = true })",
-            "hl.dsp.window.close({})",
             "hl.dsp.window.float({ window = \"address:0x1a\" })",
             "hl.dsp.window.float({ action = \"on\", window = \"address:0x1a\", extra = true })",
             "hl.dsp.window.fullscreen({ mode = \"maximized\", action = \"bogus\", window = \"address:0x1a\" })",

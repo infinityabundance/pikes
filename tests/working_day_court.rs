@@ -14767,7 +14767,9 @@ fn ipc_consumer_inventory_is_honest_and_provenance_cited() {
             fields[0], fields[1], fields[2], fields[3], fields[4], fields[5],
         );
         assert!(
-            id.starts_with('Q') && id.len() == 3 && id[1..].bytes().all(|b| b.is_ascii_digit()),
+            id.starts_with('Q')
+                && (id.len() == 3 || id.len() == 4)
+                && id[1..].bytes().all(|b| b.is_ascii_digit()),
             "line {line_no}: invalid inventory id {id:?}"
         );
         assert!(
@@ -14841,10 +14843,13 @@ fn ipc_consumer_inventory_is_honest_and_provenance_cited() {
         ids.len() >= 65,
         "consumer inventory must retain all 65 candidate rows"
     );
-    let mut sorted = ids.clone();
-    sorted.sort();
-    sorted.dedup();
-    assert_eq!(sorted, ids, "consumer ids must be unique and sorted");
+    for (index, id) in ids.iter().enumerate() {
+        assert_eq!(
+            *id,
+            format!("Q{:02}", index + 1),
+            "consumer ids must be contiguous, unique and numerically ordered"
+        );
+    }
     assert_eq!(
         metadata
             .get("reviewer_baseline_reconstructed")

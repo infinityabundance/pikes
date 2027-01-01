@@ -21055,3 +21055,43 @@ Omarchy edit, no diagnose schema change (`field_count=76`), no minification.
 - **Reverse if:** a live oracle special-workspace query shows a different
   `id`/`address` contract needed by stock consumers or a consumer rejects the
   added fields.
+
+## D259 — Exhaustive dynamic consumer inventory, per-citation audit and legacy dispatch closure
+
+- **Decision.** Extend the independent consumer inventory from 65 to 107
+  contracts (`Q66`..`Q107`) from the concrete dynamic/fallback call sites in the
+  pinned Omarchy fixture, keeping the unpublished reviewer 65-request baseline
+  distinct. Reclassify existing rows that over-claimed pinned sub-forms
+  (`Q46`, `Q49`, `Q55` -> Partial; keep `Q50` Partial). Implement the safe,
+  genuinely missing dispatch forms through existing typed authority actions and
+  checked parsers: omitted-window `hl.dsp.window.close()` and workspace/special
+  `hl.dsp.window.move({ workspace = ... })` resolve the focused window
+  (`resolve_window_field`), and legacy `togglefloating`, `pin`, `centerwindow`,
+  `alterzorder top|bottom`, `tagwindow +tag|-tag` address-form dispatchers map
+  to existing typed actions. Strengthen `lab/ipc_consumer_audit.sh` to require
+  every citation on a row to establish the expected request token (with
+  dynamic-variable/wrapper handling), verify evidence symbols exist in their
+  cited file, verify the manifest `pinned_quickshell` against the installed
+  binary, scan `migrations/` alongside bin/default/shell/config, exclude pure
+  pass-through wrappers from dynamic candidates while citing their concrete
+  call lines, restrict companion scanning to Hyprland-ecosystem IPC CLI
+  (`hyprsunset`), and enable the census gate by default.
+- **Alternatives.** Adding phrase-specific parsers for arbitrary Lua/legacy
+  commands (rejected); claiming the old 65-row inventory was exhaustive
+  (rejected: dynamic scan found concrete missing forms, including the menu
+  replay path and legacy fallbacks); silently treating secondary non-request
+  citations as evidence (rejected: per-citation token verification removed
+  e.g. the Q26 keyword citation from a `getoption` row); inflating the
+  inventory with non-IPC companion tools (`wl-copy`, `notify-send`, Quickshell
+  process launches) (rejected: those belong to Wayland/DBus courts).
+- **Acceptance.** `lab/ipc_consumer_audit.sh` PASS:
+  `rows=107 citations=188 content_matches=107 citation_matches=188
+  evidence_symbols=46 dynamic_lines=65 companion_lines=21 uncovered_dynamic=0
+  uncovered_companion=0 pinned_quickshell=0.3.2`. `pikes-compat-hypr` 32/0,
+  `hypr_ipc_adapter` 34/0, `working_day_court` 6/0 (1 ignored), full
+  `./lab/run test` 1,028/0/61, `deploy/validate.sh` PASS=151, architecture
+  budget PASS (authority 52,378/52,400, adapter 13,429/13,450, deployment
+  72,709/72,800).
+- **Reverse if:** a later pinned fixture revision adds or removes consumer
+  call sites (the census gate must then be reconciled, not bypassed), or any
+  new legacy alias mapping misinterprets Hyprland selector semantics.

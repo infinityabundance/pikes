@@ -8,23 +8,30 @@
 #   - exact schema/header, contiguous QNN IDs, no duplicates or gaps;
 #   - closed classification, implementation/environment consistency, dimensions;
 #   - every cited /usr/share/omarchy/...:line exists, is a non-comment consumer/
-#     call line with a recognised marker (hyprctl, Hyprland, hl., o.) and at
-#     least one citation per row matches the row's derived request token;
+#     call line and **each citation on its own** contains the row's derived
+#     request token (not merely one citation per row), so a secondary citation
+#     cannot pass without establishing the claimed request;
 #   - every evidence reference is an existing src/tests/docs/lab path or
 #     `working-day-court <scenario>` naming a scenario in
-#     tests/working_day_court.rs (existence only; classification semantics are
-#     still a human judgement and cannot be proved by this script);
+#     tests/working_day_court.rs, and a symbol named after the path must occur
+#     in that file (classification semantics remain a human judgement);
+#   - the manifest `pinned_quickshell` matches the installed Quickshell version;
 #   - generates an explicit uncovered dynamic/transitive consumer report
-#     (uncovered_dynamic / uncovered_companion counts and file:line candidates).
-#     The report is informative by default; `--gate` or
-#     PIKES_IPC_CENSUS_GATE=1 fails while uncovered candidates remain, to be
-#     enabled once the exhaustive census reconciles every candidate.
+#     (uncovered_dynamic / uncovered_companion counts and file:line candidates)
+#     over bin/default/shell/config/migrations. Pure pass-through wrappers that
+#     forward an argument (`hyprctl dispatch "$lua"` etc) are not candidates;
+#     their concrete call lines are cited by contracts. Companion scanning is
+#     limited to Hyprland-ecosystem IPC client CLI (`hyprsunset`); non-IPC
+#     Wayland/DBus helpers (wl-copy, notify-send, quickshell process launches)
+#     belong to the Wayland/DBus compatibility courts, not this request census.
+#     The census gate is on by default and fails while uncovered candidates
+#     remain; PIKES_IPC_CENSUS_GATE=0 disables it for diagnosis.
 set -eu
 
 ROOT="/usr/share/omarchy"
 SCRIPT_DIR=$(CDPATH= cd -- "$(dirname "$0")" && pwd)
 REPO=$(CDPATH= cd -- "$SCRIPT_DIR/.." && pwd)
-GATE="${PIKES_IPC_CENSUS_GATE:-0}"
+GATE="${PIKES_IPC_CENSUS_GATE:-1}"
 MANIFEST="$REPO/lab/compat-requirements/ipc-consumer-requests.tsv"
 for arg in "$@"; do
     case "$arg" in
@@ -37,6 +44,8 @@ fail=0
 rows=0
 citations=0
 content_matches=0
+citation_matches=0
+evidence_symbols=0
 seen_ids=""
 expected_index=1
 pinned_commit=""
@@ -109,7 +118,7 @@ token_matches() {
     fi
     if [ "$_token" = "__eval__" ]; then
         case "$_content" in
-            *eval*|*hyprctl*) return 0 ;;
+            *eval*|*hyprctl*|*o.*|*hl.*) return 0 ;;
         esac
         return 1
     fi
@@ -195,7 +204,22 @@ while IFS= read -r line; do
     case "$evidence" in
         src/*|tests/*|docs/*|lab/*)
             epath=${evidence%% *}
-            [ -e "$REPO/$epath" ] || { echo "ipc_consumer_audit: $id evidence path missing: $epath"; fail=1; } ;;
+            [ -e "$REPO/$epath" ] || { echo "ipc_consumer_audit: $id evidence path missing: $epath"; fail=1; }
+            rest=${evidence#"$epath"}
+            rest=${rest# }
+            case "$rest" in
+                ''|'('*) ;;
+                *)
+                    sym=${rest%% *}
+                    case "$sym" in
+                        *[!A-Za-z0-9_]*)
+                            echo "ipc_consumer_audit: $id invalid evidence symbol '$sym'"; fail=1 ;;
+                        *)
+                            grep -Fq "$sym" "$REPO/$epath" \
+                                || { echo "ipc_consumer_audit: $id evidence symbol '$sym' not found in $epath"; fail=1; }
+                            evidence_symbols=$((evidence_symbols + 1)) ;;
+                    esac ;;
+            esac ;;
         "working-day-court "*)
             scenario=${evidence#working-day-court }
             scenario=${scenario%% *}
@@ -226,8 +250,13 @@ while IFS= read -r line; do
         case "$citation" in
             runtime:*)
                 row_citations=$((row_citations + 1))
+                citations=$((citations + 1))
                 if token_matches "$citation" "$token"; then
                     row_token_ok=1
+                    citation_matches=$((citation_matches + 1))
+                else
+                    echo "ipc_consumer_audit: $id runtime citation does not establish '$token': $citation"
+                    fail=1
                 fi
                 ;;
             "$ROOT/"*)
@@ -261,12 +290,12 @@ while IFS= read -r line; do
                         echo "ipc_consumer_audit: $id citation points at a blank line: $citation"
                         fail=1 ;;
                 esac
-                case "$content" in
-                    *hyprctl*|*Hyprland*|*hl.*|*o.*) ;;
-                    *) echo "ipc_consumer_audit: $id citation lacks consumer marker: $citation"; fail=1 ;;
-                esac
                 if token_matches "$content" "$token"; then
                     row_token_ok=1
+                    citation_matches=$((citation_matches + 1))
+                else
+                    echo "ipc_consumer_audit: $id citation does not establish expected token '$token': $citation"
+                    fail=1
                 fi
                 printf '%s:%s\n' "$file" "$lineno" >> "$CITED"
                 row_citations=$((row_citations + 1))
@@ -284,7 +313,7 @@ while IFS= read -r line; do
         fail=1
     fi
     if [ "$row_token_ok" -ne 1 ]; then
-        echo "ipc_consumer_audit: $id citations do not contain expected request token '$token'"
+        echo "ipc_consumer_audit: $id has no citation establishing request token '$token'"
         fail=1
     else
         content_matches=$((content_matches + 1))
@@ -295,6 +324,20 @@ done < "$MANIFEST"
 manifest_commit=$(awk -F= '/^#   pinned_omarchy_commit=/{print $2}' "$MANIFEST" | head -n1)
 if [ -z "$manifest_commit" ] || [ "$manifest_commit" != "$lock_commit" ]; then
     echo "ipc_consumer_audit: manifest pinned_omarchy_commit='$manifest_commit' != lock '$lock_commit'"
+    fail=1
+fi
+manifest_quickshell=$(awk -F= '/^#   pinned_quickshell=/{print $2}' "$MANIFEST" | head -n1)
+if [ -z "$manifest_quickshell" ]; then
+    echo "ipc_consumer_audit: manifest pinned_quickshell missing"
+    fail=1
+elif command -v quickshell >/dev/null 2>&1; then
+    installed_quickshell=$(quickshell --version 2>&1 | head -n1 | awk '{print $2}')
+    if [ "$installed_quickshell" != "$manifest_quickshell" ]; then
+        echo "ipc_consumer_audit: installed quickshell '$installed_quickshell' != manifest '$manifest_quickshell'"
+        fail=1
+    fi
+else
+    echo "ipc_consumer_audit: quickshell binary missing; cannot verify pinned version"
     fail=1
 fi
 if [ "$header_seen" -ne 1 ]; then
@@ -314,13 +357,14 @@ fi
 
 # Dynamic / transitive consumer evidence scan (reported, not a substitute for
 # contract mapping): Lua/shell/QML call sites and variable-driven commands.
-hyprctl_lines=$(grep -rlF "hyprctl" "$ROOT/bin" "$ROOT/default" "$ROOT/shell" "$ROOT/config" 2>/dev/null | wc -l | tr -d ' ')
-dispatch_lines=$(grep -rlE "Hyprland\.dispatch|hl\.dsp\.|o\.workspace_mode|o\.universes|o\.universal_paste" "$ROOT/bin" "$ROOT/default" "$ROOT/shell" "$ROOT/config" 2>/dev/null | wc -l | tr -d ' ')
+SCAN_DIRS="$ROOT/bin $ROOT/default $ROOT/shell $ROOT/config $ROOT/migrations"
+hyprctl_lines=$(grep -rlF "hyprctl" $SCAN_DIRS 2>/dev/null | wc -l | tr -d ' ')
+dispatch_lines=$(grep -rlE "Hyprland\.dispatch|hl\.dsp\.|o\.workspace_mode|o\.universes|o\.universal_paste" $SCAN_DIRS 2>/dev/null | wc -l | tr -d ' ')
 
 scan_candidates() {
     _pattern="$1"
     _out="$2"
-    grep -rnE "$_pattern" "$ROOT/bin" "$ROOT/default" "$ROOT/shell" "$ROOT/config" 2>/dev/null \
+    grep -rnE "$_pattern" $SCAN_DIRS 2>/dev/null \
         | sed "s#^$ROOT/##" \
         | awk '
             {
@@ -337,8 +381,15 @@ scan_candidates() {
         | LC_ALL=C sort -u > "$_out"
 }
 
-scan_candidates 'hyprctl[[:space:]]+[^#]*\$|Hyprland\.dispatch\([^"]' "$DYNAMIC"
-scan_candidates 'hyprsunset|wl-copy|wl-paste|notify-send|quickshell' "$COMPANION"
+scan_candidates 'hyprctl[[:space:]]+[^#]*\$|Hyprland\.dispatch\([^"]' "$DYNAMIC.raw"
+# Pure pass-through wrappers forward an argument without naming a request form;
+# their concrete call lines are contracts. Keep only concrete dynamic requests.
+awk '
+    /hyprctl[[:space:]]+(dispatch|eval)[[:space:]]+"\$(lua|@|expr|expression|arg|dispatcher)"/ { next }
+    /Hyprland\.dispatch\(expression\)/ { next }
+    { print }
+' "$DYNAMIC.raw" > "$DYNAMIC"
+scan_candidates 'hyprsunset' "$COMPANION"
 
 reconcile() {
     _kind="$1"
@@ -387,7 +438,7 @@ uncovered_companion=$(awk -F '\t' '$1 == "companion" { c++ } END { print c + 0 }
 
 mkdir -p "$(dirname "$REPORT")"
 {
-    printf '# D246 uncovered dynamic/transitive consumer candidates (generated by lab/ipc_consumer_audit.sh)\n'
+    printf '# D258 uncovered dynamic/transitive consumer candidates (generated by lab/ipc_consumer_audit.sh)\n'
     printf 'kind\tfile\tline\tcontent\n'
     cat "$UNCOVERED"
 } > "$REPORT"
@@ -398,7 +449,7 @@ if [ "$GATE" = "1" ] && [ $((uncovered_dynamic + uncovered_companion)) -gt 0 ]; 
 fi
 
 if [ "$fail" -ne 0 ]; then
-    echo "ipc_consumer_audit rows=$rows citations=$citations content_matches=$content_matches hyprctl_files=$hyprctl_lines dispatch_files=$dispatch_lines dynamic_lines=$dynamic_lines companion_lines=$companion_lines uncovered_dynamic=$uncovered_dynamic uncovered_companion=$uncovered_companion report=$REPORT pinned_commit=$lock_commit verdict=FAIL"
+    echo "ipc_consumer_audit rows=$rows citations=$citations content_matches=$content_matches citation_matches=$citation_matches evidence_symbols=$evidence_symbols hyprctl_files=$hyprctl_lines dispatch_files=$dispatch_lines dynamic_lines=$dynamic_lines companion_lines=$companion_lines uncovered_dynamic=$uncovered_dynamic uncovered_companion=$uncovered_companion report=$REPORT pinned_commit=$lock_commit pinned_quickshell=$manifest_quickshell verdict=FAIL"
     exit 1
 fi
-echo "ipc_consumer_audit rows=$rows citations=$citations content_matches=$content_matches hyprctl_files=$hyprctl_lines dispatch_files=$dispatch_lines dynamic_lines=$dynamic_lines companion_lines=$companion_lines uncovered_dynamic=$uncovered_dynamic uncovered_companion=$uncovered_companion report=$REPORT pinned_commit=$lock_commit verdict=PASS"
+echo "ipc_consumer_audit rows=$rows citations=$citations content_matches=$content_matches citation_matches=$citation_matches evidence_symbols=$evidence_symbols hyprctl_files=$hyprctl_lines dispatch_files=$dispatch_lines dynamic_lines=$dynamic_lines companion_lines=$companion_lines uncovered_dynamic=$uncovered_dynamic uncovered_companion=$uncovered_companion report=$REPORT pinned_commit=$lock_commit pinned_quickshell=$manifest_quickshell verdict=PASS"

@@ -3683,11 +3683,35 @@ claim without evidence. Keep classifications honest and the authority razor-thin
   Missing -> Implemented after confirming the pinned consumer
   `omarchy-menu-keybindings` `leading_keyboard` loop only resolves
   `input:kb_layout` and `input:kb_variant`, both implemented (Q23/Q24);
-  unknown input option names remain rejected. Current consumer inventory:
-  44 Implemented / 8 Partial / 13 Missing (3 also Environment blocked), 0
-  Verified parity; `lab/ipc_consumer_audit.sh` PASS (`rows=65 citations=115
-  content_matches=65 verdict=PASS`). Q19 `binds` and the other missing/partial
-  contracts remain open.
+  unknown input option names remain rejected. **D259 exhaustive dynamic census
+  and dispatch closure:** the independent inventory now has **107 consumer
+  contracts** (`Q01`..`Q107`): **52 Implemented / 13 Partial / 42 Missing**
+  (3 also Environment blocked), 0 Verified parity. Newly enumerated from the
+  concrete dynamic/fallback call sites: legacy `focuswindow`, `resizewindowpixel`,
+  `movewindowpixel`, `togglefloating`, `resizeactive`, `moveactive`,
+  `centerwindow`, `pin`, `alterzorder`, `tagwindow`, `exec`, `sendshortcut`,
+  `workspace`, `hl.dsp.send_key_state/dpms/cursor.move/hl.device`, plain
+  `--batch` dispatch and batch queries, stateful rule `eval`, multiline Lua
+  function dispatch, and the pinned Lua bind expressions absent from the menu
+  replay path (`window.close()`, `layout`, `window.swap`, `cycle_next`,
+  `bring_to_top`, `drag`, field-less `resize()`, `group.*`, `global`,
+  `o.workspaces.move_window/move_to_monitor`, relative focus selectors,
+  omitted-window moves, group moves). Honest reclassifications to Partial:
+  Q46 (relative/previous selectors rejected), Q49 (group moves rejected), Q55
+  (field-less mouse resize rejected); Q50 kept Partial (pid:/class: selectors).
+  D259 implemented omitted-window `hl.dsp.window.close()`/workspace move and
+  legacy `togglefloating`/`centerwindow`/`pin`/`alterzorder`/`tagwindow`
+  address-form aliases through existing typed actions (`Q69`, `Q72`..`Q75`,
+  `Q103`, `Q105` now Implemented). `lab/ipc_consumer_audit.sh` now requires
+  **every** citation on a row to establish the expected request token (not
+  merely one), verifies evidence symbol presence in its file, verifies the
+  pinned Quickshell version against `pinned_quickshell`, scans `migrations/`
+  and reconciles dynamic wrappers/concrete requests and Hyprland-ecosystem
+  `hyprsunset` companion lines with the census gate **on by default**:
+  `rows=107 citations=188 content_matches=107 citation_matches=188
+  evidence_symbols=46 dynamic_lines=65 companion_lines=21 uncovered_dynamic=0
+  uncovered_companion=0 pinned_quickshell=0.3.2 verdict=PASS`. Q19 `binds`
+  and the 42 Missing / 13 Partial contracts remain open.
 - [ ] **Full-resolution real applications and capture.** Prove at 1440p, 4K and
   5K with real full-screen GTK, Qt, Chromium, wallpaper layer surfaces and
   multiple tiled/overlapping windows, plus capture, resizing, renderer recovery
@@ -4111,6 +4135,13 @@ claim without evidence. Keep classifications honest and the authority razor-thin
   photon).
 - [ ] **Direct DRM/KMS/physical presentation validation** remains outstanding
   and must not be claimed from the software/nested lab.
+- [ ] **Event-socket and runtime-file companion contracts (D259 research):**
+  stock `omarchy-hyprland-monitor-watch` subscribes to `monitoradded*`/
+  `monitorremoved*` events which Pikes does not emit yet; stock
+  `omarchy-restart-hyprctl` and `omarchy-hw-software-rendering` read
+  `$XDG_RUNTIME_DIR/hypr/<sig>/hyprland.lock`, which the adapter does not
+  create. Establish truthful event emission and runtime-file contracts (or
+  document supported alternatives) and add them to the differential rows.
 - [ ] **Workspace JSON special-id parity (D258 remaining):** verify on a live
   oracle special workspace whether Hyprland reports `id: -99` in
   `j/workspaces`/clients and decide whether Pikes should adopt `-99` (all
