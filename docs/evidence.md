@@ -19625,3 +19625,18 @@ no host devices, no Python). Artifacts are fresh under `lab/artifacts/`.
 - **Non-claims.** Captures, pending target/scene/override operations, pending
   removes, retired workers and lock still gate rewrites conservatively; this
   is not full concurrent per-surface resource ownership.
+
+## D257 — consumer contract Q28 reconciliation
+
+- **Change.** `lab/compat-requirements/ipc-consumer-requests.tsv` Q28
+  (`j/getoption input:<other>` from `omarchy-menu-keybindings:23`) moved from
+  Missing to Implemented with note that the pinned `leading_keyboard` dynamic
+  loop only resolves `input:kb_layout`/`input:kb_variant` (both implemented by
+  Q23/Q24); unknown input option names remain rejected. Current inventory:
+  44 Implemented / 8 Partial / 13 Missing (3 also Environment blocked), 0
+  Verified parity. Does not change the separate unreconstructed reviewer
+  baseline metadata.
+- **Lab result.** `./lab/run shell -- sh /pikes/lab/ipc_consumer_audit.sh`
+  PASS: `rows=65 citations=115 content_matches=65 hyprctl_files=111
+  dispatch_files=44 dynamic_lines=75 companion_lines=75 uncovered_dynamic=17
+  uncovered_companion=53 verdict=PASS`.

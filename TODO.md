@@ -3668,6 +3668,15 @@ claim without evidence. Keep classifications honest and the authority razor-thin
   upstream integration contract. An accepted request must have the correct
   observable effect; no silent no-ops (`Q47 no_anim` stays Partial until its
   animation behaviour exists).
+  **D257 partial status:** Q28 `j/getoption input:<other>` reclassified
+  Missing -> Implemented after confirming the pinned consumer
+  `omarchy-menu-keybindings` `leading_keyboard` loop only resolves
+  `input:kb_layout` and `input:kb_variant`, both implemented (Q23/Q24);
+  unknown input option names remain rejected. Current consumer inventory:
+  44 Implemented / 8 Partial / 13 Missing (3 also Environment blocked), 0
+  Verified parity; `lab/ipc_consumer_audit.sh` PASS (`rows=65 citations=115
+  content_matches=65 verdict=PASS`). Q19 `binds` and the other missing/partial
+  contracts remain open.
 - [ ] **Full-resolution real applications and capture.** Prove at 1440p, 4K and
   5K with real full-screen GTK, Qt, Chromium, wallpaper layer surfaces and
   multiple tiled/overlapping windows, plus capture, resizing, renderer recovery
