@@ -20257,3 +20257,67 @@ no host devices, no Python). Artifacts are fresh under `lab/artifacts/`.
   `zwp_pointer_gestures_v1`, `zwlr_virtual_pointer_manager_v1`,
   `zwp_virtual_keyboard_manager_v1`, `zwlr_screencopy_manager_v1`,
   `ext_image_copy_capture_manager_v1`, `xwayland_shell_v1`.
+
+## D277 — Measured authority consolidation and bounded `ext_foreign_toplevel_list_v1` global
+
+- **Validation actually run.** `./lab/run fmt-fix` / `./lab/run fmt` exit 0;
+  focused lab targets (`cargo test --locked --offline --features lab-hooks -j2
+  --test ext_foreign_toplevel_list --test xdg_activation --test
+  foreign_toplevel --test hypr_ipc_adapter --test session_lock --test wm --test
+  integration -- --test-threads=2`): `ext_foreign_toplevel_list` 5/0 (2 new
+  tests + 3 shared perf), `xdg_activation` 7/0, `foreign_toplevel` 8/0,
+  `hypr_ipc_adapter` 40/0, `session_lock` 22/0/1 ignored, `wm` 31/0,
+  `integration` 27/0; `sh /pikes/lab/ipc_consumer_audit.sh`: `rows=107
+  citations=188 content_matches=107 citation_matches=188 evidence_symbols=48
+  uncovered_dynamic=0 uncovered_companion=0 pinned_quickshell=0.3.2
+  verdict=PASS`; full `./lab/run test` PASS (`test-1798817302`, 128 s,
+  peak 3,923,476,480 B, oom_kill 0) 1,065/0/61; `./lab/run budget` PASS
+  (`budget-1798817436`): authority 52,290/52,400 SLOC (consolidation first:
+  52,361 → 52,183, 178 freed; feature module 83 + field/global wiring 7 +
+  bounded lock sort helper 17, final 52,290, 110 headroom), adapter
+  Rust 13,449/13,450 unchanged, Lua shim 2,201/2,250, renderer 2,397/2,400,
+  nested presenter 1,339/1,365, client presentation 3,166/3,300, deployment
+  72,641/72,800; authority stripped 4,670,328/4,700,000 B, Lua adapter
+  stripped 1,162,696/1,220,000 B, Hypr adapter stripped 695,520/695,800 B,
+  deployment stripped 6,528,544/6,650,000 B, ready RSS 6,084/6,656 KiB, idle
+  0 ns/0 ctx; targeted clippy (`cargo clippy --locked --offline --features
+  lab-hooks -j2 --lib --test ext_foreign_toplevel_list -- -D warnings`) exit
+  0. The pre-existing informational `bench: split_cpu_budget_5pct=FAIL
+  overhead_pct=10.0` line is unchanged.
+- **Behavior-preservation evidence.** Consolidation replaced only structurally
+  equivalent patterns documented in D277: rejection-journal increment/record
+  helpers, pending scene-target clone/construction and reported-apply helper,
+  layer construction/generation helper, simple Debug impls via the existing
+  `selection.rs` macro idiom, and a bounded stable insertion sort preserving
+  ascending output-slot order for lock content keys. All existing tests pass
+  unmodified; the legacy wlr foreign-toplevel behavior and global remain
+  unchanged, and `sync_ext_foreign_toplevels` runs separately so the legacy
+  manager's early return is untouched.
+- **Protocol semantics/bounds.** `ForeignToplevelListState::new::<SessionState>`
+  advertises v1 beside the other globals (and in the unit session constructor);
+  `src/session/ext_foreign_toplevel.rs` implements the handler and
+  `smithay::delegate_foreign_toplevel_list!`. One bounded `Vec` record per live
+  ordinary WM window across all `workspace_slots` (`MAX_LAYERS` bound), with
+  Smithay-generated 32-char alphanumeric identifiers; new handles call
+  `new_toplevel::<SessionState>(title, app_id)` (initial
+  identifier/title/app_id/done), label changes emit changed title/app_id plus
+  one `done`, disappeared or closed handles call `remove_toplevel()`
+  (`closed`) and `cleanup_closed_handles()` every event-loop sync. Layer-shell,
+  lock and non-WM surfaces are excluded by using `Wm::workspace_windows` only;
+  WM-disabled sessions export none and close existing handles. No activated/
+  fullscreen state exists in the protocol; lock state adds no fields or gating;
+  ext Hyprland mapping requests still emit bounded `failed`.
+- **Non-claims.** No differential/oracle/compat-court run, real shell/portal
+  consumer run, or live `wayland-info` re-measurement; historical 18/71 counts
+  remain pre-D276/D277 and `lab/compat-requirements/requirements-v3.tsv` was
+  not edited. No Verified parity is claimed. Only list/title/app_id/done/closed
+  export for ordinary WM windows is implemented (no activated/fullscreen
+  states, image-capture source or Hyprland ext mapping extension). Full clippy
+  still reports pre-existing unrelated `unusual_byte_groupings` errors in
+  `src/session/adapter_ipc.rs` test literals; changed targets are clippy-clean.
+  Remaining missing required app-interop protocols are the D276 historical list
+  minus `ext_foreign_toplevel_list_v1`, plus the manifest's
+  `ext_foreign_toplevel_image_capture_source_manager_v1`,
+  `ext_output_image_capture_source_manager_v1`,
+  `hyprland_toplevel_export_manager_v1` and
+  `wp_single_pixel_buffer_manager_v1` rows.

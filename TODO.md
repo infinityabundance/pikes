@@ -395,7 +395,7 @@ better execution. Razor-thin is the implementation, not the experience.
   zwp_virtual_keyboard_manager_v1, zwp_pointer_constraints_v1,
   zwp_relative_pointer_manager_v1, wp_pointer_warp_v1,
   zwp_pointer_gestures_v1, zwp_tablet_manager_v2,
-  zwlr_virtual_pointer_manager_v1, ext_foreign_toplevel_list_v1,
+  zwlr_virtual_pointer_manager_v1,
   xdg_toplevel_tag_manager_v1, wp_security_context_manager_v1,
   xwayland_shell_v1; plus already-present protocols at full consumer depth;
   actual advertised version must match implemented requests/events.
@@ -3869,7 +3869,38 @@ claim without evidence. Keep classifications honest and the authority razor-thin
   `zwp_pointer_gestures_v1`, `zwlr_virtual_pointer_manager_v1`,
   `zwp_virtual_keyboard_manager_v1`, `zwlr_screencopy_manager_v1`,
   `ext_image_copy_capture_manager_v1`, `xwayland_shell_v1`; no differential/
-  Verified-parity claim.
+  Verified-parity claim. **D277 `ext_foreign_toplevel_list_v1` (v1):** the
+  authority now advertises and serves the standard list global via Smithay
+  `ForeignToplevelListState`/`ForeignToplevelListHandler`
+  (`src/session/ext_foreign_toplevel.rs`, constructed once beside the other
+  globals and synced every event-loop iteration beside the legacy wlr
+  manager). It exports one bounded handle per live ordinary WM window across
+  all workspaces with Smithay-generated 32-char identifiers, current
+  `(title, app_id)`, `done` on creation/change, and `closed`/`remove_toplevel`
+  on window disappearance; layer-shell, lock and non-WM surfaces are never
+  included, closed handles are never reused, and handles are bounded by the
+  live WM window set (`MAX_LAYERS`). No activated/fullscreen state or Hyprland
+  mapping extension is added (ext `get_window_for_toplevel` still fails
+  closed). Measured authority consolidation first freed 178 SLOC
+  (52,361 → 52,183) through shared commit/snapshot rejection helpers, pending
+  scene-target construction and reported-application helpers, layer
+  construction and `debug_data!` Debug impls (and during binary-budget
+  verification, a bounded stable insertion sort for lock content order;
+  net +17 SLOC); no behavior, literal, event/order, journal format or ceiling
+  changed. Tests: `tests/ext_foreign_toplevel_list.rs` (registry bind
+  at 1..=1, two mapped WM toplevels, title/app_id/done updates, layer
+  exclusion, destroy/unmap closed, remap fresh unique identifier); full
+  `./lab/run test` 1,065/0/61; budget PASS: authority 52,290/52,400 (110
+  headroom), adapter Rust 13,449/13,450 unchanged, deployment 72,641/72,800,
+  authority stripped 4,670,328/4,700,000 B. No differential/compat-court or
+  Verified parity is claimed; historical 18/71 `wayland-info` counts remain
+  pre-D276/D277 and `requirements-v3.tsv` was not edited. Remaining missing
+  required app-interop protocols are the D276 historical list above
+  (unchanged apart from removing `ext_foreign_toplevel_list_v1`), plus the
+  manifest's `ext_foreign_toplevel_image_capture_source_manager_v1`,
+  `ext_output_image_capture_source_manager_v1`,
+  `hyprland_toplevel_export_manager_v1` and
+  `wp_single_pixel_buffer_manager_v1` rows.
 - [ ] **Full-resolution real applications and capture.** Prove at 1440p, 4K and
   5K with real full-screen GTK, Qt, Chromium, wallpaper layer surfaces and
   multiple tiled/overlapping windows, plus capture, resizing, renderer recovery
@@ -4263,7 +4294,11 @@ claim without evidence. Keep classifications honest and the authority razor-thin
   `xdg_activation_v1` is now advertised at v1 with bounded authority
   activation semantics; the 18/71 counts and missing list above remain the
   historical pre-D276 measurement (no new oracle `wayland-info` run), so the
-  current missing list is the list above minus `xdg_activation_v1`. Still
+  current missing list is the list above minus `xdg_activation_v1`. **D277
+  note:** `ext_foreign_toplevel_list_v1` is now advertised at v1 for bounded
+  list/title/app_id export, so the current missing list is also minus
+  `ext_foreign_toplevel_list_v1`; the 18/71 counts remain the historical
+  pre-D276/D277 measurement (no new oracle `wayland-info` run). Still
   open: comparison/harness image builds and live comparison run, the named
   workflow rows, protocol closure, and differential parity claims (none
   claimed).

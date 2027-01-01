@@ -129,21 +129,33 @@ pub struct KeyboardData;
 
 pub struct PointerData;
 
+macro_rules! debug_data {
+    ($($ty:ty => $name:expr),* $(,)?) => {
+        $(impl std::fmt::Debug for $ty {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str($name)
+            }
+        })*
+    };
+}
+
+debug_data!(
+    KeyboardData => "KeyboardData",
+    PointerData => "PointerData",
+    XdgPopupData => "XdgPopupData",
+    DecorationManagerData => "DecorationManagerData",
+    ToplevelDecorationData => "ToplevelDecorationData",
+    XdgWmBaseData => "XdgWmBaseData",
+    XdgSurfaceData => "XdgSurfaceData",
+    XdgToplevelData => "XdgToplevelData",
+    LayerShellData => "LayerShellData",
+    LayerSurfaceData => "LayerSurfaceData",
+    SessionLockManagerData => "SessionLockManagerData",
+);
+
 impl std::fmt::Debug for SeatBinding {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "SeatBinding(conn={})", self.connection.0)
-    }
-}
-
-impl std::fmt::Debug for KeyboardData {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("KeyboardData")
-    }
-}
-
-impl std::fmt::Debug for PointerData {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("PointerData")
     }
 }
 
@@ -2348,42 +2360,6 @@ impl Dispatch<XdgPopup, XdgPopupData, SessionState> for SessionState {
     }
 }
 
-impl std::fmt::Debug for XdgPopupData {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("XdgPopupData")
-    }
-}
-
-impl std::fmt::Debug for DecorationManagerData {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("DecorationManagerData")
-    }
-}
-
-impl std::fmt::Debug for ToplevelDecorationData {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("ToplevelDecorationData")
-    }
-}
-
-impl std::fmt::Debug for XdgWmBaseData {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("XdgWmBaseData")
-    }
-}
-
-impl std::fmt::Debug for XdgSurfaceData {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("XdgSurfaceData")
-    }
-}
-
-impl std::fmt::Debug for XdgToplevelData {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("XdgToplevelData")
-    }
-}
-
 impl GlobalDispatch<ZxdgDecorationManagerV1, (), SessionState> for SessionState {
     fn bind(
         _state: &mut SessionState,
@@ -2574,18 +2550,6 @@ pub struct LayerShellData;
 pub struct LayerSurfaceData {
     pub wl_surface: wl_surface::WlSurface,
     pub shell: ZwlrLayerShellV1,
-}
-
-impl std::fmt::Debug for LayerShellData {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("LayerShellData")
-    }
-}
-
-impl std::fmt::Debug for LayerSurfaceData {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("LayerSurfaceData")
-    }
 }
 
 impl GlobalDispatch<ZwlrLayerShellV1, (), SessionState> for SessionState {
@@ -3000,12 +2964,6 @@ pub struct SessionLockSurfaceData {
     pub wl_surface: wl_surface::WlSurface,
     pub connection: ConnectionId,
     pub output: u32,
-}
-
-impl std::fmt::Debug for SessionLockManagerData {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("SessionLockManagerData")
-    }
 }
 
 impl std::fmt::Debug for SessionLockObjectData {

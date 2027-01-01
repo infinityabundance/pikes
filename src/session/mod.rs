@@ -10,6 +10,7 @@ mod control;
 mod control_plane;
 mod damage;
 mod exec;
+mod ext_foreign_toplevel;
 mod focus_grab;
 mod foreign_toplevel;
 mod global_shortcuts;
@@ -69,6 +70,7 @@ use smithay::utils::Transform;
 use smithay::wayland::compositor::{
     get_parent, is_sync_subsurface, BufferAssignment, CompositorClientState, CompositorState,
 };
+use smithay::wayland::foreign_toplevel_list::ForeignToplevelListState;
 use smithay::wayland::output::OutputManagerState;
 use smithay::wayland::shm::{with_buffer_contents, ShmState};
 use smithay::wayland::xdg_activation::XdgActivationState;
@@ -1143,6 +1145,8 @@ pub struct SessionState {
     pub(crate) idle: idle::IdleAuthority,
     pub(crate) focus_grab: focus_grab::FocusGrabState,
     pub(crate) foreign_toplevel: foreign_toplevel::ForeignToplevelState,
+    pub(crate) ext_foreign_toplevel: ext_foreign_toplevel::ExtForeignToplevelState,
+    pub(crate) ext_foreign_toplevel_list: ForeignToplevelListState,
     pub(crate) global_shortcuts: global_shortcuts::GlobalShortcutState,
     pub(crate) hyprland_mapping: hyprland_mapping::HyprlandMappingState,
     pub(crate) activation: XdgActivationState,
@@ -1369,6 +1373,84 @@ impl SessionState {
 
     fn bump_state_generation(&mut self) {
         self.state_generation = self.state_generation.saturating_add(1);
+    }
+
+    fn note_commit_rejected(&mut self, err: &StateError) {
+        self.rejected_commits = self.rejected_commits.saturating_add(1);
+        self.record_journal(JournalEvent::CommitRejected {
+            reason: state_error_code(err),
+        });
+    }
+
+    fn note_snapshot_rejected(&mut self, reason: &str, live_bytes: u64, budget: u64) {
+        self.rejected_commits = self.rejected_commits.saturating_add(1);
+        if reason == "aggregate snapshot budget exceeded" {
+            self.record_journal(JournalEvent::SnapshotBudgetRefused {
+                live_bytes,
+                budget_bytes: budget,
+            });
+        } else {
+            self.record_journal(JournalEvent::SnapshotRejected {
+                reason: snapshot::snapshot_reject_reason(reason),
+            });
+        }
+    }
+
+    fn layer_for_snapshot(
+        &mut self,
+        key: SurfaceKey,
+        snapshot: SnapshotId,
+        width: u32,
+        height: u32,
+        format: PixelFormat,
+        rect: (i32, i32, u32, u32),
+    ) -> Layer {
+        let generation = self
+            .generations
+            .entry(key)
+            .and_modify(|g| *g = g.saturating_add(1))
+            .or_insert(1);
+        Layer {
+            surface: key,
+            snapshot,
+            generation: *generation,
+            width,
+            height,
+            x: rect.0,
+            y: rect.1,
+            tile_width: rect.2,
+            tile_height: rect.3,
+            format,
+            border: BorderStyle::default(),
+            src_x: 0,
+            src_y: 0,
+            clip: ClipRect::NONE,
+            dim: 0,
+            opacity: MAX_WINDOW_OPACITY_MILLI,
+        }
+    }
+
+    /// Stable order of lock content keys by output slot. The output set is
+    /// fixed at `LOCK_OUTPUT_COUNT`, so a bounded insertion sort preserves the
+    /// prior stable key ordering without a general sort monomorphization.
+    fn sort_lock_content_order(
+        order: &mut [SurfaceKey],
+        outputs: &BTreeMap<u32, LockOutputRecord>,
+        fallback: u32,
+    ) {
+        let slot_of = |key: SurfaceKey| {
+            outputs
+                .iter()
+                .find_map(|(slot, out)| (out.surface_key == key).then_some(*slot))
+                .unwrap_or(fallback)
+        };
+        for index in 1..order.len() {
+            let mut current = index;
+            while current > 0 && slot_of(order[current - 1]) > slot_of(order[current]) {
+                order.swap(current - 1, current);
+                current -= 1;
+            }
+        }
     }
 
     /// Outputs with a committed matching lock surface (protocol evidence only;
@@ -3356,26 +3438,11 @@ impl SessionState {
         }
         self.input_remove_toplevel(key);
         if self.layer_stack.mapped_count() > 0 || self.pending_target.is_some() {
-            let had_pending = self.pending_target.is_some();
-            let mut target = match self.pending_target.clone() {
-                Some(pending) => pending,
-                None => PendingTarget {
-                    wm: self.wm.clone(),
-                    layers: self.layer_stack.clone(),
-                    removals: BTreeSet::new(),
-                    commit: None,
-                },
-            };
+            let (had_pending, mut target) = self.pending_scene_target();
             if target.removals.len() < MAX_LAYERS {
                 target.removals.insert(key);
             }
-            if let Err(err) =
-                self.apply_scene_target(target, had_pending, "unmanaged removal", true)
-            {
-                if !Self::wm_error_deferrable(&err) {
-                    self.set_last_error(format!("unmanaged removal rejected: {err:?}"));
-                }
-            }
+            self.apply_scene_target_reported(target, had_pending, "unmanaged removal");
         } else {
             self.dispatch_event(Event::RemoveSurface { surface: key }, 0);
         }
@@ -3856,46 +3923,20 @@ impl SessionState {
                 (snapshot_id, width, height, format)
             }
             Err(reason) => {
-                self.rejected_commits = self.rejected_commits.saturating_add(1);
-                if reason == "aggregate snapshot budget exceeded" {
-                    self.record_journal(JournalEvent::SnapshotBudgetRefused {
-                        live_bytes,
-                        budget_bytes: budget,
-                    });
-                } else {
-                    self.record_journal(JournalEvent::SnapshotRejected {
-                        reason: snapshot::snapshot_reject_reason(&reason),
-                    });
-                }
+                self.note_snapshot_rejected(&reason, live_bytes, budget);
                 self.set_last_error(format!("lock snapshot rejected: {reason}"));
                 self.complete_callbacks_now(callbacks);
                 return;
             }
         };
-        let generation = self
-            .generations
-            .entry(key)
-            .and_modify(|g| *g = g.saturating_add(1))
-            .or_insert(1);
-        let generation = *generation;
-        let layer = Layer {
-            surface: key,
-            snapshot: snapshot_id,
-            generation,
+        let layer = self.layer_for_snapshot(
+            key,
+            snapshot_id,
             width,
             height,
-            x: 0,
-            y: 0,
-            tile_width: self.output_width(),
-            tile_height: self.output_height(),
             format,
-            border: BorderStyle::default(),
-            src_x: 0,
-            src_y: 0,
-            clip: ClipRect::NONE,
-            dim: 0,
-            opacity: MAX_WINDOW_OPACITY_MILLI,
-        };
+            (0, 0, self.output_width(), self.output_height()),
+        );
         let visible = self.lock_visible_layers(Some(layer));
         let callback_pending = !callbacks.is_empty();
         match self.core.reduce(Event::LockScene {
@@ -3919,14 +3960,11 @@ impl SessionState {
                         .find_map(|(slot, out)| (out.surface_key == key).then_some(*slot));
                     if let Some(slot) = slot {
                         self.lock_content_order.push(key);
-                        self.lock_content_order.sort_by_key(|content_key| {
-                            self.lock_outputs
-                                .iter()
-                                .find_map(|(out_slot, out)| {
-                                    (out.surface_key == *content_key).then_some(*out_slot)
-                                })
-                                .unwrap_or(slot)
-                        });
+                        Self::sort_lock_content_order(
+                            &mut self.lock_content_order,
+                            &self.lock_outputs,
+                            slot,
+                        );
                     } else {
                         self.lock_content_order.push(key);
                     }
@@ -3953,10 +3991,7 @@ impl SessionState {
                 self.maybe_confirm_lock();
             }
             Err(err) => {
-                self.rejected_commits = self.rejected_commits.saturating_add(1);
-                self.record_journal(JournalEvent::CommitRejected {
-                    reason: state_error_code(&err),
-                });
+                self.note_commit_rejected(&err);
                 self.set_last_error(format!("lock commit rejected: {err:?}"));
                 self.complete_callbacks_now(callbacks);
                 self.release_snapshot(snapshot_id);
@@ -4374,16 +4409,7 @@ impl SessionState {
             self.sync_layer_input();
             return;
         }
-        let had_pending = self.pending_target.is_some();
-        let mut target = match self.pending_target.clone() {
-            Some(pending) => pending,
-            None => PendingTarget {
-                wm: self.wm.clone(),
-                layers: self.layer_stack.clone(),
-                removals: BTreeSet::new(),
-                commit: None,
-            },
-        };
+        let (had_pending, mut target) = self.pending_scene_target();
         target.layers.set_state(key, state);
         target.layers.set_mapped(key, mapped);
         if removal {
@@ -4404,11 +4430,7 @@ impl SessionState {
         } else {
             target.removals.remove(&key);
         }
-        if let Err(err) = self.apply_scene_target(target, had_pending, "layer state", true) {
-            if !Self::wm_error_deferrable(&err) {
-                self.set_last_error(format!("layer state rejected: {err:?}"));
-            }
-        }
+        self.apply_scene_target_reported(target, had_pending, "layer state");
     }
 
     fn layer_commit_transaction(
@@ -4439,10 +4461,7 @@ impl SessionState {
                     self.sync_layer_input();
                 }
                 Err(err) => {
-                    self.rejected_commits = self.rejected_commits.saturating_add(1);
-                    self.record_journal(JournalEvent::CommitRejected {
-                        reason: state_error_code(&err),
-                    });
+                    self.note_commit_rejected(&err);
                     self.set_last_error(format!("layer commit rejected: {err:?}"));
                     self.complete_callbacks_now(callbacks);
                     self.release_snapshot(layer.snapshot);
@@ -4450,25 +4469,13 @@ impl SessionState {
             }
             return;
         }
-        let had_pending = self.pending_target.is_some();
-        let mut target = match self.pending_target.clone() {
-            Some(pending) => pending,
-            None => PendingTarget {
-                wm: self.wm.clone(),
-                layers: self.layer_stack.clone(),
-                removals: BTreeSet::new(),
-                commit: None,
-            },
-        };
+        let (had_pending, mut target) = self.pending_scene_target();
         if let Some(existing) = target.commit.as_ref() {
             if existing.layer.surface != key {
                 // Bounded: at most one deferred layer buffer commit exists in
                 // the single pending scene target; reject this commit atomically
                 // without touching accepted or pending state.
-                self.rejected_commits = self.rejected_commits.saturating_add(1);
-                self.record_journal(JournalEvent::CommitRejected {
-                    reason: state_error_code(&StateError::InFlightFull),
-                });
+                self.note_commit_rejected(&StateError::InFlightFull);
                 self.set_last_error(
                     "layer commit rejected: another deferred layer commit is pending",
                 );
@@ -4491,11 +4498,7 @@ impl SessionState {
             connection,
             callbacks,
         });
-        if let Err(err) = self.apply_scene_target(target, had_pending, "layer commit", true) {
-            if !Self::wm_error_deferrable(&err) {
-                self.set_last_error(format!("layer commit rejected: {err:?}"));
-            }
-        }
+        self.apply_scene_target_reported(target, had_pending, "layer commit");
     }
 
     /// Remove a destroyed layer-surface protocol object: unmap/retire its
@@ -4532,16 +4535,7 @@ impl SessionState {
             self.sync_layer_input();
             return;
         }
-        let had_pending = self.pending_target.is_some();
-        let mut target = match self.pending_target.clone() {
-            Some(pending) => pending,
-            None => PendingTarget {
-                wm: self.wm.clone(),
-                layers: self.layer_stack.clone(),
-                removals: BTreeSet::new(),
-                commit: None,
-            },
-        };
+        let (had_pending, mut target) = self.pending_scene_target();
         let existed = target.layers.remove(key).is_some();
         let mut dropped_commit = false;
         if let Some(commit) = target.commit.take() {
@@ -4562,11 +4556,7 @@ impl SessionState {
         if target.removals.len() < MAX_LAYERS {
             target.removals.insert(key);
         }
-        if let Err(err) = self.apply_scene_target(target, had_pending, "layer removal", true) {
-            if !Self::wm_error_deferrable(&err) {
-                self.set_last_error(format!("layer removal rejected: {err:?}"));
-            }
-        }
+        self.apply_scene_target_reported(target, had_pending, "layer removal");
     }
 
     fn is_layer_key(&self, key: SurfaceKey) -> bool {
@@ -4671,17 +4661,7 @@ impl SessionState {
             match result {
                 Ok(snapshot) => new_snapshot = Some(snapshot),
                 Err(reason) => {
-                    self.rejected_commits = self.rejected_commits.saturating_add(1);
-                    if reason == "aggregate snapshot budget exceeded" {
-                        self.record_journal(JournalEvent::SnapshotBudgetRefused {
-                            live_bytes,
-                            budget_bytes: budget,
-                        });
-                    } else {
-                        self.record_journal(JournalEvent::SnapshotRejected {
-                            reason: snapshot::snapshot_reject_reason(&reason),
-                        });
-                    }
+                    self.note_snapshot_rejected(&reason, live_bytes, budget);
                     self.set_last_error(format!("snapshot rejected: {reason}"));
                     self.complete_callbacks_now(callbacks);
                     return;
@@ -4747,30 +4727,14 @@ impl SessionState {
         }
         match new_snapshot {
             Some((snapshot_id, width, height, format)) => {
-                let generation = self
-                    .generations
-                    .entry(key)
-                    .and_modify(|g| *g = g.saturating_add(1))
-                    .or_insert(1);
-                let generation = *generation;
-                let layer = Layer {
-                    surface: key,
-                    snapshot: snapshot_id,
-                    generation,
+                let layer = self.layer_for_snapshot(
+                    key,
+                    snapshot_id,
                     width,
                     height,
-                    x: geometry.x,
-                    y: geometry.y,
-                    tile_width: geometry.width,
-                    tile_height: geometry.height,
                     format,
-                    border: BorderStyle::default(),
-                    src_x: 0,
-                    src_y: 0,
-                    clip: ClipRect::NONE,
-                    dim: 0,
-                    opacity: MAX_WINDOW_OPACITY_MILLI,
-                };
+                    (geometry.x, geometry.y, geometry.width, geometry.height),
+                );
                 self.layer_commit_transaction(key, layer, pending_state, key.connection, callbacks);
             }
             None => {
@@ -4915,30 +4879,14 @@ impl SessionState {
                 buffer.release();
                 match snapshot_result {
                     Ok((snapshot_id, width, height, format)) => {
-                        let generation = self
-                            .generations
-                            .entry(key)
-                            .and_modify(|g| *g = g.saturating_add(1))
-                            .or_insert(1);
-                        let generation = *generation;
-                        let layer = Layer {
-                            surface: key,
-                            snapshot: snapshot_id,
-                            generation,
+                        let layer = self.layer_for_snapshot(
+                            key,
+                            snapshot_id,
                             width,
                             height,
-                            x: 0,
-                            y: 0,
-                            tile_width: width,
-                            tile_height: height,
                             format,
-                            border: BorderStyle::default(),
-                            src_x: 0,
-                            src_y: 0,
-                            clip: ClipRect::NONE,
-                            dim: 0,
-                            opacity: MAX_WINDOW_OPACITY_MILLI,
-                        };
+                            (0, 0, width, height),
+                        );
                         let (layer_w, layer_h) = (layer.width, layer.height);
                         if self.core.lock_active() && self.lock_phase != SessionLockPhase::Unlocked
                         {
@@ -4963,11 +4911,7 @@ impl SessionState {
                                         self.sync_layer_input();
                                     }
                                     Err(err) => {
-                                        self.rejected_commits =
-                                            self.rejected_commits.saturating_add(1);
-                                        self.record_journal(JournalEvent::CommitRejected {
-                                            reason: state_error_code(&err),
-                                        });
+                                        self.note_commit_rejected(&err);
                                         self.set_last_error(format!("commit rejected: {err:?}"));
                                         self.complete_callbacks_now(callbacks);
                                         self.release_snapshot(snapshot_id);
@@ -4988,10 +4932,7 @@ impl SessionState {
                                 let _ = self.wm_retry_pending();
                             }
                             if self.pending_target.is_some() {
-                                self.rejected_commits = self.rejected_commits.saturating_add(1);
-                                self.record_journal(JournalEvent::CommitRejected {
-                                    reason: state_error_code(&StateError::InFlightFull),
-                                });
+                                self.note_commit_rejected(&StateError::InFlightFull);
                                 self.set_last_error(
                                     "commit rejected: pending scene transaction under backpressure",
                                 );
@@ -5043,10 +4984,7 @@ impl SessionState {
                                     return;
                                 }
                                 Err(err) => {
-                                    self.rejected_commits = self.rejected_commits.saturating_add(1);
-                                    self.record_journal(JournalEvent::CommitRejected {
-                                        reason: state_error_code(&err),
-                                    });
+                                    self.note_commit_rejected(&err);
                                     self.set_last_error(format!("commit rejected: {err:?}"));
                                     self.complete_callbacks_now(callbacks);
                                     self.release_snapshot(snapshot_id);
@@ -5090,10 +5028,7 @@ impl SessionState {
                                 // held by the scene in that case.
                             }
                             Err(err) => {
-                                self.rejected_commits = self.rejected_commits.saturating_add(1);
-                                self.record_journal(JournalEvent::CommitRejected {
-                                    reason: state_error_code(&err),
-                                });
+                                self.note_commit_rejected(&err);
                                 self.set_last_error(format!("commit rejected: {err:?}"));
                                 self.complete_callbacks_now(callbacks);
                                 self.release_snapshot(snapshot_id);
@@ -5101,17 +5036,7 @@ impl SessionState {
                         }
                     }
                     Err(reason) => {
-                        self.rejected_commits = self.rejected_commits.saturating_add(1);
-                        if reason == "aggregate snapshot budget exceeded" {
-                            self.record_journal(JournalEvent::SnapshotBudgetRefused {
-                                live_bytes,
-                                budget_bytes: budget,
-                            });
-                        } else {
-                            self.record_journal(JournalEvent::SnapshotRejected {
-                                reason: snapshot::snapshot_reject_reason(&reason),
-                            });
-                        }
+                        self.note_snapshot_rejected(&reason, live_bytes, budget);
                         self.set_last_error(format!("snapshot rejected: {reason}"));
                         self.complete_callbacks_now(callbacks);
                     }
@@ -5760,6 +5685,7 @@ pub fn run_session(mut config: SessionConfig) -> Result<(), String> {
     let compositor_state = CompositorState::new::<SessionState>(&dh);
     let shm_state = ShmState::new::<SessionState>(&dh, []);
     let activation = XdgActivationState::new::<SessionState>(&dh);
+    let ext_foreign_toplevel_list = ForeignToplevelListState::new::<SessionState>(&dh);
     let _xdg_wm_base_global = dh.create_global::<SessionState, XdgWmBase, ()>(3, ());
     wayland::create_seat_global(&dh);
     wayland::create_data_device_manager_global(&dh);
@@ -5841,6 +5767,8 @@ pub fn run_session(mut config: SessionConfig) -> Result<(), String> {
         idle: idle::IdleAuthority::default(),
         focus_grab: focus_grab::FocusGrabState::default(),
         foreign_toplevel: foreign_toplevel::ForeignToplevelState::default(),
+        ext_foreign_toplevel: ext_foreign_toplevel::ExtForeignToplevelState::default(),
+        ext_foreign_toplevel_list,
         global_shortcuts: global_shortcuts::GlobalShortcutState::default(),
         hyprland_mapping: hyprland_mapping::HyprlandMappingState::default(),
         activation,
@@ -6159,6 +6087,7 @@ pub fn run_session(mut config: SessionConfig) -> Result<(), String> {
             state.service_input_source(Instant::now());
             state.adapter_service();
             state.sync_foreign_toplevels();
+            state.sync_ext_foreign_toplevels();
             state.sync_focus_grab_state();
             state.sync_idle(Instant::now());
             if let Err(e) = display.flush_clients() {
@@ -6360,6 +6289,7 @@ mod tests {
         let compositor_state = CompositorState::new::<SessionState>(&dh);
         let shm_state = ShmState::new::<SessionState>(&dh, []);
         let activation = XdgActivationState::new::<SessionState>(&dh);
+        let ext_foreign_toplevel_list = ForeignToplevelListState::new::<SessionState>(&dh);
         let output_manager_state = OutputManagerState::new_with_xdg_output::<SessionState>(&dh);
         let output = Output::new(
             "HEADLESS-1".to_string(),
@@ -6412,6 +6342,8 @@ mod tests {
             idle: idle::IdleAuthority::default(),
             focus_grab: focus_grab::FocusGrabState::default(),
             foreign_toplevel: foreign_toplevel::ForeignToplevelState::default(),
+            ext_foreign_toplevel: ext_foreign_toplevel::ExtForeignToplevelState::default(),
+            ext_foreign_toplevel_list,
             global_shortcuts: global_shortcuts::GlobalShortcutState::default(),
             hyprland_mapping: hyprland_mapping::HyprlandMappingState::default(),
             activation,

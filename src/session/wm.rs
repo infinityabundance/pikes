@@ -279,6 +279,50 @@ impl SessionState {
         self.apply_input_delta(delta);
     }
 
+    /// Clone the single coalesced pending target, or a fresh target based on
+    /// the accepted WM/layer state, together with whether one was pending.
+    pub(super) fn pending_scene_target(&self) -> (bool, PendingTarget) {
+        let pending = self.pending_target.is_some();
+        let target = self
+            .pending_target
+            .clone()
+            .unwrap_or_else(|| PendingTarget {
+                wm: self.wm.clone(),
+                layers: self.layer_stack.clone(),
+                removals: BTreeSet::new(),
+                commit: None,
+            });
+        (pending, target)
+    }
+
+    fn pending_scene_target_with_wm(&self, wm: Wm) -> PendingTarget {
+        match self.pending_target.clone() {
+            Some(mut pending) => {
+                pending.wm = wm;
+                pending
+            }
+            None => PendingTarget {
+                wm,
+                layers: self.layer_stack.clone(),
+                removals: BTreeSet::new(),
+                commit: None,
+            },
+        }
+    }
+
+    pub(super) fn apply_scene_target_reported(
+        &mut self,
+        target: PendingTarget,
+        superseded: bool,
+        what: &'static str,
+    ) {
+        if let Err(err) = self.apply_scene_target(target, superseded, what, true) {
+            if !Self::wm_error_deferrable(&err) {
+                self.set_last_error(format!("{what} rejected: {err:?}"));
+            }
+        }
+    }
+
     /// Apply one complete scene/WM target transaction. Admission covers the
     /// whole target; an accepted target replaces accepted WM/layer state and
     /// advances input/configures together, a deferrable failure keeps the one
@@ -406,18 +450,7 @@ impl SessionState {
         superseded_pending: bool,
     ) -> Result<(), StateError> {
         candidate.copy_consumed_from(&self.wm);
-        let target = match self.pending_target.clone() {
-            Some(mut pending) => {
-                pending.wm = candidate;
-                pending
-            }
-            None => PendingTarget {
-                wm: candidate,
-                layers: self.layer_stack.clone(),
-                removals: BTreeSet::new(),
-                commit: None,
-            },
-        };
+        let target = self.pending_scene_target_with_wm(candidate);
         self.apply_scene_target(target, superseded_pending, "wm transaction", true)
     }
 
@@ -591,18 +624,7 @@ impl SessionState {
             .unwrap_or_else(|| self.wm.clone());
         candidate.copy_consumed_from(&self.wm);
         candidate.remove_window_in(key, output, area);
-        let mut target = match self.pending_target.clone() {
-            Some(mut pending) => {
-                pending.wm = candidate;
-                pending
-            }
-            None => PendingTarget {
-                wm: candidate,
-                layers: self.layer_stack.clone(),
-                removals: BTreeSet::new(),
-                commit: None,
-            },
-        };
+        let mut target = self.pending_scene_target_with_wm(candidate);
         if target.removals.len() < MAX_LAYERS {
             target.removals.insert(key);
         }
@@ -1288,10 +1310,7 @@ impl SessionState {
         let mut candidate = was_new.then(|| self.wm.clone());
         if let Some(candidate) = candidate.as_mut() {
             if !candidate.map_window_in(key, output, area) {
-                self.rejected_commits = self.rejected_commits.saturating_add(1);
-                self.record_journal(JournalEvent::CommitRejected {
-                    reason: state_error_code(&StateError::LayerLimit),
-                });
+                self.note_commit_rejected(&StateError::LayerLimit);
                 self.set_last_error("commit rejected: LayerLimit");
                 self.complete_callbacks_now(callbacks);
                 self.release_snapshot(layer.snapshot);
@@ -1330,10 +1349,7 @@ impl SessionState {
                 }
             }
             Err(err) => {
-                self.rejected_commits = self.rejected_commits.saturating_add(1);
-                self.record_journal(JournalEvent::CommitRejected {
-                    reason: state_error_code(&err),
-                });
+                self.note_commit_rejected(&err);
                 self.set_last_error(format!("commit rejected: {err:?}"));
                 self.complete_callbacks_now(callbacks);
                 self.release_snapshot(layer.snapshot);
@@ -1358,10 +1374,7 @@ impl SessionState {
             let _ = self.wm_retry_pending();
         }
         if self.pending_target.is_some() {
-            self.rejected_commits = self.rejected_commits.saturating_add(1);
-            self.record_journal(JournalEvent::CommitRejected {
-                reason: state_error_code(&StateError::InFlightFull),
-            });
+            self.note_commit_rejected(&StateError::InFlightFull);
             self.set_last_error("commit rejected: wm transaction pending under backpressure");
             self.complete_callbacks_now(callbacks);
             self.release_snapshot(layer.snapshot);
@@ -1555,10 +1568,7 @@ impl SessionState {
                 None => candidate.map_window_in(key, output, area),
             };
             if !mapped {
-                self.rejected_commits = self.rejected_commits.saturating_add(1);
-                self.record_journal(JournalEvent::CommitRejected {
-                    reason: state_error_code(&StateError::LayerLimit),
-                });
+                self.note_commit_rejected(&StateError::LayerLimit);
                 self.set_last_error("commit rejected: LayerLimit");
                 self.complete_callbacks_now(callbacks);
                 self.release_snapshot(layer.snapshot);
@@ -1646,10 +1656,7 @@ impl SessionState {
                 }
             }
             Err(err) => {
-                self.rejected_commits = self.rejected_commits.saturating_add(1);
-                self.record_journal(JournalEvent::CommitRejected {
-                    reason: state_error_code(&err),
-                });
+                self.note_commit_rejected(&err);
                 self.set_last_error(format!("commit rejected: {err:?}"));
                 self.complete_callbacks_now(callbacks);
                 self.release_snapshot(layer.snapshot);

@@ -5,7 +5,8 @@
 //! handles to Hyprland's synthetic window addresses (`0x<window_id>`, the same
 //! address space as the external `pikes-compat-hypr` adapter). The manager
 //! global is advertised at version 1 alongside the other authority globals.
-//! Pikes does not advertise `ext_foreign_toplevel_list_v1`: a
+//! Pikes advertises only the D277 `ext_foreign_toplevel_list_v1` list/title/
+//! app_id export and does not map its handles through this protocol: a
 //! `get_window_for_toplevel` request still initializes the new handle object
 //! and immediately emits `failed` (bounded valid response).
 //!
@@ -261,8 +262,8 @@ impl Dispatch<HyprlandToplevelMappingManagerV1, MappingManagerData, SessionState
                     data.connection,
                     mapping_handle.id(),
                 );
-                // Pikes does not advertise ext-foreign-toplevel-list-v1, so
-                // no ext toplevel can be resolved: emit the bounded failure.
+                // Ext foreign toplevel handle mapping is outside the D277
+                // export subset: emit the bounded failure.
                 if mapping_handle.is_alive() {
                     mapping_handle.failed();
                 }

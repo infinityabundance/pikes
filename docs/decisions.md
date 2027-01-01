@@ -21632,3 +21632,111 @@ Omarchy edit, no diagnose schema change (`field_count=76`), no minification.
   activation changes focus; layer/lock/unmapped targets focus; consumed tokens
   replay; activation bypasses `wm_handle_command` or lock/focus-grab guards; or
   budgets require a ceiling change.
+
+## D277 — Measured authority consolidation and bounded `ext_foreign_toplevel_list_v1` global
+
+- **Decision.** First run a measured behavior-preserving authority
+  consolidation, then implement the real bounded `ext_foreign_toplevel_list_v1`
+  (v1) authority global:
+  - Consolidation (52,361 → 52,183, 178 SLOC freed before the feature; no
+    tests or ceilings changed): `SessionState::note_commit_rejected` and
+    `note_snapshot_rejected` centralize the exact rejected-commit /
+    snapshot-budget journal increment + record shape; `pending_scene_target`,
+    `pending_scene_target_with_wm` and `apply_scene_target_reported` unify the
+    single pending-target clone/construction and non-deferrable error reporting;
+    `layer_for_snapshot` centralizes layer construction with its generation
+    bump; `src/session/wayland.rs` uses the same `debug_data!` macro idiom as
+    `selection.rs` for its simple Debug impls. During binary-budget
+    verification, `sort_lock_content_order` replaced the general `sort_by_key`
+    monomorphization for the bounded lock content order with a stable
+    insertion sort over the fixed output set (same stable ascending slot
+    order; net +17 SLOC, ~49 KB less stripped binary). Every
+    accepted input, reply/error literal, validation order, event/order, state
+    transition and journal/log format is preserved; existing tests are
+    unchanged and pass.
+  - `SessionState` owns `ext_foreign_toplevel_list:
+    ForeignToplevelListState`, constructed once beside the other globals in
+    `src/session/mod.rs` with `ForeignToplevelListState::new::<SessionState>(&dh)`
+    (and in the unit test session constructor). New
+    `src/session/ext_foreign_toplevel.rs` implements
+    `ForeignToplevelListHandler` and `smithay::delegate_foreign_toplevel_list!`;
+    no crate, Cargo manifest or `Cargo.lock` change.
+  - Sync semantics: a separate `sync_ext_foreign_toplevels()` runs every
+    event-loop iteration beside the unchanged legacy
+    `sync_foreign_toplevels()` (the legacy manager still returns early when no
+    manager is bound). When `--wm` is enabled it takes the current set from
+    `Wm::workspace_windows` across all `workspace_slots` (ordinary WM windows
+    only; layer-shell, lock and non-WM surfaces are never included); when WM
+    is disabled it closes all handles. New windows get a Smithay
+    `new_toplevel::<SessionState>(title, app_id)` handle (unique 32-char
+    alphanumeric identifier; Smithay emits identifier/title/app_id/done to
+    live list instances and new binds); changed title/app_id emit only the
+    changed property plus one `done`; disappeared or closed handles call
+    `remove_toplevel()` (`closed` + removal from the Smithay list) and
+    `cleanup_closed_handles()` every sync. Records are a bounded `Vec` keyed
+    by live `SurfaceKey` (one per WM window, ≤ `MAX_LAYERS`), so handles
+    cannot accumulate; a stale closed handle is never reused and a remap gets
+    a fresh handle/identifier. Lock state adds no gating or extra fields
+    (consistent with the legacy wlr manager: only ordinary WM title/app_id are
+    exposed; the ext protocol has no activated/fullscreen states). Client
+    disconnect cleanup is handled by Smithay/wayland-server resource
+    destruction callbacks. The Hyprland `get_window_for_toplevel` ext request
+    remains a bounded `failed` response (mapping extension not added; source
+    comments updated truthfully).
+- **Alternatives.** Hand-implementing the ext protocol (rejected: uses the
+  pinned Smithay implementation); a `BTreeMap` handle map (rejected for the
+  bounded Vec: one record per live ordinary WM window, also avoided generic
+  map code size); exposing layer/lock surfaces or adding state flags
+  (rejected: protocol has none and legacy privacy scope is WM windows only);
+  revising ceilings (rejected: final authority 52,290/52,400 and stripped
+  binary 4,670,328/4,700,000 fit existing headroom after measured
+  consolidation).
+- **Acceptance.** New `tests/ext_foreign_toplevel_list.rs` (real
+  `wayland-client` binding at 1..=1, two mapped WM toplevels with
+  identifier/title/app_id/done, title/app_id update with done, no layer-shell
+  handle, destroy/unmap `closed`, remap fresh unique identifier/stable
+  handles); focused lab targets `ext_foreign_toplevel_list` 5/0 (2 new + 3
+  shared perf), `xdg_activation` 7/0, `foreign_toplevel` 8/0,
+  `hypr_ipc_adapter` 40/0, `session_lock` 22/0/1 ignored, `wm` 31/0,
+  `integration` 27/0; `sh /pikes/lab/ipc_consumer_audit.sh` PASS (`rows=107
+  citations=188 content_matches=107 citation_matches=188 evidence_symbols=48
+  uncovered_dynamic=0 uncovered_companion=0 pinned_quickshell=0.3.2
+  verdict=PASS`); full `./lab/run test` PASS (`test-1798817302`, 128 s,
+  peak 3,923,476,480 B, oom_kill 0) 1,065/0/61; `./lab/run fmt` PASS;
+  targeted clippy (`cargo clippy --locked --offline --features lab-hooks --lib
+  --test ext_foreign_toplevel_list -- -D warnings`) PASS; `./lab/run budget`
+  PASS (`budget-1798817436`): authority 52,290/52,400 SLOC (110 headroom),
+  adapter Rust 13,449/13,450 unchanged, Lua shim 2,201/2,250, renderer
+  2,397/2,400, nested presenter 1,339/1,365, client presentation 3,166/3,300,
+  deployment 72,641/72,800; authority stripped 4,670,328/4,700,000 B,
+  deployment stripped 6,528,544/6,650,000 B, ready RSS 6,084/6,656 KiB, idle
+  0 ns/0 ctx. The pre-existing informational `bench:
+  split_cpu_budget_5pct=FAIL overhead_pct=10.0` line is unchanged.
+- **Reverse if:** handles can leak or grow past the live WM set; a layer-shell,
+  lock or non-WM surface is exported; a closed handle or identifier is reused;
+  `closed` is not sent on window disappearance; legacy
+  `zwlr_foreign_toplevel_manager_v1` behavior changes; or consolidation changes
+  any accepted input, literal, validation order, event/order, state transition
+  or journal/log format, or budgets need a ceiling revision.
+- **Non-claims.** No differential/oracle/compat-court run, real shell/portal
+  consumer run, or live `wayland-info` re-measurement (historical 18/71 counts
+  remain pre-D276/D277); `lab/compat-requirements/requirements-v3.tsv` was not
+  edited and no Verified parity is claimed. The global exports only
+  identifier/title/app_id/done/closed for ordinary WM windows; no
+  activated/fullscreen state, image-capture source or Hyprland ext mapping
+  extension is implemented. Full clippy still reports the pre-existing
+  unrelated `unusual_byte_groupings` errors in `src/session/adapter_ipc.rs`
+  test literals (changed targets are clippy-clean). Remaining missing required
+  app-interop protocols are the D276 historical list minus
+  `ext_foreign_toplevel_list_v1` (including
+  `wp_cursor_shape_manager_v1`, `wp_viewporter`,
+  `wp_fractional_scale_manager_v1`, `zwp_linux_dmabuf_v1`, `xdg_wm_dialog_v1`,
+  `zwp_text_input_manager_v3`, `zwp_keyboard_shortcuts_inhibit_manager_v1`,
+  `zwp_pointer_constraints_v1`, `zwp_relative_pointer_manager_v1`,
+  `zwp_pointer_gestures_v1`, `zwlr_virtual_pointer_manager_v1`,
+  `zwp_virtual_keyboard_manager_v1`, `zwlr_screencopy_manager_v1`,
+  `ext_image_copy_capture_manager_v1`, `xwayland_shell_v1`), plus the
+  manifest's `ext_foreign_toplevel_image_capture_source_manager_v1`,
+  `ext_output_image_capture_source_manager_v1`,
+  `hyprland_toplevel_export_manager_v1` and
+  `wp_single_pixel_buffer_manager_v1` rows.

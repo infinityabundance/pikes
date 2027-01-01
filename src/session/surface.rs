@@ -2406,32 +2406,14 @@ impl SessionState {
         let snapshot_result = self.commit_client_snapshot(key, &buffer, damage, live_bytes, budget);
         buffer.release();
         match snapshot_result {
-            Ok((snapshot_id, width, height, format)) => {
-                let generation = self
-                    .generations
-                    .entry(key)
-                    .and_modify(|g| *g = g.saturating_add(1))
-                    .or_insert(1);
-                let generation = *generation;
-                Some(Layer {
-                    surface: key,
-                    snapshot: snapshot_id,
-                    generation,
-                    width,
-                    height,
-                    x: 0,
-                    y: 0,
-                    tile_width: width,
-                    tile_height: height,
-                    format,
-                    border: BorderStyle::default(),
-                    src_x: 0,
-                    src_y: 0,
-                    clip: ClipRect::NONE,
-                    dim: 0,
-                    opacity: MAX_WINDOW_OPACITY_MILLI,
-                })
-            }
+            Ok((snapshot_id, width, height, format)) => Some(self.layer_for_snapshot(
+                key,
+                snapshot_id,
+                width,
+                height,
+                format,
+                (0, 0, width, height),
+            )),
             Err(reason) => {
                 if reason == "aggregate snapshot budget exceeded" {
                     self.record_journal(JournalEvent::SnapshotBudgetRefused {
@@ -2606,10 +2588,7 @@ impl SessionState {
                 let Some(layer) =
                     self.snapshot_commit_layer(root_key, buffer.clone(), &root_damage)
                 else {
-                    self.rejected_commits = self.rejected_commits.saturating_add(1);
-                    self.record_journal(JournalEvent::CommitRejected {
-                        reason: state_error_code(&StateError::InvalidGeometry),
-                    });
+                    self.note_commit_rejected(&StateError::InvalidGeometry);
                     self.complete_callbacks_now(root_callbacks);
                     return;
                 };
@@ -2682,10 +2661,7 @@ impl SessionState {
                     }
                     Err(err) => {
                         self.release_snapshot(layer.snapshot);
-                        self.rejected_commits = self.rejected_commits.saturating_add(1);
-                        self.record_journal(JournalEvent::CommitRejected {
-                            reason: state_error_code(&err),
-                        });
+                        self.note_commit_rejected(&err);
                         self.set_last_error(format!("commit rejected: {err:?}"));
                         self.complete_callbacks_now(root_callbacks);
                     }
@@ -2842,10 +2818,7 @@ impl SessionState {
             self.release_commit_layers(&commits);
             self.complete_callbacks_now(callbacks);
             self.complete_callbacks_now(complete_now);
-            self.rejected_commits = self.rejected_commits.saturating_add(1);
-            self.record_journal(JournalEvent::CommitRejected {
-                reason: state_error_code(&StateError::InvalidGeometry),
-            });
+            self.note_commit_rejected(&StateError::InvalidGeometry);
             return;
         }
         if commits.is_empty() && !root_unmapped {
@@ -3011,10 +2984,7 @@ impl SessionState {
                 }
                 Err(err) => {
                     self.release_commit_layers(&commits);
-                    self.rejected_commits = self.rejected_commits.saturating_add(1);
-                    self.record_journal(JournalEvent::CommitRejected {
-                        reason: state_error_code(&err),
-                    });
+                    self.note_commit_rejected(&err);
                     self.set_last_error(format!("hierarchy unmap rejected: {err:?}"));
                     self.complete_callbacks_now(complete_now);
                     self.complete_callbacks_now(callbacks);
@@ -3037,10 +3007,7 @@ impl SessionState {
                 let area = self.usable_area_for(&self.layer_stack);
                 if !candidate_wm.map_window_in(root_key, output, area) {
                     self.release_commit_layers(&commits);
-                    self.rejected_commits = self.rejected_commits.saturating_add(1);
-                    self.record_journal(JournalEvent::CommitRejected {
-                        reason: state_error_code(&StateError::LayerLimit),
-                    });
+                    self.note_commit_rejected(&StateError::LayerLimit);
                     self.set_last_error("commit rejected: LayerLimit");
                     self.complete_callbacks_now(callbacks);
                     self.complete_callbacks_now(complete_now);
@@ -3072,10 +3039,7 @@ impl SessionState {
                 }
                 Err(err) => {
                     self.release_commit_layers(&commits);
-                    self.rejected_commits = self.rejected_commits.saturating_add(1);
-                    self.record_journal(JournalEvent::CommitRejected {
-                        reason: state_error_code(&err),
-                    });
+                    self.note_commit_rejected(&err);
                     self.set_last_error(format!("hierarchy commit rejected: {err:?}"));
                     self.complete_callbacks_now(callbacks);
                     self.complete_callbacks_now(complete_now);
@@ -3109,10 +3073,7 @@ impl SessionState {
             }
             if self.pending_target.is_some() {
                 self.release_commit_layers(&commits);
-                self.rejected_commits = self.rejected_commits.saturating_add(1);
-                self.record_journal(JournalEvent::CommitRejected {
-                    reason: state_error_code(&StateError::InFlightFull),
-                });
+                self.note_commit_rejected(&StateError::InFlightFull);
                 self.set_last_error("commit rejected: wm transaction pending under backpressure");
                 self.complete_callbacks_now(callbacks);
                 self.complete_callbacks_now(complete_now);
@@ -3147,10 +3108,7 @@ impl SessionState {
                 let mut wm_candidate = self.wm.clone();
                 if !wm_candidate.map_window_in(root_key, output, area) {
                     self.release_commit_layers(&commits);
-                    self.rejected_commits = self.rejected_commits.saturating_add(1);
-                    self.record_journal(JournalEvent::CommitRejected {
-                        reason: state_error_code(&StateError::LayerLimit),
-                    });
+                    self.note_commit_rejected(&StateError::LayerLimit);
                     self.set_last_error("commit rejected: LayerLimit");
                     self.complete_callbacks_now(callbacks);
                     self.complete_callbacks_now(complete_now);
@@ -3257,10 +3215,7 @@ impl SessionState {
             }
             Err(err) => {
                 self.release_commit_layers(&commits);
-                self.rejected_commits = self.rejected_commits.saturating_add(1);
-                self.record_journal(JournalEvent::CommitRejected {
-                    reason: state_error_code(&err),
-                });
+                self.note_commit_rejected(&err);
                 self.set_last_error(format!("commit rejected: {err:?}"));
                 self.complete_callbacks_now(callbacks);
                 self.complete_callbacks_now(complete_now);
