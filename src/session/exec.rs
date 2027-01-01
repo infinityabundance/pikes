@@ -318,10 +318,6 @@ impl SessionExec {
         self.children.len()
     }
 
-    pub(super) fn has_live_children(&self) -> bool {
-        !self.children.is_empty()
-    }
-
     /// True only when at least one child lacks a pidfd and needs the bounded
     /// polling fallback; normal children wake the authority via their pidfd.
     pub(super) fn needs_reap_poll(&self) -> bool {

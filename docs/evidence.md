@@ -20025,3 +20025,19 @@ no host devices, no Python). Artifacts are fresh under `lab/artifacts/`.
 - **Non-claims.** Live Hyprland focus-history ordering for cycle_next is not
   separately differentially observed; the mapping reuses the already-tested
   authority focus-cycle operation.
+
+## D266 — Bounded `omarchy-group` command and `hl.dsp.group.*` IPC dispatch
+
+- **Validation actually run.** `pikes-compat-hypr` 32/0 (new mappings:
+  `hl.dsp.group.toggle/next/prev()`, `hl.dsp.group.active({ index = 2 })` ->
+  `omarchy-group ...`, plus invalid index/extra-field rejections);
+  `wm_groups_configured_bindings_pixels_focus_recovery_and_lock` PASS with new
+  real control-socket steps `omarchy-group prev/next/active 1/2` verified by
+  layout and rendered pixels and `active 0/9`/`bogus` rejected; full
+  `./lab/run test` PASS (`test-1798806127`, 119 s, peak 3,462,782,976 B,
+  oom_kill 0) 1,028/0/61; `ipc_consumer_audit.sh` PASS `rows=107`; budget PASS:
+  authority 52,394/52,400, adapter Rust 13,427/13,450, deployment
+  72,723/72,800.
+- **Non-claims.** Group move in/out via IPC (`Q104`) remains open; authority
+  `move-out` is supported at the control command but not yet mapped to
+  `hl.dsp.window.move({ out_of_group = true })` pending budget/work.

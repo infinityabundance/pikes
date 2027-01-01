@@ -21220,3 +21220,30 @@ Omarchy edit, no diagnose schema change (`field_count=76`), no minification.
   13 Partial / 40 Missing.
 - **Reverse if:** live differential shows Hyprland cycle_next focus-history
   semantics differ from Pikes `FocusNext`/`FocusPrev` ordering.
+
+## D266 — Bounded `omarchy-group` command and `hl.dsp.group.*` IPC dispatch
+
+- **Decision.** Add one bounded authority control command `omarchy-group
+  toggle|next|prev|move-out|active N` (N 1..=8) that reuses existing
+  `WmCommand` group operations, and map pinned Hyprland IPC dispatch
+  `hl.dsp.group.toggle()/next()/prev()/active({ index = N })`
+  (`Q93`..`Q96`) onto it. Remove the unused `SessionExec::has_live_children`
+  method to make authority room; no new authority primitive and no duplicated
+  group logic. Unknown actions, extra arguments, and out-of-range indices
+  reject with bounded `err invalid group` lines; lock/WM guards use the shared
+  `wm_control_ready` path.
+- **Alternatives.** Letting the adapter drive Lua callbacks for group actions
+  (rejected: group operations are authority WM state); adding new WmCommand
+  variants (rejected: existing GroupToggle/Next/Prev/Active already implement
+  the behaviour and are pixel/focus/recovery tested); storing group state in
+  the adapter (rejected).
+- **Acceptance.** Adapter unit mappings for toggle/next/prev/active and
+  rejection cases PASS (`pikes-compat-hypr` 32/0); real two-window group test
+  extended to drive `omarchy-group prev/next/active 1/2` with exact layouts/pixels
+  and invalid 0/9/bogus rejections PASS; `ipc_consumer_audit.sh` PASS
+  (`rows=107`); full `./lab/run test` 1,028/0/61 (`test-1798806127`); budget
+  PASS: authority 52,394/52,400, adapter 13,427/13,450, deployment
+  72,723/72,800. Inventory now 58 Implemented / 13 Partial / 36 Missing.
+- **Reverse if:** a live differential shows Hyprland group semantics differ
+  from the authority's existing tested group model, or authority budget no
+  longer permits the command without consolidation.

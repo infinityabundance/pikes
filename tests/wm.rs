@@ -5676,6 +5676,35 @@ fn wm_groups_configured_bindings_pixels_focus_recovery_and_lock() {
         "group ctrl next pixels",
     );
 
+    // IPC control group command reuses the same authority group operations.
+    assert_eq!(sess.ctl("omarchy-group prev").trim(), "ok wm-group");
+    wait_layout(
+        &sess,
+        group_single_visible(&key_a, &key_b, true),
+        "ctl group prev -> A",
+    );
+    assert_eq!(sess.ctl("omarchy-group next").trim(), "ok wm-group");
+    wait_layout(
+        &sess,
+        group_single_visible(&key_b, &key_a, true),
+        "ctl group next -> B",
+    );
+    assert_eq!(sess.ctl("omarchy-group active 2").trim(), "ok wm-group");
+    wait_layout(
+        &sess,
+        group_single_visible(&key_a, &key_b, true),
+        "ctl group active 2 -> A",
+    );
+    assert_eq!(sess.ctl("omarchy-group active 1").trim(), "ok wm-group");
+    wait_layout(
+        &sess,
+        group_single_visible(&key_b, &key_a, true),
+        "ctl group active 1 -> B",
+    );
+    assert!(sess.ctl("omarchy-group active 0").starts_with("err "));
+    assert!(sess.ctl("omarchy-group active 9").starts_with("err "));
+    assert!(sess.ctl("omarchy-group bogus").starts_with("err "));
+
     // Move active window B out of the group: remaining one-member group
     // collapses and both windows tile side by side again (A left, B right).
     input.shortcut(MOD_SUPER_ALT, KEY_G);

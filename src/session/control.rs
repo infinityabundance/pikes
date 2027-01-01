@@ -9,7 +9,7 @@ use super::exec::{self, ExecStatus};
 use super::*;
 use crate::core::wm::{
     valid_window_tag, Direction, FullscreenMode, SpecialWorkspaceName, WorkspaceLayout,
-    MAX_FLOAT_COORD, MAX_FLOAT_DIMENSION, MAX_FLOAT_REL_STEP, MAX_RESIZE_PIXELS,
+    MAX_FLOAT_COORD, MAX_FLOAT_DIMENSION, MAX_FLOAT_REL_STEP, MAX_GROUP_MEMBERS, MAX_RESIZE_PIXELS,
     MAX_SPECIAL_WORKSPACES,
 };
 use adapter_ipc::AdapterAction;
@@ -291,6 +291,25 @@ impl SessionState {
                 }
                 self.wm_handle_command(command);
                 format!("ok wm-focus {direction}\n")
+            }
+            Some("omarchy-group") => {
+                let (action, arg, extra) = (parts.next(), parts.next(), parts.next());
+                let command = match (action, arg, extra) {
+                    (Some("toggle"), None, None) => WmCommand::GroupToggle,
+                    (Some("next"), None, None) => WmCommand::GroupNext,
+                    (Some("prev"), None, None) => WmCommand::GroupPrev,
+                    (Some("move-out"), None, None) => WmCommand::GroupMoveOut,
+                    (Some("active"), Some(raw), None) => match raw.parse::<usize>() {
+                        Ok(index @ 1..=MAX_GROUP_MEMBERS) => WmCommand::GroupActive(index - 1),
+                        _ => return ControlDispatch::Reply("err invalid group\n".to_string()),
+                    },
+                    _ => return ControlDispatch::Reply("err invalid group\n".to_string()),
+                };
+                if let Some(err) = self.wm_control_ready() {
+                    return ControlDispatch::Reply(err.to_string());
+                }
+                self.wm_handle_command(command);
+                "ok wm-group\n".to_string()
             }
             Some("omarchy-focus-window") => match self.dispatch_window_command(
                 parts,

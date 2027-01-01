@@ -193,6 +193,8 @@ pub enum DispatchAction {
     FocusDirection(Direction),
     FocusWindow(u64),
     FocusCycle(bool),
+    Group(&'static str),
+    GroupActive(u32),
     MoveWindow {
         window: u64,
         workspace: u32,
@@ -273,6 +275,8 @@ impl DispatchAction {
                 "omarchy-focus {}",
                 if *next { "next" } else { "prev" }
             )),
+            DispatchAction::Group(action) => Some(format!("omarchy-group {action}")),
+            DispatchAction::GroupActive(index) => Some(format!("omarchy-group active {index}")),
             DispatchAction::MoveWindow {
                 window,
                 workspace,
@@ -1603,6 +1607,9 @@ pub fn parse_dispatch(
             ["window", "close"] => Ok(DispatchAction::CloseWindow(window)),
             ["window", "bring_to_top"] => Ok(DispatchAction::AlterZorder { window, top: true }),
             ["window", "cycle_next"] => Ok(DispatchAction::FocusCycle(true)),
+            ["group", "toggle"] => Ok(DispatchAction::Group("toggle")),
+            ["group", "next"] => Ok(DispatchAction::Group("next")),
+            ["group", "prev"] => Ok(DispatchAction::Group("prev")),
             _ => Err(ERR_UNSUPPORTED),
         };
     }
@@ -1767,6 +1774,16 @@ pub fn parse_dispatch(
                 None => true,
                 Some(value) => expect_bool(value)?,
             }))
+        }
+        ["group", "active"] => {
+            if !fields_ok(&fields, &["index"], &["index"]) {
+                return Err(ERR_UNSUPPORTED);
+            }
+            let index = expect_int(&fields["index"])?;
+            if !(1..=8).contains(&index) {
+                return Err(ERR_UNSUPPORTED);
+            }
+            Ok(DispatchAction::GroupActive(index as u32))
         }
         ["window", "float"] => {
             if !fields_ok(&fields, &["action"], &["action", "window"]) {
@@ -2792,6 +2809,13 @@ mod tests {
                 "hl.dsp.window.cycle_next({ next = true })",
                 Some("omarchy-focus next"),
             ),
+            ("hl.dsp.group.toggle()", Some("omarchy-group toggle")),
+            ("hl.dsp.group.next()", Some("omarchy-group next")),
+            ("hl.dsp.group.prev()", Some("omarchy-group prev")),
+            (
+                "hl.dsp.group.active({ index = 2 })",
+                Some("omarchy-group active 2"),
+            ),
             (
                 "hl.dsp.window.move({ workspace = \"2\" })",
                 Some("omarchy-move-window 26 2 follow"),
@@ -3133,6 +3157,10 @@ mod tests {
             "hl.dsp.window.move({ workspace = \"2\", follow = false, window = \"address:0x1a\", monitor = \"HEADLESS-1\" })",
             "hl.dsp.window.move({ workspace = \"2\", workspace = \"3\", window = \"address:0x1a\" })",
             "hl.dsp.window.close({ window = \"address:0x1a\", extra = true })",
+            "hl.dsp.group.active({ index = 0 })",
+            "hl.dsp.group.active({ index = 9 })",
+            "hl.dsp.group.active({ index = 1, extra = 2 })",
+            "hl.dsp.group.toggle({})",
             "hl.dsp.window.float({ window = \"address:0x1a\" })",
             "hl.dsp.window.float({ action = \"on\", window = \"address:0x1a\", extra = true })",
             "hl.dsp.window.fullscreen({ mode = \"maximized\", action = \"bogus\", window = \"address:0x1a\" })",
