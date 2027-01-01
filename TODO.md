@@ -2001,9 +2001,20 @@ enforcement, resolution-aware outputs), but the reviewer confirmed:
   `/proc/<pid>/stat` field 5/22, validated before TERM/KILL; unverifiable/
   stale records never signalled; startup replies `accepted_once=1`,
   `service_initialized=unknown`; status adds explicit unknown readiness field.)
-- [ ] Move reaping to event-driven `SIGCHLD`/notify or the authority's
+- [x] Move reaping to event-driven `SIGCHLD`/notify or the authority's
   existing event loop without periodic polling (residual 50 ms reaper timer
   remains from D225; tracked for the idle-wakeup programme).
+  **D257 implementation:** each `SessionExec` child gets a rustix `pidfd_open`
+  descriptor; the authority polls child pidfds in its existing `poll()` loop
+  and reaps on readiness via `PollTarget::SessionChild`. The 50 ms timer is
+  kept only as a bounded fallback when `pidfd_open` fails, exposed as
+  `needs_reap_poll()`. Unit test
+  `child_exit_wakes_pidfd_without_reap_poll_timer` proves no timer is needed
+  and the pidfd becomes readable on exit. Lab: `--lib session::exec` 8/0,
+  `session_env` 8/0, `architecture_budget` 6/0, `./lab/run budget` PASS
+  (authority 52,379/52,400, deployment 72,619/72,800 SLOC after deliberate
+  measured ceiling revision 72,600->72,800, deployment stripped 6,426,632/
+  6,650,000 B, ready RSS 5,760/6,656 KiB, idle 0 ns/0 context switches).
 
 ### B. Full-resolution real applications, layers and capture (Priority 2)
 - [x] Make client/layer-surface resource admission proportional to the actual

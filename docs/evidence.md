@@ -19661,3 +19661,27 @@ no host devices, no Python). Artifacts are fresh under `lab/artifacts/`.
   differential are not claimed; full-resolution stock wallpaper image assets
   are not used (solid full-resolution layer fixtures), and separate resize
   operations beyond the court's transition steps are not claimed.
+
+## D257 — event-driven SessionExec child reaping via pidfd
+
+- **What changed.** `SessionChild` now owns an optional `OwnedFd` pidfd
+  created with `rustix::process::pidfd_open` at spawn. The authority poll
+  loop adds every child pidfd and handles `PollTarget::SessionChild` by
+  calling `SessionExec::reap()`; `next_timeout` requests the 50 ms
+  `REAP_POLL_INTERVAL` only when a child lacks a pidfd
+  (`needs_reap_poll()`), preserving a bounded fallback for unsupported
+  kernels. `lab/budgets.env` deployment SLOC ceiling deliberately revised
+  72,600 -> 72,800 with recorded rationale (measured 72,619, 181 headroom);
+  authority stayed within its unchanged 52,400 ceiling (52,379).
+- **Validation actually run.** `cargo fmt --all -- --check` PASS; `--lib
+  session::exec` 8/0 including new
+  `child_exit_wakes_pidfd_without_reap_poll_timer`; `--test session_env` 8/0;
+  `--test architecture_budget` 6/0; `./lab/run budget` **PASS**
+  (`budget-1798796843`): audit SLOC authority 52,379/52,400, deployment
+  72,619/72,800, stripped authority 4,602,440/4,700,000 B, stripped deployment
+  6,426,632/6,650,000 B, adapter 1,162,432/1,220,000 B, hypr adapter
+  661,760/695,800 B, ready RSS 5,760/6,656 KiB, idle CPU 0 ns / 0 context
+  switches, perf court 25 trials all targets ok, invariants held.
+- **Non-claims.** Retired-worker quarantine still uses its bounded poll timer
+  while a quarantined worker is unreaped; the fallback 50 ms timer remains for
+  pidfd-less kernels; no new latency measurement claim.

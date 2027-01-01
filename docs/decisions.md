@@ -20830,3 +20830,24 @@ Omarchy edit, no diagnose schema change (`field_count=76`), no minification.
 - **Reverse if:** any deployment loosens `group_add`, exposes the shadow seed
   to the guest user, probes PAM with a fake permit, omits `/run/faillock`, or
   claims capture-during-recovery/lockout-retry evidence without running it.
+
+## D257 — event-driven SessionExec child lifecycle via pidfd
+
+- **Decision.** Give every launched child a pidfd and poll it in the
+  authority's existing poll loop; keep the 50 ms poll timer only as a fallback
+  when `pidfd_open` fails. Deliberately revise the deployment SLOC ceiling
+  72,600 -> 72,800 (measured 72,619; 181 headroom) rather than compress the
+  new watch code; the authority ceiling is unchanged and measured
+  52,379/52,400.
+- **Alternatives.** SIGCHLD self-pipe/signalfd (rejected: would add signal
+  handler state to the authority); keeping the 50 ms poll (rejected: periodic
+  idle wakeups with live session children, contrary to the event-driven
+  programme); hiding the timer behind an unconditional blocking wait
+  (rejected: input/presentation must stay non-blocking).
+- **Acceptance.** pidfd unit test proves exit wake without timer; `budget`
+  PASS including idle 0 ns / 0 context switches, deployment stripped
+  6,426,632/6,650,000 B, all perf-court targets ok. Retired-worker quarantine
+  poll remains bounded and separate.
+- **Reverse if:** the fallback path becomes the normal path, child exits stop
+  reaping promptly, pidfds leak across spawn/reap, or the budget revision is
+  used to absorb unrelated growth.

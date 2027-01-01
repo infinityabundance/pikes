@@ -10,12 +10,13 @@
 //! KILL after a bounded grace). Adapter exit/replacement never affects them.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::os::fd::OwnedFd;
 use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 
-use rustix::process::{kill_process_group, Pid, Signal};
+use rustix::process::{kill_process_group, pidfd_open, Pid, PidfdFlags, Signal};
 
 pub(super) const MAX_SESSION_CHILDREN: usize = 128;
 pub(super) const MAX_COMMAND_BYTES: usize = 1024;
@@ -185,6 +186,7 @@ struct SessionChild {
     pgid: u32,
     start_time: Option<u64>,
     locker_launcher: bool,
+    pidfd: Option<OwnedFd>,
 }
 
 impl SessionChild {
@@ -318,6 +320,18 @@ impl SessionExec {
 
     pub(super) fn has_live_children(&self) -> bool {
         !self.children.is_empty()
+    }
+
+    /// True only when at least one child lacks a pidfd and needs the bounded
+    /// polling fallback; normal children wake the authority via their pidfd.
+    pub(super) fn needs_reap_poll(&self) -> bool {
+        self.children.iter().any(|child| child.pidfd.is_none())
+    }
+
+    pub(super) fn child_pidfds(&self) -> impl Iterator<Item = &OwnedFd> {
+        self.children
+            .iter()
+            .filter_map(|child| child.pidfd.as_ref())
     }
 
     /// Process group of the single live marked locker-launcher session child,
@@ -495,11 +509,14 @@ impl SessionExec {
             Ok(child) => {
                 let pid = child.id();
                 let start_time = read_start_time(pid);
+                let pidfd = Pid::from_raw(pid as i32)
+                    .and_then(|pid| pidfd_open(pid, PidfdFlags::empty()).ok());
                 self.children.push(SessionChild {
                     child,
                     pgid: pid,
                     start_time,
                     locker_launcher,
+                    pidfd,
                 });
                 if let Some(index) = startup {
                     self.startup_done.insert(index);
@@ -731,6 +748,41 @@ mod tests {
         assert!(exec
             .set_env_var("BIG", &"x".repeat(MAX_ENV_VALUE_BYTES + 1), false)
             .is_err());
+    }
+
+    #[test]
+    fn child_exit_wakes_pidfd_without_reap_poll_timer() {
+        use rustix::event::{poll, PollFd, PollFlags, Timespec};
+        use std::time::Instant;
+
+        let mut exec = new_exec();
+        assert!(matches!(
+            exec.exec("true", None, false),
+            ExecStatus::Spawned(_)
+        ));
+        assert!(
+            !exec.needs_reap_poll(),
+            "pidfd path must not need the timer"
+        );
+        let pidfd = exec.child_pidfds().next().expect("child pidfd");
+        let mut fds = [PollFd::new(pidfd, PollFlags::IN)];
+        let timeout = Timespec::try_from(Duration::from_millis(100)).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut readable = false;
+        while Instant::now() < deadline {
+            poll(&mut fds, Some(&timeout)).expect("poll child pidfd");
+            if fds[0]
+                .revents()
+                .intersects(PollFlags::IN | PollFlags::HUP | PollFlags::ERR)
+            {
+                readable = true;
+                break;
+            }
+        }
+        assert!(readable, "pidfd must become readable when the child exits");
+        exec.reap();
+        assert_eq!(exec.live_count(), 0);
+        assert_eq!(exec.reaped_total(), 1);
     }
 
     #[test]

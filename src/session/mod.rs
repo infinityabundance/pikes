@@ -5340,7 +5340,7 @@ impl SessionState {
         if let Some(deadline) = self.adapter.reload_next_deadline() {
             consider(deadline);
         }
-        if self.session_exec.has_live_children() {
+        if self.session_exec.needs_reap_poll() {
             consider(now + exec::REAP_POLL_INTERVAL);
         }
         for pending in &self.pending_maps {
@@ -6191,6 +6191,10 @@ pub fn run_session(mut config: SessionConfig) -> Result<(), String> {
                         targets.push(PollTarget::Retired(i));
                     }
                 }
+                for pidfd in state.session_exec.child_pidfds() {
+                    pfds.push(PollFd::new(pidfd, PollFlags::IN));
+                    targets.push(PollTarget::SessionChild);
+                }
                 match poll(&mut pfds, timeout_ts.as_ref()) {
                     Ok(_) => {}
                     Err(rustix::io::Errno::INTR) => continue,
@@ -6236,6 +6240,7 @@ pub fn run_session(mut config: SessionConfig) -> Result<(), String> {
                         state.service_input_source(Instant::now());
                     }
                     PollTarget::ControlPending => {}
+                    PollTarget::SessionChild => state.session_exec.reap(),
                     PollTarget::WorkerIpc => {
                         state.drain_current_worker();
                     }
@@ -6279,6 +6284,7 @@ enum PollTarget {
     InputSource,
     InputSourcePending,
     ControlPending,
+    SessionChild,
     WorkerIpc,
     Retired(usize),
 }
