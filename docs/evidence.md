@@ -19495,3 +19495,46 @@ no host devices, no Python). Artifacts are fresh under `lab/artifacts/`.
   reachability, not through running real `dbus-daemon`/PipeWire daemons in
   the bounded lab image (it has `dbus-daemon`/`pactl` but no `pipewire`); no
   live Docker rebuild, lock-screen, differential parity or performance claim.
+
+## D257 — live rebuilt Pikes desktop, bounded startup callback timeout and live digest verification
+
+- **What changed.** `src/bin/pikes-compat-lua.rs` adds bounded
+  `--callback-timeout-ms N` (clamped 200..=30000 ms, default unchanged
+  250 ms) for the Lua callback deadline, consolidating the four pending-call
+  initializers and timeout parsing; `deploy/pikes/scripts/viewer-session.sh`
+  and `deploy/comparison/scripts/candidate-session.sh` pass
+  `--callback-timeout-ms 8000` for the emulated deployment. This fixes live
+  failure of stock startup callbacks 2/29 (monitor-workspaces/monitor-settings/
+  helpers) under TCG.
+- **Live failure observed first (fail-closed proof).** Rebuilt image boot with
+  the previous 250 ms deadline produced `lua_startup_callbacks=1`,
+  `lua_startup_complete=no runtime_ended=yes`, Lua log
+  `callback_done id=1 event=hyprland.start` then `callback_timeout id=2`,
+  `runtime_ended reason=callback_timeout`, and viewer
+  `result=FAIL reason=lua_runtime_ended` with no `session-ready` written.
+- **Lab results (actually run).** `cargo fmt --all -- --check` PASS;
+  `--bin pikes-compat-lua` 4 passed (new
+  `callback_timeout_option_defaults_to_250ms_and_clamps`);
+  `--test compat_lua_adapter` 90 passed/0 failed; targeted clippy for the
+  binary `-D warnings` PASS; `--test architecture_budget` 6 passed with
+  adapter Rust 13,338/13,450 and deployment 72,600/72,600 SLOC; static
+  `deploy/validate.sh` PASS=139 FAIL=0; `sh -n` deployment scripts PASS.
+- **Live rebuilt image result.** `docker compose -f deploy/pikes/compose.yaml
+  build` re-ran the pinned package install and artifact digest verification
+  (including required `omarchy` artifact) and succeeded; recreate with the
+  persistent state volume booted to `lua_startup_callbacks=3 runtime_ended=no`,
+  `lua_startup_complete=yes line=event startup_complete ok=5 error=0`,
+  `callback_done` ids 1,2,29 for `hyprland.start`,
+  `theme_background=persisted file=0-liftoff.webp`, `font_seed=skipped
+  font_persisted=yes`, `theme_source=persisted theme_name=tokyo-night`,
+  `shell_launcher=autostart_omarchy_launch_shell main_shell_running=yes`,
+  `shell_pid=363 alive=yes`, `layer_count=6 layer_mapped=6
+  global_shortcuts=46`, `terminal mapped=yes`, PipeWire/WirePlumber/portals
+  ready, session bus 11 services, `desktop_capture_settled=ok bytes=164475`,
+  `session_ready=yes`, `result=RAN`, host VNC listening on `127.0.0.1:5900`.
+- **Non-claims.** Stock lock-screen locking/unlocking with PAM password auth
+  and input routing remains NOT RUN; menu-driven font/theme/configuration
+  change persistence across restart remains NOT RUN; comparison/oracle image
+  rebuilds and differential parity remain NOT RUN. The 8 s callback deadline
+  is a documented emulated-deployment timeout (default remains 250 ms), not a
+  native-hardware latency claim.

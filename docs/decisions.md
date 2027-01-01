@@ -20783,3 +20783,27 @@ Omarchy edit, no diagnose schema change (`field_count=76`), no minification.
   launch, PAM/password is replaced by a fake unlock, journald is pretended,
   `systemd-cat` stops preserving the marked process group, persistence resets
   user font/theme, or sampler-enabled measurements are used as idle evidence.
+
+## D257 — live startup callback budget, launch-env proof and digest-verified rebuild
+
+- **Decision.** Keep the Lua callback deadline default at 250 ms but expose a
+  bounded `--callback-timeout-ms` CLI option (clamped 200..=30000 ms) and pass
+  8000 ms only in the emulated Pikes/candidate deployment scripts, alongside
+  the existing deployment `--lua-timeout-ms 20000` and `--worker-stall-ms
+  8000`. Stock Omarchy registers several `hyprland.start` callbacks; under
+  TCG callback id 2 legitimately exceeds 250 ms, and killing the runtime then
+  made the fail-closed readiness barrier correctly abort the desktop.
+- **Alternatives.** Raising the default (rejected: the 250 ms default is the
+  bounded stuck-callback guard exercised by the usability court); treating a
+  slow callback as success (rejected: would hide genuinely stuck Lua);
+  reducing stock callbacks (rejected: stock config stays unmodified).
+- **Acceptance.** Adapter unit tests and `compat_lua_adapter` 90/0, targeted
+  clippy, `architecture_budget` 6/0 (adapter Rust 13,338/13,450, deployment
+  72,600/72,600 SLOC), `deploy/validate.sh` PASS=139, live rebuilt image
+  `startup_complete ok=5 error=0` + `result=RAN`, and live fail-closed
+  `result=FAIL reason=lua_runtime_ended` before the deployment timeout was
+  supplied. Live digest-verified image rebuild also passed.
+- **Reverse if:** the default deadline changes, the deployment flag is used
+  to hide a hung callback instead of a documented emulated budget, readiness
+  passes without `startup_complete`, or live evidence is cited as lock-screen/
+  differential/hardware proof.

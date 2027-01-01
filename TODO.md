@@ -3724,56 +3724,70 @@ claim without evidence. Keep classifications honest and the authority razor-thin
   honestly without a fake shell, and prove locking/unlocking with Omarchy's own
   lock screen including input routing and capture during recovery. Harness is
   not proof of full stock lock-screen compatibility until this passes.
-  **D257 implementation status (live proof NOT RUN):** `viewer-session.sh` no
-  longer launches Quickshell directly, waits on the stock autostart
-  `omarchy-launch-shell` via the Lua adapter's marked `session-exec ... role
-  locker-launcher` path (with a bounded same-role fallback if autostart did not
-  start it, failing closed otherwise), and adds `--trusted-locker
-  /usr/bin/quickshell`. `pam/omarchy-lock-password` reproduces the pinned
-  `omarchy-apply-lock` PAM file and is installed by the Dockerfile; the `pikes`
-  account gets a real password from `--build-arg PIKES_DESKTOP_PASSWORD`
-  (default `pikes`, documented in README, change after deployment; no fake
-  unlock). `guest-boot.sh` installs an honest `$HOME/.local/bin/systemd-cat`
-  shim that logs `journald_absent` to bounded evidence and execs the wrapped
-  command. Static `sh -n`, `deploy/validate.sh` and lab shim/exec checks pass;
-  live image rebuild and locking/unlocking with stock Omarchy lock screen,
-  input routing and recovery capture remain NOT RUN here.
+  **D257 implementation status (live launcher path verified; lock/unlock NOT
+  RUN):** `viewer-session.sh` no longer launches Quickshell directly, waits on
+  the stock autostart `omarchy-launch-shell` via the Lua adapter's marked
+  `session-exec ... role locker-launcher` path (with a bounded same-role
+  fallback if autostart did not start it, failing closed otherwise), and adds
+  `--trusted-locker /usr/bin/quickshell`. `pam/omarchy-lock-password`
+  reproduces the pinned `omarchy-apply-lock` PAM file and is installed by the
+  Dockerfile; the `pikes` account gets a real password from
+  `--build-arg PIKES_DESKTOP_PASSWORD` (default `pikes`, documented in README,
+  change after deployment; no fake unlock). `guest-boot.sh` installs an honest
+  `$HOME/.local/bin/systemd-cat` shim that logs `journald_absent` to bounded
+  evidence and execs the wrapped command. Live rebuilt image observation:
+  `lock_pam_config=present lock_password_auth=pam`, `systemd_cat_shim=present
+  journald=absent`, `shell_launcher=autostart_omarchy_launch_shell
+  main_shell_running=yes`, `trusted_lockers=/usr/bin/pikes,/usr/bin/quickshell`;
+  actually locking/unlocking with Omarchy's own lock screen, input routing and
+  recovery capture remains NOT RUN (NOT proven by this observation).
 - [ ] **Persistent user preferences.** Stop resetting fonts on every boot
   (`guest-boot.sh` still runs `omarchy-font-set` unconditionally); use the
   persisted theme `colors.toml` instead of hardcoding Tokyo Night in the Pikes
   invocation; verify font, theme, wallpaper and configuration changes made
   through Omarchy menus survive a complete restart. Seed stock configuration
   once; preserve user changes unless an explicit reset is requested.
-  **D257 implementation status (live restart NOT RUN):** `guest-boot.sh` now
+  **D257 implementation status (live restart persisted state verified;
+  menu-driven font/theme change cycle still open):** `guest-boot.sh` now
   skips `omarchy-font-set` when `$XDG_CONFIG_HOME/fontconfig/fonts.conf` exists
   and logs `font_seed=skipped font_persisted=yes` / `font_alias=...`; the
   persisted theme/background/config paths remain seed-once/no-clobber.
   `viewer-session.sh` uses
   `$XDG_STATE_HOME/omarchy/current/theme/colors.toml` when present, falls back
   to stock Tokyo Night only when absent, and logs
-  `theme_colors/theme_name/theme_source/theme_sha256`. Verified statically
-  (`sh -n`, `deploy/validate.sh` persistence checks PASS); a live menu-change
-  plus complete container restart verification remains NOT RUN.
+  `theme_colors/theme_name/theme_source/theme_sha256`. Live rebuilt image
+  across container recreate with the persistent state volume:
+  `theme_background=persisted file=0-liftoff.webp`, `font_seed=skipped
+  font_persisted=yes`, `theme_colors=... theme_name=tokyo-night
+  theme_source=persisted theme_sha256=9e7514...`, `result=RAN`. Still NOT RUN:
+  changing font, theme and configuration through Omarchy menus and verifying
+  all four survive a subsequent restart in one recorded cycle.
 - [ ] **Fail-closed desktop readiness.** `viewer-session.sh` must not write
   `session-ready`/`result=RAN` when the shell, terminal mapping, compatibility
   adapter or other critical readiness checks fail; make the Lua startup barrier
   positively establish startup completion instead of counting three callbacks.
   Audit remaining stock command dependencies and record missing ones honestly.
-  **D257 implementation status (live guest readiness NOT RUN):** the external
-  Lua adapter logs `event startup_complete ok=<n> error=<n>` once after the
-  initial `monitor.added`/`hyprland.start` queue drains, including the
-  zero-callback case; new lab tests in `tests/compat_lua_adapter.rs` cover both
-  (`90 passed / 0 failed` in the `compat_lua_adapter` test binary).
+  **D257 implementation status (live fail-closed failure and live pass both
+  observed):** the external Lua adapter logs `event startup_complete ok=<n>
+  error=<n>` once after the initial `monitor.added`/`hyprland.start` queue
+  drains, including the zero-callback case; new lab tests in
+  `tests/compat_lua_adapter.rs` cover both (`90 passed / 0 failed`).
   `viewer-session.sh` waits for that positive marker (timeout/`runtime_ended`
   fail closed), then checks Hyprland adapter sockets/identity, configured Lua
   bindings, session bus, shell alive with layer/shortcut readiness, terminal
   mapping and final adapter/authority liveness before writing
   `session-ready` (`status=ready`) and `result=RAN`; failures call `die` and
   write neither. `guest-boot.sh` emits `result=RAN` only after `session-ready`
-  and emits `result=FAIL` with viewer detail on timeout or early exit. Static
-  `sh -n` and `deploy/validate.sh` pass; live guest boot/readiness and the
-  remaining stock command dependency audit (beyond `systemd-cat`) remain
-  NOT RUN.
+  and emits `result=FAIL` with viewer detail on timeout or early exit. Live
+  proof both ways: a boot where the Lua runtime ended at its 250 ms startup
+  callback deadline correctly produced `lua_startup_complete=no
+  runtime_ended=yes`, `result=FAIL reason=lua_runtime_ended` and no
+  session-ready; after adding the bounded deployment `--callback-timeout-ms
+  8000` (`94b1128`, default unchanged 250 ms, adapter suite 90 passed, budget
+  PASS), the rebuilt image produced `lua_startup_callbacks=3
+  runtime_ended=no`, `lua_startup_complete=yes line=event startup_complete
+  ok=5 error=0`, `session_ready=yes`, `result=RAN`. The remaining stock
+  command dependency audit (beyond `systemd-cat`) stays open below.
 - [ ] **Remaining software-renderer QML fallbacks.** Audit remaining stock shell
   `MultiEffect` sites (notification photos/mono, lock view, tray colourisation,
   background intros/theme transitions, bar glass); add conditional fallback
@@ -3821,8 +3835,12 @@ claim without evidence. Keep classifications honest and the authority razor-thin
   artifacts by cryptographic digest in addition to installed name/version
   (`SigLevel Optional TrustAll` alone does not verify package contents), with
   offline verification separated from network build.
-  **D257 implementation status (static/offline only; live image rebuild/
-  download verification NOT RUN):** generated package-artifact locks for
+  **D257 implementation status (live rebuild/download verification now ran):**
+  `docker compose -f deploy/pikes/compose.yaml build` re-executed the package
+  install and post-install cache verification against the pinned network
+  repositories and completed successfully (including the pinned `omarchy`
+  artifact requirement) after the artifact lock changed, then booted to
+  `result=RAN`. Generated package-artifact locks for
   all five deployment package locks: `deploy/pikes/package-artifacts.lock` and
   `deploy/comparison/candidate-artifacts.lock` (identical, 373 rows,
   SHA-256 `dba8a9e0d4f46519816cf2817f0c695b60ef6463dc88bc31c7f865730e128323`),
@@ -3844,8 +3862,9 @@ claim without evidence. Keep classifications honest and the authority razor-thin
   Pikes/candidate identity and Dockerfile post-install verification/omarchy
   requirement order: PASS=139 FAIL=0 in the bounded lab; cache-verification
   shell logic also passed offline synthetic matched/unpinned/tampered-digest/
-  missing-omarchy checks. Live image rebuilds and real network package
-  download/digest verification remain NOT RUN.
+  missing-omarchy checks. Live Pikes image rebuild with real network package
+  download/digest verification PASSED (see the live result above); comparison/
+  oracle/harness image rebuilds with the same checks remain NOT RUN.
 - [ ] **Execute the pinned Hyprland differential oracle and first full desktop
   workflow.** Run real stock Omarchy under pinned Hyprland, capture reference
   behaviour, then reproduce the same workflow under Pikes. Add rows for 800×600
