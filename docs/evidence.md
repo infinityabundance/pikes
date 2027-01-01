@@ -20184,7 +20184,7 @@ no host devices, no Python). Artifacts are fresh under `lab/artifacts/`.
   authority 52,266/52,400 (unchanged), adapter Rust 13,416/13,450 (was
   13,449, consolidated to 13,328 before features), lua shim 2,201/2,250,
   renderer 2,397/2,400, deployment 72,584/72,800, `budget_verdict=PASS`
-  (`budget-1793813677`); targeted clippy clean.
+  (`budget-1798813677`); targeted clippy clean.
 - **Non-claims.** No differential/oracle or comparison run; Q67/Q68/Q70/Q71/Q83
   are Implemented, not Verified parity. Q71 maps legacy `moveactive` as
   absolute per the paired pinned Lua primary and script target coordinates;
