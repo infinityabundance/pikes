@@ -180,9 +180,7 @@ pub(super) enum InputSourceLine<'a> {
 /// Validate bytes, split bounded whitespace tokens and parse one normalized
 /// input-source line. Empty/whitespace lines return `Ok(None)`.
 pub(super) fn parse_input_line(line: &[u8]) -> Result<Option<InputSourceLine<'_>>, &'static str> {
-    if line.len() > MAX_INPUT_LINE_BYTES {
-        return Err("input line too long");
-    }
+    reject_if(line.len() > MAX_INPUT_LINE_BYTES, "input line too long")?;
     if line.iter().any(|b| {
         !(b.is_ascii_alphanumeric()
             || matches!(
@@ -218,9 +216,7 @@ pub(super) fn parse_input_line(line: &[u8]) -> Result<Option<InputSourceLine<'_>
             let mut token: Option<&str> = None;
             for field in &tokens[1..] {
                 if let Some(caps) = field.strip_prefix("caps=") {
-                    if caps.is_empty() {
-                        return Err("empty input caps");
-                    }
+                    reject_if(caps.is_empty(), "empty input caps")?;
                     for cap in caps.split(',') {
                         match cap {
                             "keyboard" if !caps_keyboard => caps_keyboard = true,

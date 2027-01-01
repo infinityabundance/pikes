@@ -30,6 +30,8 @@ use rustix::fs::{
 };
 use rustix::mm::{mmap, munmap, MapFlags, ProtFlags};
 
+use crate::core::reject_if;
+
 pub const ARENA_PAGE: usize = 4096;
 pub const MAX_ARENA_BYTES: usize = crate::core::MAX_ARENA_BYTES;
 
@@ -291,9 +293,7 @@ impl AuthorityArena {
     ) -> Result<(), &'static str> {
         let need = row.checked_mul(height).ok_or("arena copy overflow")?;
         let end = slot_offset.checked_add(need).ok_or("arena slot overflow")?;
-        if end > self.len {
-            return Err("arena slot exceeds arena");
-        }
+        reject_if(end > self.len, "arena slot exceeds arena")?;
         if row == 0 || height == 0 {
             return Ok(());
         }
@@ -333,9 +333,7 @@ impl WorkerArenaMap {
     pub fn map(file: File) -> Result<Self, String> {
         let required = SealFlags::SHRINK | SealFlags::GROW;
         let seals = fcntl_get_seals(&file).map_err(|e| format!("arena seals: {e}"))?;
-        if !seals.contains(required) {
-            return Err("arena is not size-sealed".to_string());
-        }
+        reject_if(!seals.contains(required), "arena is not size-sealed")?;
         let len = usize::try_from(
             file.metadata()
                 .map_err(|e| format!("arena metadata: {e}"))?

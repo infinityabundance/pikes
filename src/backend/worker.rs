@@ -579,6 +579,63 @@ fn rect_area(rect: Rect, width: u32, height: u32) -> u32 {
     u32::try_from(area).unwrap_or(u32::MAX)
 }
 
+fn arena_layer_slice(
+    arena: &WorkerArenaMap,
+    meta: &LayerMeta,
+    offset: u64,
+    len: u64,
+) -> WorkerResult<(usize, usize)> {
+    let need = meta
+        .pixel_len()
+        .ok_or_else(|| "invalid snapshot length".to_string())?;
+    let offset = usize::try_from(offset).map_err(|_| "arena offset out of range".to_string())?;
+    let len = usize::try_from(len).map_err(|_| "arena length out of range".to_string())?;
+    if len != need || arena.slice(offset, len).is_none() {
+        return Err("arena slice out of bounds".to_string());
+    }
+    Ok((offset, len))
+}
+
+fn import_arena_layers(
+    old: &mut Vec<ImportedLayer>,
+    layers: Vec<ArenaLayer>,
+    arena: &WorkerArenaMap,
+    duplicate: &'static str,
+) -> WorkerResult<(Vec<ImportedLayer>, u32)> {
+    let mut next = Vec::with_capacity(layers.len());
+    let mut seen: Vec<SurfaceKey> = Vec::with_capacity(layers.len());
+    let mut reused = 0u32;
+    for layer in layers {
+        if seen.contains(&layer.meta.surface) {
+            return Err(duplicate.to_string());
+        }
+        seen.push(layer.meta.surface);
+        let (offset, len) = arena_layer_slice(arena, &layer.meta, layer.offset, layer.len)?;
+        let reusable = old.iter().position(|candidate| {
+            meta_content_eq(&candidate.meta, &layer.meta)
+                && matches!(
+                    &candidate.pixels,
+                    ImportedPixels::Arena { offset: o, len: l }
+                        if *o == offset && *l == len
+                )
+        });
+        if let Some(index) = reusable {
+            let prior = old.remove(index);
+            next.push(ImportedLayer {
+                meta: layer.meta,
+                pixels: prior.pixels,
+            });
+            reused = reused.saturating_add(1);
+        } else {
+            next.push(ImportedLayer {
+                meta: layer.meta,
+                pixels: ImportedPixels::Arena { offset, len },
+            });
+        }
+    }
+    Ok((next, reused))
+}
+
 struct Worker {
     epoch: u64,
     width: u32,
@@ -956,52 +1013,11 @@ impl Worker {
             return Err("hello arena fd count mismatch".to_string());
         }
         let mut old = std::mem::take(&mut self.layers);
-        let mut next = Vec::with_capacity(layers.len());
-        let mut seen: Vec<SurfaceKey> = Vec::with_capacity(layers.len());
-        let mut reused = 0u32;
-        {
-            let Some(arena) = self.arena.as_ref() else {
-                return Err("arena message without arena mapping".to_string());
-            };
-            for layer in layers {
-                if seen.contains(&layer.meta.surface) {
-                    return Err("duplicate hello surface".to_string());
-                }
-                seen.push(layer.meta.surface);
-                let need = layer
-                    .meta
-                    .pixel_len()
-                    .ok_or_else(|| "invalid snapshot length".to_string())?;
-                let offset = usize::try_from(layer.offset)
-                    .map_err(|_| "arena offset out of range".to_string())?;
-                let len = usize::try_from(layer.len)
-                    .map_err(|_| "arena length out of range".to_string())?;
-                if len != need || arena.slice(offset, len).is_none() {
-                    return Err("arena slice out of bounds".to_string());
-                }
-                let reusable = old.iter().position(|candidate| {
-                    meta_content_eq(&candidate.meta, &layer.meta)
-                        && matches!(
-                            &candidate.pixels,
-                            ImportedPixels::Arena { offset: o, len: l }
-                                if *o == offset && *l == len
-                        )
-                });
-                if let Some(index) = reusable {
-                    let prior = old.remove(index);
-                    next.push(ImportedLayer {
-                        meta: layer.meta,
-                        pixels: prior.pixels,
-                    });
-                    reused = reused.saturating_add(1);
-                } else {
-                    next.push(ImportedLayer {
-                        meta: layer.meta,
-                        pixels: ImportedPixels::Arena { offset, len },
-                    });
-                }
-            }
-        }
+        let Some(arena) = self.arena.as_ref() else {
+            return Err("arena message without arena mapping".to_string());
+        };
+        let (next, reused) =
+            import_arena_layers(&mut old, layers, arena, "duplicate hello surface")?;
         self.layers = next;
         self.composer.invalidate();
         let publication = self.compose_full()?;
@@ -1093,52 +1109,11 @@ impl Worker {
         }
         let old_metas: Vec<LayerMeta> = self.layers.iter().map(|l| l.meta).collect();
         let mut old = std::mem::take(&mut self.layers);
-        let mut next = Vec::with_capacity(layers.len());
-        let mut seen: Vec<SurfaceKey> = Vec::with_capacity(layers.len());
-        let mut reused = 0u32;
-        {
-            let Some(arena) = self.arena.as_ref() else {
-                return Err("arena message without arena mapping".to_string());
-            };
-            for layer in layers {
-                if seen.contains(&layer.meta.surface) {
-                    return Err("duplicate scene surface".to_string());
-                }
-                seen.push(layer.meta.surface);
-                let need = layer
-                    .meta
-                    .pixel_len()
-                    .ok_or_else(|| "invalid snapshot length".to_string())?;
-                let offset = usize::try_from(layer.offset)
-                    .map_err(|_| "arena offset out of range".to_string())?;
-                let len = usize::try_from(layer.len)
-                    .map_err(|_| "arena length out of range".to_string())?;
-                if len != need || arena.slice(offset, len).is_none() {
-                    return Err("arena slice out of bounds".to_string());
-                }
-                let reusable = old.iter().position(|candidate| {
-                    meta_content_eq(&candidate.meta, &layer.meta)
-                        && matches!(
-                            &candidate.pixels,
-                            ImportedPixels::Arena { offset: o, len: l }
-                                if *o == offset && *l == len
-                        )
-                });
-                if let Some(index) = reusable {
-                    let prior = old.remove(index);
-                    next.push(ImportedLayer {
-                        meta: layer.meta,
-                        pixels: prior.pixels,
-                    });
-                    reused = reused.saturating_add(1);
-                } else {
-                    next.push(ImportedLayer {
-                        meta: layer.meta,
-                        pixels: ImportedPixels::Arena { offset, len },
-                    });
-                }
-            }
-        }
+        let Some(arena) = self.arena.as_ref() else {
+            return Err("arena message without arena mapping".to_string());
+        };
+        let (next, reused) =
+            import_arena_layers(&mut old, layers, arena, "duplicate scene surface")?;
         self.fault.hit(FaultPoint::AfterImport, self.epoch)?;
         self.finish_scene(seq, next, &old_metas, reused, damage)
     }
@@ -1334,6 +1309,7 @@ impl Worker {
         capture_id: u64,
         width: u32,
         height: u32,
+        background: u32,
         metas: Vec<LayerMeta>,
         mut fds: Vec<OwnedFd>,
     ) -> WorkerResult<()> {
@@ -1348,7 +1324,7 @@ impl Worker {
             let pixels = load_pixels(&meta, fd, self.import_mapped, None)?;
             layers.push(ImportedLayer { meta, pixels });
         }
-        self.finish_capture(capture_id, width, height, &layers, output)
+        self.finish_capture(capture_id, width, height, background, &layers, output)
     }
 
     fn handle_capture_arena(
@@ -1356,6 +1332,7 @@ impl Worker {
         capture_id: u64,
         width: u32,
         height: u32,
+        background: u32,
         layers: Vec<ArenaLayer>,
         mut fds: Vec<OwnedFd>,
     ) -> WorkerResult<()> {
@@ -1370,23 +1347,13 @@ impl Worker {
         };
         let mut imported = Vec::with_capacity(layers.len());
         for layer in layers {
-            let need = layer
-                .meta
-                .pixel_len()
-                .ok_or_else(|| "invalid snapshot length".to_string())?;
-            let offset = usize::try_from(layer.offset)
-                .map_err(|_| "arena offset out of range".to_string())?;
-            let len =
-                usize::try_from(layer.len).map_err(|_| "arena length out of range".to_string())?;
-            if len != need || arena.slice(offset, len).is_none() {
-                return Err("arena slice out of bounds".to_string());
-            }
+            let (offset, len) = arena_layer_slice(arena, &layer.meta, layer.offset, layer.len)?;
             imported.push(ImportedLayer {
                 meta: layer.meta,
                 pixels: ImportedPixels::Arena { offset, len },
             });
         }
-        self.finish_capture(capture_id, width, height, &imported, output)
+        self.finish_capture(capture_id, width, height, background, &imported, output)
     }
 
     fn finish_capture(
@@ -1394,6 +1361,7 @@ impl Worker {
         capture_id: u64,
         width: u32,
         height: u32,
+        background: u32,
         layers: &[ImportedLayer],
         output: OwnedFd,
     ) -> WorkerResult<()> {
@@ -1406,7 +1374,7 @@ impl Worker {
         }
         let xrgb = {
             let views = Self::build_views(layers, self.arena.as_ref())?;
-            compose_views_with_background(width, height, &views, [0, 0, 0, 0xff])
+            compose_views_with_background(width, height, &views, background.to_le_bytes())
         };
         let header = format!("P6\n{width} {height}\n255\n");
         let payload = capture_payload_bytes(width, height)
@@ -1576,11 +1544,12 @@ impl Worker {
                     capture_id,
                     width,
                     height,
+                    background,
                     layers,
                 } => {
                     if epoch == self.epoch {
                         if self
-                            .handle_capture(capture_id, width, height, layers, fds)
+                            .handle_capture(capture_id, width, height, background, layers, fds)
                             .is_err()
                         {
                             self.send(
@@ -1609,11 +1578,14 @@ impl Worker {
                     capture_id,
                     width,
                     height,
+                    background,
                     layers,
                 } => {
                     if epoch == self.epoch {
                         if self
-                            .handle_capture_arena(capture_id, width, height, layers, fds)
+                            .handle_capture_arena(
+                                capture_id, width, height, background, layers, fds,
+                            )
                             .is_err()
                         {
                             self.send(
@@ -1901,7 +1873,7 @@ mod tests {
             let output = memfd_fd(&[]);
             let check = output.try_clone().expect("clone output fd");
             let err = worker
-                .finish_capture(capture_id, width, height, &[], output)
+                .finish_capture(capture_id, width, height, 0, &[], output)
                 .expect_err("over-bound capture must be rejected");
             assert!(
                 err.contains("over limit"),

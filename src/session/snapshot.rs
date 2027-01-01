@@ -136,23 +136,17 @@ fn inspect_shm(
     }
     let row = width.checked_mul(4).ok_or("row overflow")?;
     let stride = u32::try_from(data.stride).map_err(|_| "negative stride")?;
-    if stride < row {
-        return Err("stride smaller than row");
-    }
+    reject_if(stride < row, "stride smaller than row")?;
     let offset = usize::try_from(data.offset).map_err(|_| "negative offset")?;
     let total = (stride as usize)
         .checked_mul(height as usize)
         .ok_or("size overflow")?;
     let end = offset.checked_add(total).ok_or("offset overflow")?;
-    if end > len {
-        return Err("buffer exceeds pool");
-    }
+    reject_if(end > len, "buffer exceeds pool")?;
     let snap_len = (row as usize)
         .checked_mul(height as usize)
         .ok_or("snapshot overflow")?;
-    if snap_len > class.max_bytes() {
-        return Err("snapshot over limit");
-    }
+    reject_if(snap_len > class.max_bytes(), "snapshot over limit")?;
     Ok(ShmLayout {
         width,
         height,
@@ -434,7 +428,9 @@ impl SessionState {
                     .worker_outbound
                     .iter()
                     .all(|q| !message_references_snapshot(&q.message, id)))
-            && (self.capture_pending.is_empty() && self.pending_target.is_none())
+            && (self.capture_pending.is_empty()
+                && !self.has_pending_screencopy()
+                && self.pending_target.is_none())
             && (self.lock_phase == SessionLockPhase::Unlocked
                 && !self.pending_maps.iter().any(blocks))
             && self.core.phase == WorkerPhase::Running

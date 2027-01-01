@@ -140,12 +140,8 @@ fn key_control_error(err: &'static str) -> ControlDispatch {
 
 impl SessionState {
     fn wm_control_ready(&self) -> Result<(), ControlDispatch> {
-        if !self.config.wm_enabled {
-            return Err("err wm disabled\n".into());
-        }
-        if self.control_locked() {
-            return Err("err locked\n".into());
-        }
+        reject_if(!self.config.wm_enabled, "err wm disabled\n")?;
+        reject_if(self.control_locked(), "err locked\n")?;
         Ok(())
     }
 
@@ -187,9 +183,7 @@ impl SessionState {
     }
 
     fn require_float_window(&self, key: SurfaceKey) -> Result<(), &'static str> {
-        if !self.wm.is_floating(key) {
-            return Err("err window not floating\n");
-        }
+        reject_if(!self.wm.is_floating(key), "err window not floating\n")?;
         if self.wm.fullscreen_mode(key) != FullscreenMode::None {
             return Err("err window fullscreen\n");
         }
@@ -379,9 +373,7 @@ impl SessionState {
                 }
             }
             Some("omarchy-reload") => {
-                if parts.next().is_some() {
-                    return Err("err usage: omarchy-reload\n".into());
-                }
+                reject_if(parts.next().is_some(), "err usage: omarchy-reload\n")?;
                 if self.control_locked() {
                     self.adapter.note_reload_rejected("locked");
                     return Err("err reload locked\n".into());
@@ -602,9 +594,7 @@ impl SessionState {
                     Some(b'-') => (false, &tag_arg[1..]),
                     _ => return Err("err invalid window tag\n".into()),
                 };
-                if !valid_window_tag(name) {
-                    return Err("err invalid window tag\n".into());
-                }
+                reject_if(!valid_window_tag(name), "err invalid window tag\n")?;
                 let key = self.ready_wm_window(id)?;
                 let check = match &self.pending_target {
                     Some(pending) => pending.wm.validate_window_tag(key, add, name),
@@ -982,9 +972,7 @@ impl SessionState {
                     return Err("err invalid resize delta\n".into());
                 }
                 let key = self.ready_wm_window(id)?;
-                if self.wm.focused() != Some(key) {
-                    return Err("err window not focused\n".into());
-                }
+                reject_if(self.wm.focused() != Some(key), "err window not focused\n")?;
                 self.wm_handle_command(WmCommand::ResizeWindow {
                     window: key,
                     x: dx,

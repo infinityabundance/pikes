@@ -58,6 +58,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use rustix::process::{geteuid, kill_process_group, Pid, Signal};
 
+use crate::core::reject_if;
 use crate::core::session_supervisor::{
     AdmissionState, AuthReason, AuthoritativeLockState, CompletionReason, ObservedAdmission,
     SessionSupervisor, SupervisorDecision, SupervisorPhase,
@@ -266,9 +267,7 @@ impl Config {
         }
         let receipt_path = match receipt_path {
             Some(path) => {
-                if !path.is_absolute() {
-                    return Err("--receipt must be an absolute path".to_string());
-                }
+                reject_if(!path.is_absolute(), "--receipt must be an absolute path")?;
                 Some(path)
             }
             None => None,
@@ -613,9 +612,7 @@ fn probe_status(run_dir: &Path, timeout_ms: u64) -> Result<StatusObservation, Pr
     }
     // An empty response is an unavailable/stalled control endpoint (health
     // observation only), not a malformed admission/status record.
-    if buf.is_empty() {
-        return Err(ProbeFailure::Unavailable);
-    }
+    reject_if(buf.is_empty(), ProbeFailure::Unavailable)?;
     let text = String::from_utf8_lossy(&buf);
     if !text.starts_with("ok\n") || !text.trim_end().ends_with("end") {
         return Err(ProbeFailure::Malformed);
@@ -1014,9 +1011,7 @@ fn retired_candidate_mtime(path: &Path, euid: u32) -> Option<SystemTime> {
 /// follows symlinks (unlinks them), bounded depth/entry/removal budget, and
 /// fail-closed on any metadata/read error (leaving the remainder untouched).
 fn remove_tree_no_follow(path: &Path, depth: u32, budget: &mut usize) -> Result<(), ()> {
-    if depth > 8 || *budget == 0 {
-        return Err(());
-    }
+    reject_if(depth > 8 || *budget == 0, ())?;
     *budget -= 1;
     let meta = fs::symlink_metadata(path).map_err(|_| ())?;
     if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
@@ -1026,9 +1021,7 @@ fn remove_tree_no_follow(path: &Path, depth: u32, budget: &mut usize) -> Result<
     for entry in fs::read_dir(path).map_err(|_| ())? {
         let entry = entry.map_err(|_| ())?;
         children.push(entry.path());
-        if children.len() > 256 || *budget == 0 {
-            return Err(());
-        }
+        reject_if(children.len() > 256 || *budget == 0, ())?;
     }
     for child in children {
         remove_tree_no_follow(&child, depth + 1, budget)?;

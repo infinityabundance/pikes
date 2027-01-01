@@ -18,13 +18,13 @@ use rustix::net::{
 
 use crate::arena::{ARENA_PAGE, MAX_ARENA_BYTES};
 use crate::core::{
-    capture_geometry_fits, BorderStyle, ClipRect, IpcRect, PixelFormat, SnapshotClass, SnapshotId,
-    SurfaceKey, MAX_CAPTURE_FILE_BYTES, MAX_DAMAGE_RECTS, MAX_FDS_PER_MESSAGE, MAX_LAYERS,
-    MAX_MESSAGE_BYTES, MAX_OUTPUT_DIM,
+    capture_geometry_fits, reject_if, BorderStyle, ClipRect, IpcRect, PixelFormat, SnapshotClass,
+    SnapshotId, SurfaceKey, MAX_CAPTURE_FILE_BYTES, MAX_DAMAGE_RECTS, MAX_FDS_PER_MESSAGE,
+    MAX_LAYERS, MAX_MESSAGE_BYTES, MAX_OUTPUT_DIM,
 };
 
 pub const IPC_MAGIC: u32 = 0x5049_4B53; // "PIKS" little endian
-pub const IPC_VERSION: u16 = 12;
+pub const IPC_VERSION: u16 = 13;
 pub const IPC_HEADER_LEN: usize = 64;
 const LAYER_RECORD_LEN: usize = 104;
 const ARENA_LAYER_RECORD_LEN: usize = 120;
@@ -124,32 +124,16 @@ impl PresentedStats {
     pub fn full_for(width: u32, height: u32) -> Self {
         Self {
             composed_pixels: width.saturating_mul(height),
-            reused_layers: 0,
             full_recompose: true,
-            damage_recompose: false,
-            skipped_compose: false,
-            parent_acknowledged: false,
-            output_pixel_bytes: 0,
-            output_write_bytes: 0,
-            output_slots_valid: 0,
-            output_partial_write: false,
-            output_full_write: false,
+            ..Self::default()
         }
     }
 
     pub fn skipped(reused_layers: u32) -> Self {
         Self {
-            composed_pixels: 0,
             reused_layers,
-            full_recompose: false,
-            damage_recompose: false,
             skipped_compose: true,
-            parent_acknowledged: false,
-            output_pixel_bytes: 0,
-            output_write_bytes: 0,
-            output_slots_valid: 0,
-            output_partial_write: false,
-            output_full_write: false,
+            ..Self::default()
         }
     }
 
@@ -157,15 +141,8 @@ impl PresentedStats {
         Self {
             composed_pixels: area,
             reused_layers,
-            full_recompose: false,
             damage_recompose: true,
-            skipped_compose: false,
-            parent_acknowledged: false,
-            output_pixel_bytes: 0,
-            output_write_bytes: 0,
-            output_slots_valid: 0,
-            output_partial_write: false,
-            output_full_write: false,
+            ..Self::default()
         }
     }
 
@@ -266,12 +243,14 @@ pub enum Message {
     },
     /// Authorized window-hierarchy capture request: snapshot layers in local
     /// window coordinates plus the last descriptor as the worker-owned raw
-    /// output file. Materialized only by the replaceable worker.
+    /// output file. Materialized only by the replaceable worker. `background`
+    /// is the XRGB clear color used by the capture composition path.
     Capture {
         epoch: u64,
         capture_id: u64,
         width: u32,
         height: u32,
+        background: u32,
         layers: Vec<LayerMeta>,
     },
     CaptureArena {
@@ -279,6 +258,7 @@ pub enum Message {
         capture_id: u64,
         width: u32,
         height: u32,
+        background: u32,
         layers: Vec<ArenaLayer>,
     },
     /// Worker-to-authority capture completion metadata (image bytes travel
@@ -711,9 +691,7 @@ fn encode_layer_entries(
 ) -> Result<(), IpcError> {
     for (index, layer) in layers.iter().enumerate() {
         validate_layer_meta(layer)?;
-        if layer.stack as usize != index {
-            return Err(IpcError::Protocol(mismatch));
-        }
+        reject_if(layer.stack as usize != index, IpcError::Protocol(mismatch))?;
         encode_layer_meta(out, layer);
     }
     Ok(())
@@ -726,9 +704,10 @@ fn encode_arena_layer_entries(
 ) -> Result<(), IpcError> {
     for (index, layer) in layers.iter().enumerate() {
         validate_arena_slice(&layer.meta, layer.offset, layer.len)?;
-        if layer.meta.stack as usize != index {
-            return Err(IpcError::Protocol(mismatch));
-        }
+        reject_if(
+            layer.meta.stack as usize != index,
+            IpcError::Protocol(mismatch),
+        )?;
         encode_layer_meta(out, &layer.meta);
         put_u64(out, layer.offset);
         put_u64(out, layer.len);
@@ -744,9 +723,7 @@ fn decode_layer_entries(
     let mut layers = Vec::with_capacity(count);
     for index in 0..count {
         let meta = decode_layer_meta(cur)?;
-        if meta.stack as usize != index {
-            return Err(IpcError::Protocol(mismatch));
-        }
+        reject_if(meta.stack as usize != index, IpcError::Protocol(mismatch))?;
         layers.push(meta);
     }
     Ok(layers)
@@ -760,9 +737,7 @@ fn decode_arena_layer_entries(
     let mut layers = Vec::with_capacity(count);
     for index in 0..count {
         let meta = decode_layer_meta(cur)?;
-        if meta.stack as usize != index {
-            return Err(IpcError::Protocol(mismatch));
-        }
+        reject_if(meta.stack as usize != index, IpcError::Protocol(mismatch))?;
         let offset = cur.u64()?;
         let len = cur.u64()?;
         validate_arena_slice(&meta, offset, len)?;
@@ -924,6 +899,7 @@ pub fn encode_message_into(msg: &Message, out: &mut Vec<u8>) -> Result<(), IpcEr
             capture_id,
             width,
             height,
+            background,
             layers,
         } => {
             validate_capture_dimensions(*width, *height)?;
@@ -938,7 +914,7 @@ pub fn encode_message_into(msg: &Message, out: &mut Vec<u8>) -> Result<(), IpcEr
                 u64::from(*width),
                 u64::from(*height),
                 layers.len() as u64,
-                0,
+                u64::from(*background),
             )
         }
         Message::CaptureArena {
@@ -946,6 +922,7 @@ pub fn encode_message_into(msg: &Message, out: &mut Vec<u8>) -> Result<(), IpcEr
             capture_id,
             width,
             height,
+            background,
             layers,
         } => {
             validate_capture_dimensions(*width, *height)?;
@@ -960,7 +937,7 @@ pub fn encode_message_into(msg: &Message, out: &mut Vec<u8>) -> Result<(), IpcEr
                 u64::from(*width),
                 u64::from(*height),
                 layers.len() as u64,
-                0,
+                u64::from(*background),
             )
         }
         Message::Captured {
@@ -1106,13 +1083,9 @@ pub fn decode_message(
     }
     let mut cur = Cursor::new(bytes);
     let magic = cur.u32()?;
-    if magic != IPC_MAGIC {
-        return Err(IpcError::Protocol("bad magic"));
-    }
+    reject_if(magic != IPC_MAGIC, IpcError::Protocol("bad magic"))?;
     let version = cur.u16()?;
-    if version != IPC_VERSION {
-        return Err(IpcError::Protocol("bad version"));
-    }
+    reject_if(version != IPC_VERSION, IpcError::Protocol("bad version"))?;
     let kind = cur.u16()?;
     let epoch = cur.u64()?;
     let seq = cur.u64()?;
@@ -1136,9 +1109,7 @@ pub fn decode_message(
                 return Err(IpcError::Protocol("nonzero hello fields"));
             }
             let count = usize::try_from(arg0).map_err(|_| IpcError::Protocol("layer count"))?;
-            if count > MAX_LAYERS {
-                return Err(IpcError::Protocol("too many layers"));
-            }
+            reject_if(count > MAX_LAYERS, IpcError::Protocol("too many layers"))?;
             if payload_len != count * LAYER_RECORD_LEN {
                 return Err(IpcError::Protocol("hello payload length"));
             }
@@ -1190,9 +1161,7 @@ pub fn decode_message(
                 return Err(IpcError::Protocol("nonzero hello arena fields"));
             }
             let count = usize::try_from(arg0).map_err(|_| IpcError::Protocol("layer count"))?;
-            if count > MAX_LAYERS {
-                return Err(IpcError::Protocol("too many layers"));
-            }
+            reject_if(count > MAX_LAYERS, IpcError::Protocol("too many layers"))?;
             if payload_len != count * ARENA_LAYER_RECORD_LEN {
                 return Err(IpcError::Protocol("hello arena payload length"));
             }
@@ -1211,9 +1180,7 @@ pub fn decode_message(
                 return Err(IpcError::Protocol("nonzero scene fields"));
             }
             let count = usize::try_from(arg0).map_err(|_| IpcError::Protocol("layer count"))?;
-            if count > MAX_LAYERS {
-                return Err(IpcError::Protocol("too many layers"));
-            }
+            reject_if(count > MAX_LAYERS, IpcError::Protocol("too many layers"))?;
             let damage_count =
                 usize::try_from(arg1).map_err(|_| IpcError::Protocol("damage count"))?;
             if damage_count > MAX_DAMAGE_RECTS {
@@ -1240,9 +1207,7 @@ pub fn decode_message(
                 return Err(IpcError::Protocol("nonzero scene arena fields"));
             }
             let count = usize::try_from(arg0).map_err(|_| IpcError::Protocol("layer count"))?;
-            if count > MAX_LAYERS {
-                return Err(IpcError::Protocol("too many layers"));
-            }
+            reject_if(count > MAX_LAYERS, IpcError::Protocol("too many layers"))?;
             let damage_count =
                 usize::try_from(arg1).map_err(|_| IpcError::Protocol("damage count"))?;
             if damage_count > MAX_DAMAGE_RECTS {
@@ -1366,9 +1331,8 @@ pub fn decode_message(
             }
         }
         KIND_CAPTURE => {
-            if arg3 != 0 {
-                return Err(IpcError::Protocol("nonzero capture field"));
-            }
+            let background =
+                u32::try_from(arg3).map_err(|_| IpcError::Protocol("capture background"))?;
             let width = u32::try_from(arg0).map_err(|_| IpcError::Protocol("capture width"))?;
             let height = u32::try_from(arg1).map_err(|_| IpcError::Protocol("capture height"))?;
             validate_capture_dimensions(width, height)?;
@@ -1389,13 +1353,13 @@ pub fn decode_message(
                 capture_id: seq,
                 width,
                 height,
+                background,
                 layers,
             }
         }
         KIND_CAPTURE_ARENA => {
-            if arg3 != 0 {
-                return Err(IpcError::Protocol("nonzero capture arena field"));
-            }
+            let background =
+                u32::try_from(arg3).map_err(|_| IpcError::Protocol("capture arena background"))?;
             let width = u32::try_from(arg0).map_err(|_| IpcError::Protocol("capture width"))?;
             let height = u32::try_from(arg1).map_err(|_| IpcError::Protocol("capture height"))?;
             validate_capture_dimensions(width, height)?;
@@ -1419,6 +1383,7 @@ pub fn decode_message(
                 capture_id: seq,
                 width,
                 height,
+                background,
                 layers,
             }
         }
@@ -1572,9 +1537,7 @@ pub fn recv_message_into(
             _ => bad_ancillary = true,
         }
     }
-    if result.bytes == 0 {
-        return Err(IpcError::Closed);
-    }
+    reject_if(result.bytes == 0, IpcError::Closed)?;
     if result.flags.contains(ReturnFlags::CTRUNC) || bad_ancillary {
         return Err(IpcError::Protocol("ancillary data truncated or unexpected"));
     }
@@ -2255,6 +2218,7 @@ mod tests {
                     capture_id: 1,
                     width,
                     height,
+                    background: 0,
                     layers: vec![],
                 }),
                 Err(IpcError::Protocol("capture dimensions over limit"))

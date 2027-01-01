@@ -22184,3 +22184,61 @@ Omarchy edit, no diagnose schema change (`field_count=76`), no minification.
   before this global (current code advertises one more; not live-measured).
   No Verified parity claim; `requirements-v3.tsv`, budgets and adapter
   untouched.
+
+## D284 — Bounded `zwlr_screencopy_manager_v1` (v1..=v3) authority global
+
+- **Decision.** Implement the standard wlr screencopy protocol in the authority
+  (`src/session/screencopy.rs`) as a bounded, crash-consistent projection of
+  the existing authoritative scene, reusing the existing authority-owned
+  capture IPC path to the replaceable presentation worker. Standard
+  screencopy is not gated by the trusted-controller allowlist because
+  unmodified Omarchy screenshot tools (grim/slurp/omasnap/recorders) bind it
+  like any regular client; the session lock state is fail-closed instead.
+- **Capture path reuse.** `Message::Capture`/`Message::CaptureArena` gained a
+  `background: u32` field carried in header `arg3` (`IPC_VERSION` 12→13,
+  decoder rejects `arg3 > u32::MAX`). Controller window capture passes
+  `0xff00_0000` (opaque black, byte-identical to the previous constant), while
+  screencopy passes the session theme background so screenshots match the
+  presented desktop rather than a hardcoded colour. Worker capture composition
+  takes the colour from the message; GLES and DRM session workers keep their
+  wildcard matches and unchanged `CaptureFailed` reply.
+- **Ready timestamp.** `ready` reports a real `CLOCK_MONOTONIC` sample split
+  into seconds hi/lo plus nanoseconds (< 1e9), the same timebase as
+  `wp_presentation` and wlroots screencopy, rather than a session-relative
+  elapsed duration. `tests/screencopy.rs` asserts the reported timestamp lies
+  inside the client-observed copy window.
+- **Alternatives.** Implementing screencopy in the adapter (rejected: pixels,
+  lock state and buffer ownership are authority responsibilities); composing
+  pixels inside the authority (rejected: composition stays in the replaceable
+  worker); adding a separate capture IPC message (rejected: the existing
+  capture path already carries bounded region/scene metadata and the output
+  fd); advertising `linux_dmabuf` and silently ignoring it (rejected:
+  honest capability advertisement); failing open on lock (rejected: lock is
+  security policy); adding a cursor overlay path (rejected: Pikes has no
+  cursor renderer, so `overlay_cursor != 0` fails closed with `failed`);
+  blocking `copy_with_damage` until future damage (rejected: immediate
+  conservative full-frame damage is a valid, bounded implementation);
+  revising ceilings (rejected: gates pass with 88 SLOC and 75,400 B authority
+  binary headroom).
+- **Acceptance.** New `tests/screencopy.rs` (14 real `wayland-client` tests)
+  covering v1/v2/v3 event sequences and `copy_with_damage` damage ordering,
+  full/region/clipped/edge captures matching presented pixels including the
+  theme background and `CLOCK_MONOTONIC` timestamp window, `invalid_buffer`
+  (1) and `already_used` (0) protocol errors, manager/frame destroy lifecycle,
+  concurrent frames/disconnect/frame limit, lock fail-closed at request and on
+  pending capture, worker-unavailable recovery, and `overlay_cursor` fail
+  closed. Fresh orchestrator gates: fmt PASS (`fmt-1798832195`); focused
+  suites 123 passed / 1 ignored (`shell-1798832222`); full `./lab/run test`
+  1,111 passed / 0 failed / 61 ignored (`test-1798832239`); budget PASS
+  (`budget-1798832369`): authority 52,312/52,400 (88 headroom), renderer
+  2,367/2,400, adapter Rust 13,364/13,450 unchanged, deployment
+  72,548/72,800, authority stripped 4,624,600/4,700,000 B, deployment
+  stripped 6,462,232/6,650,000 B, idle CPU 0 ns / 0 context switches, ready
+  RSS 5,844/6,656 KiB; consumer audit PASS (`shell-1798832485`, manifest
+  unchanged).
+- **Non-claims.** No cursor overlay, no dmabuf or accelerated path, no
+  dedicated 2 s timeout wire test (covered by code contract), no real
+  `grim`/portal/recording run, no differential/oracle or live `wayland-info`
+  run (D282 measured 22 interfaces; current code advertises 24 by
+  construction); no Verified parity claim; `requirements-v3.tsv`, budgets and
+  adapter untouched.

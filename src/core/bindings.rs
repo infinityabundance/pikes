@@ -22,11 +22,11 @@
 use std::collections::BTreeMap;
 
 use super::input::MAX_KEYCODE;
-use super::sort;
 use super::wm::{
     Direction, SpecialWorkspaceName, WmCommand, MAX_GROUP_MEMBERS, MAX_RESIZE_PIXELS, MOD_ALT,
     MOD_CONTROL, MOD_SHIFT, WORKSPACE_COUNT,
 };
+use super::{reject_if, sort};
 
 /// XKB `Mod4` (Super/Logo) modifier bit as delivered in depressed modifiers.
 pub const MOD_SUPER: u32 = 1 << 6;
@@ -206,9 +206,7 @@ pub fn validate_chord(keycode: u32, modifiers: u32) -> Result<(), BindError> {
     if modifiers & !MOD_ALLOWED_MASK != 0 {
         return Err(BindError::InvalidModifiers);
     }
-    if !supported_keycode(keycode) {
-        return Err(BindError::InvalidKeycode);
-    }
+    reject_if(!supported_keycode(keycode), BindError::InvalidKeycode)?;
     if modifiers == 0 && !supported_bare_keycode(keycode) {
         return Err(BindError::InvalidModifiers);
     }
@@ -373,9 +371,7 @@ fn parse_resize_delta(raw: &str) -> Result<i32, BindError> {
         return Err(BindError::InvalidAction);
     }
     let value: i32 = digits.parse().map_err(|_| BindError::InvalidAction)?;
-    if value > MAX_RESIZE_PIXELS {
-        return Err(BindError::InvalidAction);
-    }
+    reject_if(value > MAX_RESIZE_PIXELS, BindError::InvalidAction)?;
     Ok(if negative { -value } else { value })
 }
 
@@ -383,9 +379,7 @@ fn parse_resize(raw: &str) -> Result<(i32, i32), BindError> {
     let (x_raw, y_raw) = raw.split_once(':').ok_or(BindError::InvalidAction)?;
     let x = parse_resize_delta(x_raw)?;
     let y = parse_resize_delta(y_raw)?;
-    if x == 0 && y == 0 {
-        return Err(BindError::InvalidAction);
-    }
+    reject_if(x == 0 && y == 0, BindError::InvalidAction)?;
     Ok((x, y))
 }
 
@@ -428,9 +422,7 @@ fn parse_workspace(raw: &str) -> Result<usize, BindError> {
         return Err(BindError::InvalidWorkspace);
     }
     let value: usize = raw.parse().map_err(|_| BindError::InvalidWorkspace)?;
-    if value >= WORKSPACE_COUNT {
-        return Err(BindError::InvalidWorkspace);
-    }
+    reject_if(value >= WORKSPACE_COUNT, BindError::InvalidWorkspace)?;
     Ok(value)
 }
 
@@ -555,9 +547,7 @@ impl BindingTable {
     }
 
     fn validate_all(records: &[BindingRecord]) -> Result<(), BindError> {
-        if records.len() > MAX_BINDINGS {
-            return Err(BindError::TooManyBindings);
-        }
+        reject_if(records.len() > MAX_BINDINGS, BindError::TooManyBindings)?;
         let mut keys = Vec::with_capacity(records.len());
         for record in records {
             validate_chord(record.keycode, record.modifiers)?;
@@ -576,9 +566,7 @@ impl BindingTable {
                         && !is_pointer_button_keycode(record.keycode)
                 }
             };
-            if !options_ok {
-                return Err(BindError::InvalidOptions);
-            }
+            reject_if(!options_ok, BindError::InvalidOptions)?;
             keys.push(packed_key(record.keycode, record.modifiers));
             match &record.action {
                 BindingAction::Native(command) => validate_native_command(command)?,

@@ -513,9 +513,7 @@ pub(super) fn text_keymap_plan(
             '\t' => slots.push((0, TEXT_TAB_KEYCODE)),
             _ => {
                 let phase = normal / TEXT_KEYCODE_POOL_SIZE;
-                if phase >= TEXT_MAX_PHASES {
-                    return Err("text_keymap_phases");
-                }
+                reject_if(phase >= TEXT_MAX_PHASES, "text_keymap_phases")?;
                 let code = text_pool_keycode(normal % TEXT_KEYCODE_POOL_SIZE)
                     .ok_or("text_keymap_bounds")?;
                 phase_entries[phase].push((code, ch));

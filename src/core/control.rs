@@ -16,7 +16,7 @@ use std::fmt::Write as _;
 
 use super::input::{MAX_AXIS_VALUE, MAX_BUTTON_CODE, MAX_KEYCODE};
 use super::wm::{Direction, TileRect, Wm, WmCommand, WORKSPACE_COUNT};
-use super::{SurfaceKey, MAX_SURFACE_DIM};
+use super::{reject_if, SurfaceKey, MAX_SURFACE_DIM};
 
 /// Canonical protocol identifier.
 pub const CONTROL_PROTOCOL: &str = "pikes-control";
@@ -293,9 +293,7 @@ impl TextInput {
         while pos < bytes.len() {
             let byte = bytes[pos];
             let index = if byte == INPUT_TEXT_SEQUENCE_ESCAPE {
-                if pos + 2 >= bytes.len() {
-                    return Err(ControlErrorCode::InvalidAction);
-                }
+                reject_if(pos + 2 >= bytes.len(), ControlErrorCode::InvalidAction)?;
                 let high = input_alphabet_index(bytes[pos + 1])?;
                 let low = input_alphabet_index(bytes[pos + 2])?;
                 pos += 3;
@@ -1128,6 +1126,22 @@ const fn fm(name: &'static str, kind: &'static str, max: u32) -> FieldDef {
     }
 }
 
+macro_rules! response_fields {
+    ($($field:expr),* $(,)?) => {
+        &[
+            f("ok", "bool"),
+            f("protocol", "label"),
+            f("protocol_version", "u64"),
+            f("op", "label"),
+            f("authority_session_id", "label"),
+            f("authority_state_generation", "u64"),
+            f("layout_generation", "u64"),
+            f("presentation_seq", "u64"),
+            $($field),*
+        ]
+    };
+}
+
 pub const CAPABILITY_OPERATION_SCHEMA: SchemaDef = SchemaDef {
     name: "capability_operation",
     fields: &[
@@ -1315,15 +1329,7 @@ pub const WINDOW_ENTRY_SCHEMA: SchemaDef = SchemaDef {
 
 pub const INSPECT_WORKSPACE_SCHEMA: SchemaDef = SchemaDef {
     name: "inspect_workspace",
-    fields: &[
-        f("ok", "bool"),
-        f("protocol", "label"),
-        f("protocol_version", "u64"),
-        f("op", "label"),
-        f("authority_session_id", "label"),
-        f("authority_state_generation", "u64"),
-        f("layout_generation", "u64"),
-        f("presentation_seq", "u64"),
+    fields: response_fields![
         f("target", "label"),
         f("workspace", "u64"),
         f("workspace_count", "u64"),
@@ -1359,15 +1365,7 @@ pub const SCENE_LAYER_SCHEMA: SchemaDef = SchemaDef {
 
 pub const INSPECT_SCENE_SCHEMA: SchemaDef = SchemaDef {
     name: "inspect_scene",
-    fields: &[
-        f("ok", "bool"),
-        f("protocol", "label"),
-        f("protocol_version", "u64"),
-        f("op", "label"),
-        f("authority_session_id", "label"),
-        f("authority_state_generation", "u64"),
-        f("layout_generation", "u64"),
-        f("presentation_seq", "u64"),
+    fields: response_fields![
         f("target", "label"),
         f("scene_generation", "u64"),
         f("scene_acked_generation", "u64"),
@@ -1386,15 +1384,7 @@ pub const INSPECT_SCENE_SCHEMA: SchemaDef = SchemaDef {
 
 pub const INSPECT_RENDERER_SCHEMA: SchemaDef = SchemaDef {
     name: "inspect_renderer",
-    fields: &[
-        f("ok", "bool"),
-        f("protocol", "label"),
-        f("protocol_version", "u64"),
-        f("op", "label"),
-        f("authority_session_id", "label"),
-        f("authority_state_generation", "u64"),
-        f("layout_generation", "u64"),
-        f("presentation_seq", "u64"),
+    fields: response_fields![
         f("target", "label"),
         f("presentation_mode", "label"),
         f("worker_presenter", "label"),
@@ -1430,15 +1420,7 @@ pub const INSPECT_RENDERER_SCHEMA: SchemaDef = SchemaDef {
 
 pub const INSPECT_RESOURCES_SCHEMA: SchemaDef = SchemaDef {
     name: "inspect_resources",
-    fields: &[
-        f("ok", "bool"),
-        f("protocol", "label"),
-        f("protocol_version", "u64"),
-        f("op", "label"),
-        f("authority_session_id", "label"),
-        f("authority_state_generation", "u64"),
-        f("layout_generation", "u64"),
-        f("presentation_seq", "u64"),
+    fields: response_fields![
         f("target", "label"),
         f("snapshots", "u64"),
         f("live_snapshot_bytes", "u64"),
@@ -1468,15 +1450,7 @@ pub const INSPECT_RESOURCES_SCHEMA: SchemaDef = SchemaDef {
 
 pub const INSPECT_POLICIES_SCHEMA: SchemaDef = SchemaDef {
     name: "inspect_policies",
-    fields: &[
-        f("ok", "bool"),
-        f("protocol", "label"),
-        f("protocol_version", "u64"),
-        f("op", "label"),
-        f("authority_session_id", "label"),
-        f("authority_state_generation", "u64"),
-        f("layout_generation", "u64"),
-        f("presentation_seq", "u64"),
+    fields: response_fields![
         f("target", "label"),
         f("wm_enabled", "bool"),
         f("wm_layout_policy", "label"),
@@ -1512,15 +1486,7 @@ pub const INSPECT_POLICIES_SCHEMA: SchemaDef = SchemaDef {
 
 pub const INSPECT_RECOVERY_SCHEMA: SchemaDef = SchemaDef {
     name: "inspect_recovery",
-    fields: &[
-        f("ok", "bool"),
-        f("protocol", "label"),
-        f("protocol_version", "u64"),
-        f("op", "label"),
-        f("authority_session_id", "label"),
-        f("authority_state_generation", "u64"),
-        f("layout_generation", "u64"),
-        f("presentation_seq", "u64"),
+    fields: response_fields![
         f("target", "label"),
         f("worker_epoch", "u64"),
         f("output_epoch", "u64"),
@@ -1547,15 +1513,7 @@ pub const INSPECT_RECOVERY_SCHEMA: SchemaDef = SchemaDef {
 
 pub const INSPECT_METRICS_SCHEMA: SchemaDef = SchemaDef {
     name: "inspect_metrics",
-    fields: &[
-        f("ok", "bool"),
-        f("protocol", "label"),
-        f("protocol_version", "u64"),
-        f("op", "label"),
-        f("authority_session_id", "label"),
-        f("authority_state_generation", "u64"),
-        f("layout_generation", "u64"),
-        f("presentation_seq", "u64"),
+    fields: response_fields![
         f("target", "label"),
         f("uptime_ms", "u64"),
         f("commits", "u64"),
@@ -1630,15 +1588,7 @@ pub const SURFACE_EXPLAIN_SCHEMA: SchemaDef = SchemaDef {
 
 pub const INSPECT_SURFACE_SCHEMA: SchemaDef = SchemaDef {
     name: "inspect_surface",
-    fields: &[
-        f("ok", "bool"),
-        f("protocol", "label"),
-        f("protocol_version", "u64"),
-        f("op", "label"),
-        f("authority_session_id", "label"),
-        f("authority_state_generation", "u64"),
-        f("layout_generation", "u64"),
-        f("presentation_seq", "u64"),
+    fields: response_fields![
         f("target", "label"),
         f("surface", "label"),
         fo("window_id", "u64"),
@@ -1707,15 +1657,7 @@ pub const EVENT_RECORD_SCHEMA: SchemaDef = SchemaDef {
 
 pub const EVENTS_SCHEMA: SchemaDef = SchemaDef {
     name: "events",
-    fields: &[
-        f("ok", "bool"),
-        f("protocol", "label"),
-        f("protocol_version", "u64"),
-        f("op", "label"),
-        f("authority_session_id", "label"),
-        f("authority_state_generation", "u64"),
-        f("layout_generation", "u64"),
-        f("presentation_seq", "u64"),
+    fields: response_fields![
         f("since", "u64"),
         f("capacity", "u64"),
         f("oldest_sequence", "u64"),
@@ -1792,15 +1734,7 @@ pub const DELTA_SCHEMA: SchemaDef = SchemaDef {
 
 pub const VALIDATE_SCHEMA: SchemaDef = SchemaDef {
     name: "validate",
-    fields: &[
-        f("ok", "bool"),
-        f("protocol", "label"),
-        f("protocol_version", "u64"),
-        f("op", "label"),
-        f("authority_session_id", "label"),
-        f("authority_state_generation", "u64"),
-        f("layout_generation", "u64"),
-        f("presentation_seq", "u64"),
+    fields: response_fields![
         f("valid", "bool"),
         f("would_apply", "bool"),
         f("presentation_independent", "bool"),
@@ -1818,15 +1752,7 @@ pub const VALIDATE_SCHEMA: SchemaDef = SchemaDef {
 
 pub const APPLY_SCHEMA: SchemaDef = SchemaDef {
     name: "apply",
-    fields: &[
-        f("ok", "bool"),
-        f("protocol", "label"),
-        f("protocol_version", "u64"),
-        f("op", "label"),
-        f("authority_session_id", "label"),
-        f("authority_state_generation", "u64"),
-        f("layout_generation", "u64"),
-        f("presentation_seq", "u64"),
+    fields: response_fields![
         f("txn", "u64"),
         f("status", "label"),
         f("action", "object"),
@@ -1847,15 +1773,7 @@ pub const APPLY_SCHEMA: SchemaDef = SchemaDef {
 
 pub const ROLLBACK_SCHEMA: SchemaDef = SchemaDef {
     name: "rollback",
-    fields: &[
-        f("ok", "bool"),
-        f("protocol", "label"),
-        f("protocol_version", "u64"),
-        f("op", "label"),
-        f("authority_session_id", "label"),
-        f("authority_state_generation", "u64"),
-        f("layout_generation", "u64"),
-        f("presentation_seq", "u64"),
+    fields: response_fields![
         f("txn", "u64"),
         f("rolled_back_txn", "u64"),
         f("status", "label"),
@@ -1876,15 +1794,7 @@ pub const ROLLBACK_SCHEMA: SchemaDef = SchemaDef {
 
 pub const CAPTURE_SCHEMA: SchemaDef = SchemaDef {
     name: "capture",
-    fields: &[
-        f("ok", "bool"),
-        f("protocol", "label"),
-        f("protocol_version", "u64"),
-        f("op", "label"),
-        f("authority_session_id", "label"),
-        f("authority_state_generation", "u64"),
-        f("layout_generation", "u64"),
-        f("presentation_seq", "u64"),
+    fields: response_fields![
         f("window_id", "u64"),
         f("width", "u64"),
         f("height", "u64"),
@@ -1908,15 +1818,7 @@ pub const CAPTURE_SCHEMA: SchemaDef = SchemaDef {
 
 pub const INPUT_SCHEMA: SchemaDef = SchemaDef {
     name: "input",
-    fields: &[
-        f("ok", "bool"),
-        f("protocol", "label"),
-        f("protocol_version", "u64"),
-        f("op", "label"),
-        f("authority_session_id", "label"),
-        f("authority_state_generation", "u64"),
-        f("layout_generation", "u64"),
-        f("presentation_seq", "u64"),
+    fields: response_fields![
         f("window_id", "u64"),
         f("input_action", "label"),
         f("status", "label"),
@@ -2192,9 +2094,7 @@ impl SchemaBuilder {
     }
 
     pub fn finish(mut self) -> Result<String, String> {
-        if self.failed {
-            return Err("schema builder failed".to_string());
-        }
+        reject_if(self.failed, "schema builder failed")?;
         for field in &self.schema.fields[self.cursor..] {
             if field.required {
                 return Err(format!(
@@ -2408,9 +2308,7 @@ impl<'a> JsonParser<'a> {
     }
 
     fn parse_value(&mut self, depth: usize) -> Result<JsonValue, String> {
-        if depth > MAX_JSON_DEPTH {
-            return Err("JSON depth bound exceeded".to_string());
-        }
+        reject_if(depth > MAX_JSON_DEPTH, "JSON depth bound exceeded")?;
         self.skip_ws();
         match self.peek() {
             Some(b'{') => self.parse_object(depth + 1),
@@ -2504,9 +2402,7 @@ impl<'a> JsonParser<'a> {
                     // Copy one UTF-8 scalar value; validate continuation bytes.
                     let start = self.pos - 1;
                     let len = utf8_len(b);
-                    if len == 0 {
-                        return Err("invalid UTF-8 in JSON string".to_string());
-                    }
+                    reject_if(len == 0, "invalid UTF-8 in JSON string")?;
                     if start + len > self.bytes.len() {
                         return Err("truncated UTF-8 in JSON string".to_string());
                     }
@@ -2617,9 +2513,7 @@ fn utf8_len(first: u8) -> usize {
 /// Parse one bounded JSON document. Rejects oversized input, duplicate keys,
 /// non-integer numbers, excessive depth/items and control bytes in strings.
 pub fn parse_json(input: &str, max_bytes: usize) -> Result<JsonValue, String> {
-    if input.len() > max_bytes {
-        return Err("JSON input bound exceeded".to_string());
-    }
+    reject_if(input.len() > max_bytes, "JSON input bound exceeded")?;
     let mut parser = JsonParser::new(input);
     let value = parser.parse_value(0)?;
     parser.skip_ws();
@@ -2638,9 +2532,7 @@ fn check_keys(value: &JsonValue, allowed: &[&str]) -> Result<(), ()> {
         return Err(());
     };
     for (key, _) in entries {
-        if !allowed.contains(&key.as_str()) {
-            return Err(());
-        }
+        reject_if(!allowed.contains(&key.as_str()), ())?;
     }
     Ok(())
 }
@@ -2670,6 +2562,13 @@ pub fn parse_surface_ref(value: &str) -> Result<SurfaceRef, String> {
         connection,
         surface,
     })
+}
+
+fn presence_mask<const N: usize>(flags: [bool; N]) -> u16 {
+    flags
+        .iter()
+        .enumerate()
+        .fold(0u16, |mask, (index, set)| mask | (u16::from(*set) << index))
 }
 
 fn parse_action_value(value: &JsonValue) -> Result<ControlAction, ControlErrorCode> {
@@ -2713,9 +2612,7 @@ fn parse_action_value(value: &JsonValue) -> Result<ControlAction, ControlErrorCo
     };
     let id = || -> Result<u64, ControlErrorCode> {
         let id = window_id.ok_or(ControlErrorCode::InvalidAction)?;
-        if id == 0 {
-            return Err(ControlErrorCode::InvalidTarget);
-        }
+        reject_if(id == 0, ControlErrorCode::InvalidTarget)?;
         Ok(id)
     };
     let workspace = || -> Result<u64, ControlErrorCode> {
@@ -2726,11 +2623,15 @@ fn parse_action_value(value: &JsonValue) -> Result<ControlAction, ControlErrorCo
         Ok(target)
     };
     let dir = || direction.ok_or(ControlErrorCode::InvalidAction);
+    let present = presence_mask([
+        window_id.is_some(),
+        target.is_some(),
+        direction.is_some(),
+        follow.is_some(),
+    ]);
     match action_name {
         "layout.move_window" => {
-            if direction.is_some() {
-                return Err(ControlErrorCode::InvalidAction);
-            }
+            reject_if(present & !0b1011 != 0, ControlErrorCode::InvalidAction)?;
             Ok(ControlAction::MoveWindow {
                 window_id: id()?,
                 target_workspace: workspace()?,
@@ -2738,53 +2639,39 @@ fn parse_action_value(value: &JsonValue) -> Result<ControlAction, ControlErrorCo
             })
         }
         "layout.swap_window" => {
-            if target.is_some() || follow.is_some() {
-                return Err(ControlErrorCode::InvalidAction);
-            }
+            reject_if(present & !0b0101 != 0, ControlErrorCode::InvalidAction)?;
             Ok(ControlAction::SwapWindow {
                 window_id: id()?,
                 direction: dir()?,
             })
         }
         "focus.window" => {
-            if target.is_some() || direction.is_some() || follow.is_some() {
-                return Err(ControlErrorCode::InvalidAction);
-            }
+            reject_if(present & !0b0001 != 0, ControlErrorCode::InvalidAction)?;
             Ok(ControlAction::FocusWindow { window_id: id()? })
         }
         "focus.direction" => {
-            if target.is_some() || follow.is_some() {
-                return Err(ControlErrorCode::InvalidAction);
-            }
+            reject_if(present & !0b0101 != 0, ControlErrorCode::InvalidAction)?;
             Ok(ControlAction::FocusDirection {
                 window_id: id()?,
                 direction: dir()?,
             })
         }
         "workspace.switch" => {
-            if window_id.is_some() || direction.is_some() || follow.is_some() {
-                return Err(ControlErrorCode::InvalidAction);
-            }
+            reject_if(present & !0b0010 != 0, ControlErrorCode::InvalidAction)?;
             Ok(ControlAction::SwitchWorkspace {
                 target_workspace: workspace()?,
             })
         }
         "window.toggle_float" => {
-            if target.is_some() || direction.is_some() || follow.is_some() {
-                return Err(ControlErrorCode::InvalidAction);
-            }
+            reject_if(present & !0b0001 != 0, ControlErrorCode::InvalidAction)?;
             Ok(ControlAction::ToggleFloat { window_id: id()? })
         }
         "window.toggle_fullscreen" => {
-            if target.is_some() || direction.is_some() || follow.is_some() {
-                return Err(ControlErrorCode::InvalidAction);
-            }
+            reject_if(present & !0b0001 != 0, ControlErrorCode::InvalidAction)?;
             Ok(ControlAction::ToggleFullscreen { window_id: id()? })
         }
         "window.close" => {
-            if target.is_some() || direction.is_some() || follow.is_some() {
-                return Err(ControlErrorCode::InvalidAction);
-            }
+            reject_if(present & !0b0001 != 0, ControlErrorCode::InvalidAction)?;
             Ok(ControlAction::CloseWindow { window_id: id()? })
         }
         _ => Err(ControlErrorCode::UnsupportedAction),
@@ -2885,16 +2772,20 @@ fn parse_input_action_value(value: &JsonValue) -> Result<InputAction, ControlErr
     let Some(name) = name else {
         return Err(ControlErrorCode::InvalidAction);
     };
+    let present = presence_mask([
+        x.is_some(),
+        y.is_some(),
+        button.is_some(),
+        axis.is_some(),
+        axis_value.is_some(),
+        keycode.is_some(),
+        modifiers.is_some(),
+        keys.is_some(),
+        sequence.is_some(),
+    ]);
     match name {
         "pointer_move" => {
-            if button.is_some()
-                || axis.is_some()
-                || axis_value.is_some()
-                || keycode.is_some()
-                || modifiers.is_some()
-                || keys.is_some()
-                || sequence.is_some()
-            {
+            if present & !0b0000_0011 != 0 {
                 return Err(ControlErrorCode::InvalidAction);
             }
             Ok(InputAction::PointerMove {
@@ -2903,13 +2794,7 @@ fn parse_input_action_value(value: &JsonValue) -> Result<InputAction, ControlErr
             })
         }
         "pointer_click" => {
-            if axis.is_some()
-                || axis_value.is_some()
-                || keycode.is_some()
-                || modifiers.is_some()
-                || keys.is_some()
-                || sequence.is_some()
-            {
+            if present & !0b0000_0111 != 0 {
                 return Err(ControlErrorCode::InvalidAction);
             }
             let button = button.ok_or(ControlErrorCode::InvalidAction)?;
@@ -2920,12 +2805,7 @@ fn parse_input_action_value(value: &JsonValue) -> Result<InputAction, ControlErr
             })
         }
         "pointer_axis" => {
-            if button.is_some()
-                || keycode.is_some()
-                || modifiers.is_some()
-                || keys.is_some()
-                || sequence.is_some()
-            {
+            if present & !0b0001_1011 != 0 {
                 return Err(ControlErrorCode::InvalidAction);
             }
             let axis = axis.ok_or(ControlErrorCode::InvalidAction)?;
@@ -2938,14 +2818,7 @@ fn parse_input_action_value(value: &JsonValue) -> Result<InputAction, ControlErr
             })
         }
         "key" => {
-            if x.is_some()
-                || y.is_some()
-                || button.is_some()
-                || axis.is_some()
-                || axis_value.is_some()
-                || keys.is_some()
-                || sequence.is_some()
-            {
+            if present & !0b0110_0000 != 0 {
                 return Err(ControlErrorCode::InvalidAction);
             }
             Ok(InputAction::Key {
@@ -2954,14 +2827,7 @@ fn parse_input_action_value(value: &JsonValue) -> Result<InputAction, ControlErr
             })
         }
         "text" => {
-            if x.is_some()
-                || y.is_some()
-                || button.is_some()
-                || axis.is_some()
-                || axis_value.is_some()
-                || keycode.is_some()
-                || modifiers.is_some()
-            {
+            if present & !0b1_1000_0000 != 0 {
                 return Err(ControlErrorCode::InvalidAction);
             }
             let input = TextInput::parse(
@@ -2972,6 +2838,45 @@ fn parse_input_action_value(value: &JsonValue) -> Result<InputAction, ControlErr
         }
         _ => Err(ControlErrorCode::InvalidAction),
     }
+}
+
+fn optional_expected_u64(
+    value: &JsonValue,
+    field: &str,
+    op: &'static str,
+) -> Result<Option<u64>, RequestError> {
+    match value.field(field) {
+        Some(v) => {
+            Ok(Some(v.as_u64().ok_or_else(|| {
+                request_error(ControlErrorCode::InvalidRequest, op)
+            })?))
+        }
+        None => Ok(None),
+    }
+}
+
+fn optional_expected_session(
+    value: &JsonValue,
+    op: &'static str,
+) -> Result<Option<String>, RequestError> {
+    match value.field("expected_session_id") {
+        Some(v) => Ok(Some(
+            parse_session_id_value(v).map_err(|code| request_error(code, op))?,
+        )),
+        None => Ok(None),
+    }
+}
+
+fn required_expected_u64(value: &JsonValue, op: &'static str) -> Result<u64, RequestError> {
+    value
+        .field("expected_layout_generation")
+        .and_then(JsonValue::as_u64)
+        .ok_or_else(|| request_error(ControlErrorCode::InvalidRequest, op))
+}
+
+fn required_expected_session(value: &JsonValue, op: &'static str) -> Result<String, RequestError> {
+    optional_expected_session(value, op)?
+        .ok_or_else(|| request_error(ControlErrorCode::InvalidRequest, op))
 }
 
 /// Parse the `control` wire request JSON into a closed typed command.
@@ -3031,49 +2936,20 @@ pub fn parse_request_json(input: &str) -> Result<ControlCommand, RequestError> {
                 .field("target")
                 .and_then(JsonValue::as_str)
                 .ok_or_else(|| err(ControlErrorCode::InvalidTarget))?;
+            let plain = |target: InspectTarget| -> Result<InspectTarget, RequestError> {
+                if value.field("surface").is_some() || value.field("explain").is_some() {
+                    return Err(err(ControlErrorCode::InvalidRequest));
+                }
+                Ok(target)
+            };
             let inspect = match target {
-                "workspace" | "workspaces" => {
-                    if value.field("surface").is_some() || value.field("explain").is_some() {
-                        return Err(err(ControlErrorCode::InvalidRequest));
-                    }
-                    InspectTarget::Workspace
-                }
-                "scene" => {
-                    if value.field("surface").is_some() || value.field("explain").is_some() {
-                        return Err(err(ControlErrorCode::InvalidRequest));
-                    }
-                    InspectTarget::Scene
-                }
-                "renderer" => {
-                    if value.field("surface").is_some() || value.field("explain").is_some() {
-                        return Err(err(ControlErrorCode::InvalidRequest));
-                    }
-                    InspectTarget::Renderer
-                }
-                "resources" => {
-                    if value.field("surface").is_some() || value.field("explain").is_some() {
-                        return Err(err(ControlErrorCode::InvalidRequest));
-                    }
-                    InspectTarget::Resources
-                }
-                "policies" => {
-                    if value.field("surface").is_some() || value.field("explain").is_some() {
-                        return Err(err(ControlErrorCode::InvalidRequest));
-                    }
-                    InspectTarget::Policies
-                }
-                "recovery" => {
-                    if value.field("surface").is_some() || value.field("explain").is_some() {
-                        return Err(err(ControlErrorCode::InvalidRequest));
-                    }
-                    InspectTarget::Recovery
-                }
-                "metrics" => {
-                    if value.field("surface").is_some() || value.field("explain").is_some() {
-                        return Err(err(ControlErrorCode::InvalidRequest));
-                    }
-                    InspectTarget::Metrics
-                }
+                "workspace" | "workspaces" => plain(InspectTarget::Workspace)?,
+                "scene" => plain(InspectTarget::Scene)?,
+                "renderer" => plain(InspectTarget::Renderer)?,
+                "resources" => plain(InspectTarget::Resources)?,
+                "policies" => plain(InspectTarget::Policies)?,
+                "recovery" => plain(InspectTarget::Recovery)?,
+                "metrics" => plain(InspectTarget::Metrics)?,
                 "surface" => {
                     let surface = value
                         .field("surface")
@@ -3124,17 +3000,9 @@ pub fn parse_request_json(input: &str) -> Result<ControlCommand, RequestError> {
                 .field("action")
                 .ok_or_else(|| err(ControlErrorCode::InvalidAction))?;
             let action = parse_action_value(action).map_err(&err)?;
-            let expected_layout_generation = match value.field("expected_layout_generation") {
-                Some(v) => Some(
-                    v.as_u64()
-                        .ok_or_else(|| err(ControlErrorCode::InvalidRequest))?,
-                ),
-                None => None,
-            };
-            let expected_session_id = match value.field("expected_session_id") {
-                Some(v) => Some(parse_session_id_value(v).map_err(&err)?),
-                None => None,
-            };
+            let expected_layout_generation =
+                optional_expected_u64(&value, "expected_layout_generation", op_label)?;
+            let expected_session_id = optional_expected_session(&value, op_label)?;
             Ok(ControlCommand::Validate {
                 action,
                 expected_layout_generation,
@@ -3160,16 +3028,8 @@ pub fn parse_request_json(input: &str) -> Result<ControlCommand, RequestError> {
                 .field("action")
                 .ok_or_else(|| err(ControlErrorCode::InvalidAction))?;
             let action = parse_action_value(action).map_err(&err)?;
-            let expected_layout_generation = value
-                .field("expected_layout_generation")
-                .and_then(JsonValue::as_u64)
-                .ok_or_else(|| err(ControlErrorCode::InvalidRequest))?;
-            let expected_session_id = value
-                .field("expected_session_id")
-                .map(parse_session_id_value)
-                .transpose()
-                .map_err(&err)?
-                .ok_or_else(|| err(ControlErrorCode::InvalidRequest))?;
+            let expected_layout_generation = required_expected_u64(&value, op_label)?;
+            let expected_session_id = required_expected_session(&value, op_label)?;
             Ok(ControlCommand::Apply {
                 action,
                 expected_layout_generation,
@@ -3195,16 +3055,8 @@ pub fn parse_request_json(input: &str) -> Result<ControlCommand, RequestError> {
                 .field("txn")
                 .and_then(JsonValue::as_u64)
                 .ok_or_else(|| err(ControlErrorCode::InvalidRequest))?;
-            let expected_layout_generation = value
-                .field("expected_layout_generation")
-                .and_then(JsonValue::as_u64)
-                .ok_or_else(|| err(ControlErrorCode::InvalidRequest))?;
-            let expected_session_id = value
-                .field("expected_session_id")
-                .map(parse_session_id_value)
-                .transpose()
-                .map_err(&err)?
-                .ok_or_else(|| err(ControlErrorCode::InvalidRequest))?;
+            let expected_layout_generation = required_expected_u64(&value, op_label)?;
+            let expected_session_id = required_expected_session(&value, op_label)?;
             Ok(ControlCommand::Rollback {
                 txn,
                 expected_layout_generation,
@@ -3231,27 +3083,12 @@ pub fn parse_request_json(input: &str) -> Result<ControlCommand, RequestError> {
                 .field("window_id")
                 .and_then(JsonValue::as_u64)
                 .ok_or_else(|| err(ControlErrorCode::InvalidTarget))?;
-            if window_id == 0 {
-                return Err(err(ControlErrorCode::InvalidTarget));
-            }
-            let expected_layout_generation = match value.field("expected_layout_generation") {
-                Some(v) => Some(
-                    v.as_u64()
-                        .ok_or_else(|| err(ControlErrorCode::InvalidRequest))?,
-                ),
-                None => None,
-            };
-            let expected_hierarchy_generation = match value.field("expected_hierarchy_generation") {
-                Some(v) => Some(
-                    v.as_u64()
-                        .ok_or_else(|| err(ControlErrorCode::InvalidRequest))?,
-                ),
-                None => None,
-            };
-            let expected_session_id = match value.field("expected_session_id") {
-                Some(v) => Some(parse_session_id_value(v).map_err(&err)?),
-                None => None,
-            };
+            reject_if(window_id == 0, err(ControlErrorCode::InvalidTarget))?;
+            let expected_layout_generation =
+                optional_expected_u64(&value, "expected_layout_generation", op_label)?;
+            let expected_hierarchy_generation =
+                optional_expected_u64(&value, "expected_hierarchy_generation", op_label)?;
+            let expected_session_id = optional_expected_session(&value, op_label)?;
             Ok(ControlCommand::Capture {
                 window_id,
                 expected_layout_generation,
@@ -3280,29 +3117,12 @@ pub fn parse_request_json(input: &str) -> Result<ControlCommand, RequestError> {
                 .field("window_id")
                 .and_then(JsonValue::as_u64)
                 .ok_or_else(|| err(ControlErrorCode::InvalidTarget))?;
-            if window_id == 0 {
-                return Err(err(ControlErrorCode::InvalidTarget));
-            }
-            let expected_session_id = value
-                .field("expected_session_id")
-                .map(parse_session_id_value)
-                .transpose()
-                .map_err(&err)?
-                .ok_or_else(|| err(ControlErrorCode::InvalidRequest))?;
-            let expected_layout_generation = match value.field("expected_layout_generation") {
-                Some(v) => Some(
-                    v.as_u64()
-                        .ok_or_else(|| err(ControlErrorCode::InvalidRequest))?,
-                ),
-                None => None,
-            };
-            let expected_hierarchy_generation = match value.field("expected_hierarchy_generation") {
-                Some(v) => Some(
-                    v.as_u64()
-                        .ok_or_else(|| err(ControlErrorCode::InvalidRequest))?,
-                ),
-                None => None,
-            };
+            reject_if(window_id == 0, err(ControlErrorCode::InvalidTarget))?;
+            let expected_session_id = required_expected_session(&value, op_label)?;
+            let expected_layout_generation =
+                optional_expected_u64(&value, "expected_layout_generation", op_label)?;
+            let expected_hierarchy_generation =
+                optional_expected_u64(&value, "expected_hierarchy_generation", op_label)?;
             let action = value
                 .field("action")
                 .ok_or_else(|| err(ControlErrorCode::InvalidAction))?;
@@ -3417,9 +3237,7 @@ pub fn simulate_action(
         None
     } else {
         let surface = resolve_window(window_id).ok_or(ControlErrorCode::UnknownWindow)?;
-        if !wm.contains(surface) {
-            return Err(ControlErrorCode::UnknownWindow);
-        }
+        reject_if(!wm.contains(surface), ControlErrorCode::UnknownWindow)?;
         Some(surface)
     };
     let mut simulation = ActionSimulation {
@@ -3446,9 +3264,7 @@ pub fn simulate_action(
             let from_workspace = wm
                 .workspace_of(moved)
                 .ok_or(ControlErrorCode::UnknownWindow)?;
-            if target == from_workspace {
-                return Err(ControlErrorCode::SameWorkspace);
-            }
+            reject_if(target == from_workspace, ControlErrorCode::SameWorkspace)?;
             let from_index = wm
                 .workspace_windows(from_workspace)
                 .iter()
@@ -3486,63 +3302,47 @@ pub fn simulate_action(
                 output,
                 area,
             );
-            if after.layout_equal(wm) {
-                return Err(ControlErrorCode::NoTarget);
-            }
+            reject_if(after.layout_equal(wm), ControlErrorCode::NoTarget)?;
             simulation.after = after;
         }
         ControlAction::FocusWindow { .. } => {
             let target = target_window.ok_or(ControlErrorCode::UnknownWindow)?;
             let (after, _) = simulate_command(wm, WmCommand::FocusWindow(target), output, area);
-            if after.layout_equal(wm) {
-                return Err(ControlErrorCode::NoChange);
-            }
+            reject_if(after.layout_equal(wm), ControlErrorCode::NoChange)?;
             simulation.after = after;
         }
         ControlAction::FocusDirection { direction, .. } => {
             let target = target_window.ok_or(ControlErrorCode::UnknownWindow)?;
-            if wm.focused() != Some(target) {
-                return Err(ControlErrorCode::NotFocused);
-            }
+            reject_if(wm.focused() != Some(target), ControlErrorCode::NotFocused)?;
             let (after, _) =
                 simulate_command(wm, WmCommand::FocusDirection(direction), output, area);
-            if after.layout_equal(wm) {
-                return Err(ControlErrorCode::NoTarget);
-            }
+            reject_if(after.layout_equal(wm), ControlErrorCode::NoTarget)?;
             simulation.after = after;
         }
         ControlAction::SwitchWorkspace { target_workspace } => {
             let target = action_workspace(target_workspace)?;
             let (after, _) = simulate_command(wm, WmCommand::SwitchWorkspace(target), output, area);
-            if after.layout_equal(wm) {
-                return Err(ControlErrorCode::SameWorkspace);
-            }
+            reject_if(after.layout_equal(wm), ControlErrorCode::SameWorkspace)?;
             simulation.after = after;
         }
         ControlAction::ToggleFloat { .. } => {
             let target = target_window.ok_or(ControlErrorCode::UnknownWindow)?;
             let (after, _) =
                 simulate_command(wm, WmCommand::ToggleFloat(Some(target)), output, area);
-            if after.layout_equal(wm) {
-                return Err(ControlErrorCode::StateRejected);
-            }
+            reject_if(after.layout_equal(wm), ControlErrorCode::StateRejected)?;
             simulation.after = after;
         }
         ControlAction::ToggleFullscreen { .. } => {
             let target = target_window.ok_or(ControlErrorCode::UnknownWindow)?;
             let (after, _) =
                 simulate_command(wm, WmCommand::ToggleFullscreen(Some(target)), output, area);
-            if after.layout_equal(wm) {
-                return Err(ControlErrorCode::StateRejected);
-            }
+            reject_if(after.layout_equal(wm), ControlErrorCode::StateRejected)?;
             simulation.after = after;
         }
         ControlAction::CloseWindow { .. } => {
             let target = target_window.ok_or(ControlErrorCode::UnknownWindow)?;
             let (after, close) = simulate_command(wm, WmCommand::Close(Some(target)), output, area);
-            if close != Some(target) {
-                return Err(ControlErrorCode::UnknownWindow);
-            }
+            reject_if(close != Some(target), ControlErrorCode::UnknownWindow)?;
             simulation.after = after;
             simulation.close_target = close;
         }

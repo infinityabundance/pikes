@@ -20686,3 +20686,73 @@ no host devices, no Python). Artifacts are fresh under `lab/artifacts/`.
   Verified parity claim; `requirements-v3.tsv`, budgets and adapter untouched;
   full clippy not run (pre-existing unrelated `unusual_byte_groupings` errors
   in `src/session/adapter_ipc.rs` tests); clippy not reported by subagent.
+
+## D284 — Bounded `zwlr_screencopy_manager_v1` (v1..=v3) authority global
+
+- **Commands run (orchestrator, bounded lab).** `./lab/run fmt`
+  (`fmt-1798832195`, exit 0); `./lab/run shell -- cargo test --locked --offline
+  --features lab-hooks -j 2 --test screencopy -- --test-threads=2`
+  (`shell-1798832212`, 14 passed / 0 failed); focused suites
+  (`architecture_budget`, `capture_window`, `input`, `pointer_constraints`,
+  `relative_pointer`, `renderer_dim_recompose`, `session_lock`,
+  `snapshot_incremental`, `wm`, `shell-1798832222`, 123 passed / 0 failed /
+  1 ignored); full `./lab/run test` (`test-1798832239`, exit 0, 1,111 passed /
+  0 failed / 61 ignored); `./lab/run budget` (`budget-1798832369`,
+  `budget_verdict=PASS`); `./lab/run shell -- sh -c 'cd /pikes && sh
+  lab/ipc_consumer_audit.sh'` (`shell-1798832485`, `verdict=PASS`, unchanged
+  manifest); no real `grim`/portal/recording or oracle/comparison run in this
+  increment.
+- **Budget evidence (`budget-1798832369`).** Authority SLOC 52,312/52,400
+  (88 headroom); max module 5,484/6,000; `session/mod.rs` raw 6,901/7,130;
+  renderer 2,367/2,400; nested presenter 1,339/1,365; adapter Rust
+  13,364/13,450; Lua shim 2,201/2,250; client presentation 3,166/3,300;
+  deployment 72,548/72,800 incl. authority 52,312; lock packages 125/130;
+  deps 64/64 normal and 70/70 all unique; authority stripped
+  4,624,600/4,700,000 B; hypr adapter stripped 695,256/695,800 B; deployment
+  stripped 6,462,232/6,650,000 B; authority ready RSS 5,844/6,656 KiB; idle
+  CPU 0 ns / 0 context switches; budget container peak
+  1,256,525,824 B with no OOM kill.
+- **Behavior-preservation evidence.** Consolidation edits replace only
+  structurally equivalent patterns: `core::reject_if` turns ~100 identical
+  `if cond { return Err(..) }` blocks into the same early return and error
+  value; `response_fields!` and `journal_kinds!` macros expand to the same
+  field/kinds schema declarations; `PresentedStats` constructors use
+  `..Self::default()` with the same explicit fields and values; `main.rs`
+  report helpers write byte-identical `name=value` lines; worker layer import
+  is factored into `import_arena_layers` with the same validation order,
+  duplicate/mismatch error strings, reuse predicate and `reused` count; the
+  worker capture arena import shares `arena_layer_slice` with identical
+  bounds/`invalid snapshot length` errors. Every existing test passes
+  unchanged; wire formats other than the documented `IPC_VERSION` 12→13 and
+  `Capture`/`CaptureArena` background `arg3`, error literals, validation
+  order, event order and journal formats are unchanged.
+- **Protocol semantics/bounds.** Manager global v3 in both display
+  constructors; `capture_output`/`capture_output_region` validate the output
+  is live, owned by the requesting connection and bound by that connection,
+  fail closed when `overlay_cursor != 0`, while locked/locking/lost, when no
+  software/nested worker is running, or over frame bounds; region clips to
+  output logical extents and fails empty/invalid regions; `buffer` always
+  advertises `wl_shm` Xrgb8888 with width*4 stride, `buffer_done` only for
+  v3, never `linux_dmabuf`; copy validates a same-connection live shm buffer
+  with exact w/h/stride/offset/bounds and raises `invalid_buffer` (1) on
+  mismatch and `already_used` (0) on reuse; 32 frames session-wide, 16 per
+  connection, 16 pending captures; pending captures fail on lock engagement,
+  worker failure/closure, client disconnect, frame destroy and 2 s timeout;
+  canceled frames emit no events; manager destroy is a no-op and existing
+  frames remain valid; `copy_with_damage` emits one full-frame `damage`
+  before `flags`/`ready`; `ready` is a `CLOCK_MONOTONIC` timestamp (hi/lo
+  seconds, nsec < 1e9); pixels are read from the worker-written capture file
+  (validated P6 header/byte length/FNV hash via `validate_capture_file`) and
+  written into client shm with volatile byte writes inside Smithay's buffer
+  closure; snapshot in-place mutation is blocked while any screencopy capture
+  is pending.
+- **Non-claims.** No cursor overlay (`overlay_cursor != 0` fails closed with
+  `failed`), no dmabuf/explicit sync or accelerated capture, no dedicated
+  2 s timeout expiry wire test, no foreign/destroyed `wl_buffer` or dead
+  `wl_output` wire test (inert client-side after destroy; covered by
+  `is_alive`/owner checks), no real `grim`/portal/recording or screenshot
+  consumer run, no differential/oracle or live `wayland-info` measurement
+  (D282 comparison measured 22 interfaces; current code advertises 24 by
+  construction), no Verified parity claim, `requirements-v3.tsv`/budgets/
+  adapter untouched, full clippy not run (pre-existing unrelated
+  `unusual_byte_groupings` in `src/session/adapter_ipc.rs` tests).

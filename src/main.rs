@@ -4,7 +4,7 @@ use std::process::ExitCode;
 use pikes::backend::software::BACKGROUND;
 use pikes::backend::worker::{run_worker, WorkerOptions};
 use pikes::core::theme::{parse_hex_rgb, rgb_to_xrgb_bytes};
-use pikes::core::{OutputGeometry, OUTPUT_HEIGHT, OUTPUT_WIDTH};
+use pikes::core::{reject_if, OutputGeometry, OUTPUT_HEIGHT, OUTPUT_WIDTH};
 use pikes::ctl;
 #[cfg(feature = "lab-hooks")]
 use pikes::session::{parse_output_fault_spec, OutputFault, TestPresenterFail};
@@ -46,249 +46,118 @@ fn main() -> ExitCode {
         return code;
     }
     match command.as_str() {
-        "session-supervisor" => match pikes::supervisor::run_cli(&rest) {
-            Ok(code) => ExitCode::from(code),
-            Err(e) => {
-                eprintln!("session-supervisor failed: {e}");
-                ExitCode::from(1)
-            }
-        },
-        "session" => match run_session_command(&rest) {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(e) => {
-                eprintln!("session failed: {e}");
-                ExitCode::from(1)
-            }
-        },
-        "worker" => match run_worker_command(&rest) {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(e) => {
-                eprintln!("worker failed: {e}");
-                ExitCode::from(1)
-            }
-        },
-        "egl-caps" => match run_egl_caps_command(&rest) {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(e) => {
-                eprintln!("egl-caps failed: {e}");
-                ExitCode::from(1)
-            }
-        },
-        "drm-probe" => match run_drm_probe_command(&rest) {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(e) => {
-                eprintln!("drm-probe failed: {e}");
-                ExitCode::from(1)
-            }
-        },
-        "drm-court-run" => match run_drm_court_run_command(&rest) {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(e) => {
-                eprintln!("drm-court-run failed: {e}");
-                ExitCode::from(1)
-            }
-        },
-        "drm-court-worker" => match run_drm_court_worker_command(&rest) {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(e) => {
-                eprintln!("drm-court-worker failed: {e}");
-                ExitCode::from(1)
-            }
-        },
-        "drm-smithay-seam" => match run_drm_smithay_seam_command(&rest) {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(e) => {
-                eprintln!("drm-smithay-seam failed: {e}");
-                ExitCode::from(1)
-            }
-        },
-        "drm-smithay-seam-worker" => match run_drm_smithay_seam_worker_command(&rest) {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(e) => {
-                eprintln!("drm-smithay-seam-worker failed: {e}");
-                ExitCode::from(1)
-            }
-        },
-        "drm-session-court" => match run_drm_session_court_command(&rest) {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(e) => {
-                eprintln!("drm-session-court failed: {e}");
-                ExitCode::from(1)
-            }
-        },
-        "drm-session-client" => match run_drm_session_client_command(&rest) {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(e) => {
-                eprintln!("drm-session-client failed: {e}");
-                ExitCode::from(1)
-            }
-        },
-        "drm-session-oracle" => match run_drm_session_oracle_command(&rest) {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(e) => {
-                eprintln!("drm-session-oracle failed: {e}");
-                ExitCode::from(1)
-            }
-        },
-        "drm-session-keeper" => match run_drm_session_keeper_command(&rest) {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(e) => {
-                eprintln!("drm-session-keeper failed: {e}");
-                ExitCode::from(1)
-            }
-        },
-        "drm-wb-crash" => match run_drm_wb_crash_command(&rest) {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(e) => {
-                eprintln!("drm-wb-crash failed: {e}");
-                ExitCode::from(1)
-            }
-        },
-        "drm-wb-actor" => match run_drm_wb_actor_command(&rest) {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(e) => {
-                eprintln!("drm-wb-actor failed: {e}");
-                ExitCode::from(1)
-            }
-        },
-        "drm-wb-keeper" => match run_drm_wb_keeper_command(&rest) {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(e) => {
-                eprintln!("drm-wb-keeper failed: {e}");
-                ExitCode::from(1)
-            }
-        },
-        "drm-wb-probe" => match run_drm_wb_probe_command(&rest) {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(e) => {
-                eprintln!("drm-wb-probe failed: {e}");
-                ExitCode::from(1)
-            }
-        },
-        "lock-client" => match run_lock_client_command(&rest) {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(e) => {
-                eprintln!("lock-client failed: {e}");
-                ExitCode::from(1)
-            }
-        },
-        "seat-court" => match run_seat_court_command(&rest) {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(e) => {
-                eprintln!("seat-court failed: {e}");
-                ExitCode::from(1)
-            }
-        },
-        "seat-broker" => match run_seat_broker_command(&rest) {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(e) => {
-                eprintln!("seat-broker failed: {e}");
-                ExitCode::from(1)
-            }
-        },
-        "nested-court" => match run_nested_court_command(&rest) {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(e) => {
-                eprintln!("nested-court failed: {e}");
-                ExitCode::from(1)
-            }
-        },
-        "nested-bench" => match run_nested_bench_command(&rest) {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(e) => {
-                eprintln!("nested-bench failed: {e}");
-                ExitCode::from(1)
-            }
-        },
-        "nested-input" => match run_nested_input_command(&rest) {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(e) => {
-                eprintln!("nested-input failed: {e}");
-                ExitCode::from(1)
-            }
-        },
-        "seat-client" => match run_seat_client_command(&rest) {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(e) => {
-                eprintln!("seat-client failed: {e}");
-                ExitCode::from(1)
-            }
-        },
-        "omarchy-adapter" => match pikes::omarchy::run_adapter(&rest) {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(e) => {
-                eprintln!("omarchy-adapter failed: {e}");
-                ExitCode::from(1)
-            }
-        },
+        "session-supervisor" => {
+            report_code("session-supervisor", pikes::supervisor::run_cli(&rest))
+        }
+        "session" => report_command("session", run_session_command(&rest)),
+        "worker" => report_command("worker", run_worker_command(&rest)),
+        "egl-caps" => report_command("egl-caps", run_egl_caps_command(&rest)),
+        "drm-probe" => report_command("drm-probe", run_drm_probe_command(&rest)),
+        "drm-court-run" => report_command("drm-court-run", run_drm_court_run_command(&rest)),
+        "drm-court-worker" => {
+            report_command("drm-court-worker", run_drm_court_worker_command(&rest))
+        }
+        "drm-smithay-seam" => {
+            report_command("drm-smithay-seam", run_drm_smithay_seam_command(&rest))
+        }
+        "drm-smithay-seam-worker" => report_command(
+            "drm-smithay-seam-worker",
+            run_drm_smithay_seam_worker_command(&rest),
+        ),
+        "drm-session-court" => {
+            report_command("drm-session-court", run_drm_session_court_command(&rest))
+        }
+        "drm-session-client" => {
+            report_command("drm-session-client", run_drm_session_client_command(&rest))
+        }
+        "drm-session-oracle" => {
+            report_command("drm-session-oracle", run_drm_session_oracle_command(&rest))
+        }
+        "drm-session-keeper" => {
+            report_command("drm-session-keeper", run_drm_session_keeper_command(&rest))
+        }
+        "drm-wb-crash" => report_command("drm-wb-crash", run_drm_wb_crash_command(&rest)),
+        "drm-wb-actor" => report_command("drm-wb-actor", run_drm_wb_actor_command(&rest)),
+        "drm-wb-keeper" => report_command("drm-wb-keeper", run_drm_wb_keeper_command(&rest)),
+        "drm-wb-probe" => report_command("drm-wb-probe", run_drm_wb_probe_command(&rest)),
+        "lock-client" => report_command("lock-client", run_lock_client_command(&rest)),
+        "seat-court" => report_command("seat-court", run_seat_court_command(&rest)),
+        "seat-broker" => report_command("seat-broker", run_seat_broker_command(&rest)),
+        "nested-court" => report_command("nested-court", run_nested_court_command(&rest)),
+        "nested-bench" => report_command("nested-bench", run_nested_bench_command(&rest)),
+        "nested-input" => report_command("nested-input", run_nested_input_command(&rest)),
+        "seat-client" => report_command("seat-client", run_seat_client_command(&rest)),
+        "omarchy-adapter" => report_command("omarchy-adapter", pikes::omarchy::run_adapter(&rest)),
         #[cfg(feature = "lab-hooks")]
-        "input-source-probe" => match run_input_source_probe_command(&rest) {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(e) => {
-                eprintln!("input-source-probe failed: {e}");
-                ExitCode::from(1)
-            }
-        },
+        "input-source-probe" => {
+            report_command("input-source-probe", run_input_source_probe_command(&rest))
+        }
         "diagnose" => match run_diagnose_command(&rest) {
-            Ok(response) => {
-                print!("{response}");
-                if response.starts_with("ok") {
-                    ExitCode::SUCCESS
-                } else {
-                    ExitCode::from(1)
-                }
-            }
-            Err(e) => {
-                eprintln!("diagnose failed: {e}");
-                ExitCode::from(1)
-            }
+            result => report_response("diagnose", result),
         },
-        "ctl" => match run_ctl_command(&rest) {
-            Ok(response) => {
-                print!("{response}");
-                if response.starts_with("ok") {
-                    ExitCode::SUCCESS
-                } else {
-                    ExitCode::from(1)
-                }
-            }
-            Err(e) => {
-                eprintln!("ctl failed: {e}");
-                ExitCode::from(1)
-            }
-        },
+        "ctl" => report_response("ctl", run_ctl_command(&rest)),
         "status" => match cli::run_command(&command, &rest) {
-            Ok(output) => {
-                print!("{}", output.text);
-                ExitCode::from(output.exit_code)
-            }
-            Err(e) => {
-                eprintln!("{command} failed: {e}");
-                ExitCode::from(1)
-            }
+            result => report_cli(&command, result.map(|o| (o.text, o.exit_code))),
         },
         "wait" | "watch" => match cli::run_command(&command, &rest) {
-            Ok(output) => {
-                print!("{}", output.text);
-                ExitCode::from(output.exit_code)
-            }
-            Err(e) => {
-                eprintln!("{command} failed: {e}");
-                ExitCode::from(1)
-            }
+            result => report_cli(&command, result.map(|o| (o.text, o.exit_code))),
         },
         "capabilities" | "inspect" | "events" | "validate" | "apply" | "rollback" | "capture"
-        | "input" => match control_cli::run_command(&command, &rest) {
-            Ok(output) => {
-                print!("{}", output.text);
-                ExitCode::from(output.exit_code)
-            }
-            Err(e) => {
-                eprintln!("{command} failed: {e}");
+        | "input" => report_cli(
+            &command,
+            control_cli::run_command(&command, &rest).map(|o| (o.text, o.exit_code)),
+        ),
+        _ => usage(),
+    }
+}
+
+fn report_command(name: &str, result: Result<(), String>) -> ExitCode {
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("{name} failed: {e}");
+            ExitCode::from(1)
+        }
+    }
+}
+
+fn report_code(name: &str, result: Result<u8, String>) -> ExitCode {
+    match result {
+        Ok(code) => ExitCode::from(code),
+        Err(e) => {
+            eprintln!("{name} failed: {e}");
+            ExitCode::from(1)
+        }
+    }
+}
+
+fn report_response(name: &str, result: Result<String, String>) -> ExitCode {
+    match result {
+        Ok(response) => {
+            print!("{response}");
+            if response.starts_with("ok") {
+                ExitCode::SUCCESS
+            } else {
                 ExitCode::from(1)
             }
-        },
-        _ => usage(),
+        }
+        Err(e) => {
+            eprintln!("{name} failed: {e}");
+            ExitCode::from(1)
+        }
+    }
+}
+
+fn report_cli(name: &str, result: Result<(String, u8), String>) -> ExitCode {
+    match result {
+        Ok((text, code)) => {
+            print!("{text}");
+            ExitCode::from(code)
+        }
+        Err(e) => {
+            eprintln!("{name} failed: {e}");
+            ExitCode::from(1)
+        }
     }
 }
 
@@ -460,9 +329,7 @@ fn run_session_command(args: &[String]) -> Result<(), String> {
             )?)),
             "--trusted-agent-capture" => {
                 let path = take_value(args, &mut i, "--trusted-agent-capture")?;
-                if path.is_empty() {
-                    return Err("--trusted-agent-capture requires a path".to_string());
-                }
+                reject_if(path.is_empty(), "--trusted-agent-capture requires a path")?;
                 trusted_controllers.push((PathBuf::from(path), 1));
             }
             "--trusted-controller" => {
@@ -1133,8 +1000,6 @@ fn run_ctl_command(args: &[String]) -> Result<String, String> {
         i += 1;
     }
     let runtime_dir = cli::resolve_runtime_dir(runtime_dir.as_deref())?;
-    if command_parts.is_empty() {
-        return Err("ctl command required".to_string());
-    }
+    reject_if(command_parts.is_empty(), "ctl command required")?;
     ctl::ctl_request(&runtime_dir, &command_parts.join(" ")).map_err(|e| e.to_string())
 }

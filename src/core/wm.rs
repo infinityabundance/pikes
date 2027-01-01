@@ -83,7 +83,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::input::MAX_KEYS_DOWN;
-use super::{SurfaceKey, MAX_LAYERS, OUTPUT_HEIGHT, OUTPUT_WIDTH};
+use super::{reject_if, SurfaceKey, MAX_LAYERS, OUTPUT_HEIGHT, OUTPUT_WIDTH};
 
 /// Fixed workspace count for the minimal M1.2 WM (ten workspaces).
 pub const WORKSPACE_COUNT: usize = 10;
@@ -2073,9 +2073,7 @@ impl Wm {
         add: bool,
         tag: &str,
     ) -> Result<(), &'static str> {
-        if !valid_window_tag(tag) {
-            return Err("invalid tag");
-        }
+        reject_if(!valid_window_tag(tag), "invalid tag")?;
         let meta = self.windows.get(&surface).ok_or("unknown window")?;
         if !add || meta.tags.iter().any(|existing| existing == tag) {
             return Ok(());

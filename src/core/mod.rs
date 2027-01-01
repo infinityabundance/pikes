@@ -37,6 +37,11 @@ fn unique_snapshots(layers: &[Layer]) -> Vec<SnapshotId> {
     snapshots
 }
 
+/// Return `Err(error)` when `condition` holds, otherwise `Ok(())`.
+pub fn reject_if<E>(condition: bool, error: E) -> Result<(), E> {
+    (!condition).then_some(()).ok_or(error)
+}
+
 /// Checked XRGB8888 output frame bytes (`width * height * 4`).
 ///
 /// This is a pure arithmetic helper; use [`output_frame_fits`] for the complete
@@ -1245,9 +1250,7 @@ impl SessionCore {
             }
             Event::RetainCommit { layer } => {
                 layer.validate()?;
-                if !self.lock_active {
-                    return Err(StateError::InvalidGeometry);
-                }
+                reject_if(!self.lock_active, StateError::InvalidGeometry)?;
                 if self.lock_keys.contains(&layer.surface) {
                     return Err(StateError::InvalidGeometry);
                 }
@@ -1265,9 +1268,7 @@ impl SessionCore {
                 }
             }
             Event::RetainCommits { layers, remove } => {
-                if !self.lock_active {
-                    return Err(StateError::InvalidGeometry);
-                }
+                reject_if(!self.lock_active, StateError::InvalidGeometry)?;
                 if layers.len() > MAX_LAYERS || remove.len() > MAX_LAYERS {
                     return Err(StateError::LayerLimit);
                 }
@@ -1579,9 +1580,7 @@ impl SessionCore {
         }
         let mut remove_set = BTreeSet::new();
         for surface in &remove {
-            if !remove_set.insert(*surface) {
-                return Err(StateError::InvalidGeometry);
-            }
+            reject_if(!remove_set.insert(*surface), StateError::InvalidGeometry)?;
         }
         let mut commit_map = BTreeMap::new();
         for layer in &commits {
@@ -1619,9 +1618,7 @@ impl SessionCore {
             })
             .count();
         let new_len = self.regular_scene_len() - remove_present + commit_new;
-        if new_len > MAX_LAYERS {
-            return Err(StateError::LayerLimit);
-        }
+        reject_if(new_len > MAX_LAYERS, StateError::LayerLimit)?;
         for layer in &visible {
             if remove_set.contains(&layer.surface) {
                 return Err(StateError::InvalidGeometry);
@@ -1965,9 +1962,7 @@ impl SessionCore {
     /// and present the complete normal desktop visible set again.
     fn apply_unlock_scene(&mut self, visible: Vec<Layer>) -> Result<Vec<Effect>, StateError> {
         let mut effects = Vec::new();
-        if visible.len() > MAX_LAYERS {
-            return Err(StateError::LayerLimit);
-        }
+        reject_if(visible.len() > MAX_LAYERS, StateError::LayerLimit)?;
         let mut desired_keys = BTreeSet::new();
         for layer in &visible {
             layer.validate()?;

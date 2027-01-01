@@ -27,7 +27,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use super::layer::{KeyboardInteractivity, LayerKind};
 use super::sort;
-use super::{ConnectionId, SurfaceKey, MAX_LAYERS, OUTPUT_HEIGHT, OUTPUT_WIDTH};
+use super::{reject_if, ConnectionId, SurfaceKey, MAX_LAYERS, OUTPUT_HEIGHT, OUTPUT_WIDTH};
 
 /// Half-open output-space rectangle with its surface-local origin, shared with
 /// placement and capture via [`crate::core::surface::SurfaceMapping`].
@@ -871,9 +871,7 @@ impl InputState {
         if grant.surface.connection != connection {
             return Err(SerialAuthError::WrongConnection);
         }
-        if grant.seat != seat {
-            return Err(SerialAuthError::WrongSeat);
-        }
+        reject_if(grant.seat != seat, SerialAuthError::WrongSeat)?;
         if !allowed(grant.surface) {
             return Err(SerialAuthError::TargetNotAuthorized);
         }
@@ -913,9 +911,7 @@ impl InputState {
         if grant.surface.connection != connection {
             return Err(SerialAuthError::WrongConnection);
         }
-        if grant.seat != seat {
-            return Err(SerialAuthError::WrongSeat);
-        }
+        reject_if(grant.seat != seat, SerialAuthError::WrongSeat)?;
         if !grant.provenance.is_clipboard_action()
             && (grant.provenance != SerialProvenance::FocusEnterClipboard
                 || self.keyboard_focus != Some(focused)
@@ -1753,9 +1749,7 @@ impl InputState {
     /// no client has keyboard focus; `NoFocus` reports that no protocol event
     /// may be delivered for the change.
     pub fn press_key(&mut self, keycode: u32) -> Result<InputResult, InputError> {
-        if keycode > MAX_KEYCODE {
-            return Err(InputError::KeycodeOutOfRange);
-        }
+        reject_if(keycode > MAX_KEYCODE, InputError::KeycodeOutOfRange)?;
         if self.keys_down.contains(&keycode) {
             return Ok(InputResult::Duplicate);
         }
@@ -1769,9 +1763,7 @@ impl InputState {
     /// Release a physically held key even when no client has keyboard focus,
     /// so a later focused client cannot inherit phantom held state.
     pub fn release_key(&mut self, keycode: u32) -> Result<InputResult, InputError> {
-        if keycode > MAX_KEYCODE {
-            return Err(InputError::KeycodeOutOfRange);
-        }
+        reject_if(keycode > MAX_KEYCODE, InputError::KeycodeOutOfRange)?;
         if !self.keys_down.remove(&keycode) {
             return Ok(InputResult::Ignored);
         }
@@ -1780,9 +1772,7 @@ impl InputState {
 
     /// Record a physically pressed pointer button independent of pointer focus.
     pub fn press_button(&mut self, button: u32) -> Result<InputResult, InputError> {
-        if button > MAX_BUTTON_CODE {
-            return Err(InputError::ButtonOutOfRange);
-        }
+        reject_if(button > MAX_BUTTON_CODE, InputError::ButtonOutOfRange)?;
         if self.buttons_down.contains(&button) {
             return Ok(InputResult::Duplicate);
         }
@@ -1799,9 +1789,7 @@ impl InputState {
     /// Release a physically held pointer button even when no client has
     /// pointer focus, so a later focused client starts with clear button state.
     pub fn release_button(&mut self, button: u32) -> Result<InputResult, InputError> {
-        if button > MAX_BUTTON_CODE {
-            return Err(InputError::ButtonOutOfRange);
-        }
+        reject_if(button > MAX_BUTTON_CODE, InputError::ButtonOutOfRange)?;
         if !self.buttons_down.remove(&button) {
             return Ok(InputResult::Ignored);
         }

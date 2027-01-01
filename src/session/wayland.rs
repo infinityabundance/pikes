@@ -71,7 +71,7 @@ use crate::core::surface::{
     GRAVITY_NONE,
 };
 use crate::core::wm::{match_keybinding, WmCommand};
-use crate::core::{ConnectionId, Layer, SurfaceKey, MAX_SURFACE_DIM};
+use crate::core::{reject_if, ConnectionId, Layer, SurfaceKey, MAX_SURFACE_DIM};
 
 /// Advertised `wl_seat` version. Version 5 covers `wl_seat.name` (v2),
 /// `wl_seat.release` (v5), `wl_keyboard.release` (v3), `wl_keyboard.repeat_info`
@@ -1521,9 +1521,7 @@ impl SessionState {
         depressed: u32,
     ) -> Result<u64, String> {
         let targets = self.keyboard_targets(focus.connection);
-        if targets.is_empty() {
-            return Err("no keyboard target".to_string());
-        }
+        reject_if(targets.is_empty(), "no keyboard target")?;
         let restore = self.input.modifiers();
         let temporary = self.temporary_modifiers(depressed);
         let mut count = self.send_modifiers_to_targets(&targets, temporary);
@@ -1600,9 +1598,7 @@ impl SessionState {
                 return Err("no target");
             };
             let targets = self.keyboard_targets(focus.connection);
-            if targets.is_empty() {
-                return Err("no target");
-            }
+            reject_if(targets.is_empty(), "no target")?;
             let temporary = self.temporary_modifiers(request.mods);
             self.send_modifiers_to_targets(&targets, temporary);
             let time = self.now_ms();
@@ -1726,9 +1722,7 @@ impl SessionState {
             return Err("keymap descriptor unavailable".to_string());
         }
         let targets = self.keyboard_targets(focus.connection);
-        if targets.is_empty() {
-            return Err("no keyboard target".to_string());
-        }
+        reject_if(targets.is_empty(), "no keyboard target")?;
         let restore = self.input.modifiers();
         let zero = Modifiers {
             depressed: 0,
@@ -1784,9 +1778,7 @@ impl SessionState {
         if let Some(error) = failed {
             return Err(error);
         }
-        if !restored {
-            return Err("keymap restore failed".to_string());
-        }
+        reject_if(!restored, "keymap restore failed")?;
         Ok(count)
     }
 }

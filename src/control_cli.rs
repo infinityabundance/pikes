@@ -22,7 +22,7 @@ use pikes::core::control::{
 use pikes::core::control_presentation::render_capabilities;
 use pikes::core::input::{MAX_AXIS_VALUE, MAX_BUTTON_CODE, MAX_KEYCODE};
 use pikes::core::wm::Direction;
-use pikes::core::MAX_SURFACE_DIM;
+use pikes::core::{reject_if, MAX_SURFACE_DIM};
 use pikes::ctl;
 
 pub struct CliOutput {
@@ -825,18 +825,14 @@ fn parse_input_actions(flags: &Flags) -> Result<Vec<InputAction>, String> {
     };
     let action = match first.as_str() {
         "move" => {
-            if flags.positionals.len() != 3 {
-                return Err("move requires X Y".to_string());
-            }
+            reject_if(flags.positionals.len() != 3, "move requires X Y")?;
             InputAction::PointerMove {
                 x: parse_coord(&flags.positionals[1], "X")?,
                 y: parse_coord(&flags.positionals[2], "Y")?,
             }
         }
         "click" => {
-            if flags.positionals.len() != 3 {
-                return Err("click requires X Y".to_string());
-            }
+            reject_if(flags.positionals.len() != 3, "click requires X Y")?;
             let button = match flags.button.as_deref() {
                 Some(value) => parse_button_code(value)?,
                 None => 272,

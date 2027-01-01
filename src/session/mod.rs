@@ -75,6 +75,7 @@ mod keymap;
 mod lock_auth;
 mod pointer_constraints;
 mod relative_pointer;
+mod screencopy;
 mod selection;
 mod shortcuts_inhibit;
 mod snapshot;
@@ -173,7 +174,7 @@ use crate::core::wm::{
 };
 use crate::core::{arena_budget_for_output, SnapshotClass, MAX_AGGREGATE_OUTPUT_SNAPSHOT_BYTES};
 use crate::core::{
-    BorderStyle, ClipRect, ConnectionId, Effect, Event, FailureReason, IpcRect, Layer,
+    reject_if, BorderStyle, ClipRect, ConnectionId, Effect, Event, FailureReason, IpcRect, Layer,
     OutputGeometry, PixelFormat, SessionCore, SnapshotId, StateError, SurfaceKey, WorkerEpoch,
     WorkerPhase, MAX_AGGREGATE_SNAPSHOT_BYTES, MAX_LAYERS, OUTPUT_HEIGHT, OUTPUT_WIDTH,
 };
@@ -1206,6 +1207,7 @@ pub struct SessionState {
     pub(crate) shortcuts_inhibit: shortcuts_inhibit::ShortcutsInhibitState,
     pub(crate) relative_pointer: relative_pointer::RelativePointerState,
     pub(crate) pointer_constraints: pointer_constraints::PointerConstraintsState,
+    pub(crate) screencopy: screencopy::ScreencopyState,
     pub(crate) idle: idle::IdleAuthority,
     pub(crate) focus_grab: focus_grab::FocusGrabState,
     pub(crate) foreign_toplevel: foreign_toplevel::ForeignToplevelState,
@@ -3129,6 +3131,7 @@ impl SessionState {
         );
         self.worker.pending_spawn = None;
         self.retire_or_kill_current(FailureReason::PresenterClosed);
+        self.screencopy_fail_all();
         self.dispatch_event(
             Event::WorkerFailed {
                 epoch,
@@ -3261,6 +3264,7 @@ impl SessionState {
             } => {
                 if e == epoch.0 {
                     self.worker.last_progress = now;
+                    self.screencopy_finish_success(e, capture_id, width, height, byte_len, hash);
                     self.capture_finish_success(e, capture_id, width, height, byte_len, hash);
                 }
                 true
@@ -3272,6 +3276,7 @@ impl SessionState {
             } => {
                 if e == epoch.0 {
                     self.worker.last_progress = now;
+                    self.screencopy_finish_failed(e, capture_id, code);
                     self.capture_finish_failed(e, capture_id, code);
                 }
                 true
@@ -3462,6 +3467,7 @@ impl SessionState {
             self.forget_pointer_constraints_connection(connection);
             self.forget_global_shortcuts_connection(connection);
             self.forget_idle_connection(connection);
+            self.forget_screencopy_connection(connection);
             self.forget_client_input(connection);
             let keys: Vec<SurfaceKey> = self
                 .surfaces
@@ -5258,6 +5264,9 @@ impl SessionState {
         if let Some(deadline) = self.adapter.reload_next_deadline() {
             consider(deadline);
         }
+        if let Some(deadline) = self.screencopy_next_deadline() {
+            consider(deadline);
+        }
         if self.session_exec.needs_reap_poll() {
             consider(now + exec::REAP_POLL_INTERVAL);
         }
@@ -5799,6 +5808,7 @@ pub fn run_session(mut config: SessionConfig) -> Result<(), String> {
     shortcuts_inhibit::create_global(&dh);
     relative_pointer::create_global(&dh);
     pointer_constraints::create_global(&dh);
+    screencopy::create_global(&dh);
     idle::create_global(&dh);
     let output_manager_state = OutputManagerState::new_with_xdg_output::<SessionState>(&dh);
 
@@ -5866,6 +5876,7 @@ pub fn run_session(mut config: SessionConfig) -> Result<(), String> {
         shortcuts_inhibit: shortcuts_inhibit::ShortcutsInhibitState::default(),
         relative_pointer: relative_pointer::RelativePointerState::default(),
         pointer_constraints: pointer_constraints::PointerConstraintsState::default(),
+        screencopy: screencopy::ScreencopyState::default(),
         idle: idle::IdleAuthority::default(),
         focus_grab: focus_grab::FocusGrabState::default(),
         foreign_toplevel: foreign_toplevel::ForeignToplevelState::default(),
@@ -6397,6 +6408,7 @@ mod tests {
         shortcuts_inhibit::create_global(&dh);
         relative_pointer::create_global(&dh);
         pointer_constraints::create_global(&dh);
+        screencopy::create_global(&dh);
         let output_manager_state = OutputManagerState::new_with_xdg_output::<SessionState>(&dh);
         let output = Output::new(
             "HEADLESS-1".to_string(),
@@ -6449,6 +6461,7 @@ mod tests {
             shortcuts_inhibit: shortcuts_inhibit::ShortcutsInhibitState::default(),
             relative_pointer: relative_pointer::RelativePointerState::default(),
             pointer_constraints: pointer_constraints::PointerConstraintsState::default(),
+            screencopy: screencopy::ScreencopyState::default(),
             idle: idle::IdleAuthority::default(),
             focus_grab: focus_grab::FocusGrabState::default(),
             foreign_toplevel: foreign_toplevel::ForeignToplevelState::default(),

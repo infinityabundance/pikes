@@ -18,6 +18,8 @@ use std::time::Duration;
 
 use rustix::process::{kill_process_group, pidfd_open, Pid, PidfdFlags, Signal};
 
+use crate::core::reject_if;
+
 pub(super) const MAX_SESSION_CHILDREN: usize = 128;
 pub(super) const MAX_COMMAND_BYTES: usize = 1024;
 pub(super) const MAX_ENV_ENTRIES: usize = 192;
@@ -120,9 +122,7 @@ pub(super) fn parse_exec_args(
                 return Err("invalid");
             }
             let index: u32 = raw.parse().map_err(|_| "invalid")?;
-            if index == 0 || index > MAX_STARTUP_INDEX {
-                return Err("invalid");
-            }
+            reject_if(index == 0 || index > MAX_STARTUP_INDEX, "invalid")?;
             Some(index)
         }
     };
@@ -147,9 +147,7 @@ pub(super) fn parse_env_args(tokens: &[&str]) -> Result<(String, String, bool), 
         [name, hex, "runtime"] => (*name, *hex, true),
         _ => return Err("invalid"),
     };
-    if !valid_env_name(name) {
-        return Err("invalid");
-    }
+    reject_if(!valid_env_name(name), "invalid")?;
     let value = if hex == "-" {
         String::new()
     } else {
@@ -158,9 +156,7 @@ pub(super) fn parse_env_args(tokens: &[&str]) -> Result<(String, String, bool), 
         }
         String::from_utf8(decode_hex(hex, MAX_ENV_VALUE_BYTES)?).map_err(|_| "invalid")?
     };
-    if !valid_env_value(&value) {
-        return Err("invalid");
-    }
+    reject_if(!valid_env_value(&value), "invalid")?;
     Ok((name.to_string(), value, runtime))
 }
 
@@ -382,9 +378,7 @@ impl SessionExec {
     /// signature is idempotent; a conflicting replacement is rejected for the
     /// session lifetime (adapter replacement keeps the session identity).
     pub(super) fn set_identity_signature(&mut self, signature: &str) -> Result<(), &'static str> {
-        if !valid_signature(signature) {
-            return Err("invalid");
-        }
+        reject_if(!valid_signature(signature), "invalid")?;
         match self.identity_signature.as_deref() {
             None => {
                 self.identity_signature = Some(signature.to_string());
@@ -569,9 +563,7 @@ impl SessionExec {
         } else {
             Self::combined_fits(&candidate, &self.config_env)
         };
-        if !fits {
-            return Err("limit");
-        }
+        reject_if(!fits, "limit")?;
         if runtime {
             self.config_env = candidate;
         } else {

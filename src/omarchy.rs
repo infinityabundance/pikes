@@ -21,6 +21,7 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use crate::core::reject_if;
 use crate::ctl::ctl_request;
 
 pub const ADAPTER_PROTOCOL_VERSION: u32 = 1;
@@ -238,9 +239,7 @@ pub fn parse_state_response(response: &str) -> Result<Snapshot, String> {
     if response.len() > MAX_STATE_RESPONSE_BYTES {
         return Err("state response too large".to_string());
     }
-    if !response.starts_with("ok\n") {
-        return Err("missing ok header".to_string());
-    }
+    reject_if(!response.starts_with("ok\n"), "missing ok header")?;
     let mut version: Option<u32> = None;
     let mut wm: Option<bool> = None;
     let mut workspace: Option<u32> = None;
@@ -272,16 +271,12 @@ pub fn parse_state_response(response: &str) -> Result<Snapshot, String> {
         if line.is_empty() {
             continue;
         }
-        if saw_end {
-            return Err("state response has data after end".to_string());
-        }
+        reject_if(saw_end, "state response has data after end")?;
         if line == "end" {
             saw_end = true;
             continue;
         }
-        if line.len() > MAX_LINE_BYTES {
-            return Err("state line too long".to_string());
-        }
+        reject_if(line.len() > MAX_LINE_BYTES, "state line too long")?;
         let Some((key, value)) = line.split_once('=') else {
             return Err("malformed state line".to_string());
         };
@@ -293,16 +288,12 @@ pub fn parse_state_response(response: &str) -> Result<Snapshot, String> {
             "wm" => wm = Some(parse_bool01(value, "wm")?),
             "workspace" => {
                 let ws = parse_u32_bounded(value, MAX_WORKSPACES as u32, "workspace")?;
-                if ws == 0 {
-                    return Err("workspace must be non-zero".to_string());
-                }
+                reject_if(ws == 0, "workspace must be non-zero")?;
                 workspace = Some(ws);
             }
             "workspace_count" => {
                 let count = parse_u32_bounded(value, MAX_WORKSPACES as u32, "workspace_count")?;
-                if count == 0 {
-                    return Err("workspace_count must be non-zero".to_string());
-                }
+                reject_if(count == 0, "workspace_count must be non-zero")?;
                 workspace_count = Some(count);
             }
             "workspace_entry" => {
@@ -314,9 +305,7 @@ pub fn parse_state_response(response: &str) -> Result<Snapshot, String> {
                     return Err("malformed workspace_entry".to_string());
                 }
                 let id = parse_u32_bounded(fields[0], MAX_WORKSPACES as u32, "workspace id")?;
-                if id == 0 {
-                    return Err("workspace id must be non-zero".to_string());
-                }
+                reject_if(id == 0, "workspace id must be non-zero")?;
                 let active = parse_bool01(fields[1], "workspace active")?;
                 let windows =
                     parse_u32_bounded(fields[2], MAX_WINDOWS as u32, "workspace windows")?;
@@ -353,9 +342,7 @@ pub fn parse_state_response(response: &str) -> Result<Snapshot, String> {
             "theme_accent" => theme_accent = Some(parse_theme_color(value)?),
             "usable_area" => {
                 let fields: Vec<&str> = value.split(',').collect();
-                if fields.len() != 4 {
-                    return Err("malformed usable_area".to_string());
-                }
+                reject_if(fields.len() != 4, "malformed usable_area")?;
                 let x = parse_i32_nonneg(fields[0], 4096, "usable x")?;
                 let y = parse_i32_nonneg(fields[1], 4096, "usable y")?;
                 let width = parse_u32_bounded(fields[2], 4096, "usable width")?;
@@ -381,18 +368,12 @@ pub fn parse_state_response(response: &str) -> Result<Snapshot, String> {
             }
             "truncated" => truncated = Some(parse_bool01(value, "truncated")?),
             "window" => {
-                if windows.len() >= MAX_WINDOWS {
-                    return Err("too many window entries".to_string());
-                }
+                reject_if(windows.len() >= MAX_WINDOWS, "too many window entries")?;
                 let fields: Vec<&str> = value.split(',').collect();
-                if fields.len() != 10 {
-                    return Err("malformed window entry".to_string());
-                }
+                reject_if(fields.len() != 10, "malformed window entry")?;
                 let id = validate_key(fields[0])?;
                 let ws = parse_u32_bounded(fields[1], MAX_WORKSPACES as u32, "window workspace")?;
-                if ws == 0 {
-                    return Err("window workspace must be non-zero".to_string());
-                }
+                reject_if(ws == 0, "window workspace must be non-zero")?;
                 let x = parse_i32_signed_bounded(fields[2], 4096, "window x")?;
                 let y = parse_i32_signed_bounded(fields[3], 4096, "window y")?;
                 let width = parse_u32_bounded(fields[4], 4096, "window width")?;
@@ -419,9 +400,7 @@ pub fn parse_state_response(response: &str) -> Result<Snapshot, String> {
             }
         }
     }
-    if !saw_end {
-        return Err("missing end marker".to_string());
-    }
+    reject_if(!saw_end, "missing end marker")?;
     let version = version.ok_or_else(|| "missing version".to_string())?;
     if version != 1 {
         return Err(format!("unsupported version {version}"));
@@ -867,15 +846,11 @@ pub fn run_adapter(args: &[String]) -> Result<(), String> {
         + usize::from(watch)
         + usize::from(workspace.is_some())
         + usize::from(focus.is_some());
-    if actions != 1 {
-        return Err(ADAPTER_USAGE.to_string());
-    }
+    reject_if(actions != 1, ADAPTER_USAGE)?;
     if interval_ms.is_some() && !watch {
         return Err("--interval-ms requires --watch".to_string());
     }
-    if log_path.is_some() && !watch {
-        return Err("--log requires --watch".to_string());
-    }
+    reject_if(log_path.is_some() && !watch, "--log requires --watch")?;
     if let Some(workspace) = workspace {
         let response = send_command(&runtime_dir, AdapterCommand::Workspace(workspace))?;
         print!("{response}");

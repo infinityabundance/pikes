@@ -24,140 +24,68 @@ pub const JOURNAL_CAPACITY: usize = 128;
 /// Maximum number of records returned by one snapshot read.
 pub const MAX_SNAPSHOT_RECORDS: usize = 64;
 
-/// Closed set of journal event kinds. Adding a variant is a schema change.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[repr(u8)]
-pub enum JournalKind {
-    ClientConnected,
-    ClientDisconnected,
-    WorkerSpawnScheduled,
-    WorkerSpawned,
-    WorkerSpawnFailed,
-    WorkerSpawnRefused,
-    WorkerReady,
-    WorkerFailed,
-    WorkerRetired,
-    EpochAdvanced,
-    RestorationStarted,
-    RestorationCompleted,
-    OutputEstablishFailed,
-    OutputInvalidated,
-    StaleRejected,
-    DuplicateIgnored,
-    SnapshotRejected,
-    SnapshotBudgetRefused,
-    CommitRejected,
-    IpcRejected,
-    OutboundQueueFull,
-    OutboundQueueDropped,
-    WorkerFaultInjected,
-    FaultReleased,
-    InputFocusChanged,
-    InputInjection,
-    InputRejected,
-    InputSource,
-    SeatLifecycle,
-    WmSceneTransaction,
-    SessionLock,
-    PresenterFallback,
-    ControlTransaction,
-    ControlRollback,
-    ControlTransactionPresented,
-    ControlTransactionPresentationSuperseded,
-    BindingTable,
-    Capture,
-    AgentInput,
+macro_rules! journal_kinds {
+    ($($variant:ident => $label:literal,)*) => {
+        /// Closed set of journal event kinds. Adding a variant is a schema change.
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        #[repr(u8)]
+        pub enum JournalKind {
+            $($variant,)*
+        }
+
+        impl JournalKind {
+            /// Bounded static label used by the control-socket snapshot formatter.
+            pub fn label(self) -> &'static str {
+                match self {
+                    $(Self::$variant => $label,)*
+                }
+            }
+
+            pub const ALL: &'static [JournalKind] = &[$(Self::$variant,)*];
+        }
+    };
 }
 
-impl JournalKind {
-    /// Bounded static label used by the control-socket snapshot formatter.
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::ClientConnected => "client_connected",
-            Self::ClientDisconnected => "client_disconnected",
-            Self::WorkerSpawnScheduled => "worker_spawn_scheduled",
-            Self::WorkerSpawned => "worker_spawned",
-            Self::WorkerSpawnFailed => "worker_spawn_failed",
-            Self::WorkerSpawnRefused => "worker_spawn_refused",
-            Self::WorkerReady => "worker_ready",
-            Self::WorkerFailed => "worker_failed",
-            Self::WorkerRetired => "worker_retired",
-            Self::EpochAdvanced => "epoch_advanced",
-            Self::RestorationStarted => "restoration_started",
-            Self::RestorationCompleted => "restoration_completed",
-            Self::OutputEstablishFailed => "output_establish_failed",
-            Self::OutputInvalidated => "output_invalidated",
-            Self::StaleRejected => "stale_rejected",
-            Self::DuplicateIgnored => "duplicate_ignored",
-            Self::SnapshotRejected => "snapshot_rejected",
-            Self::SnapshotBudgetRefused => "snapshot_budget_refused",
-            Self::CommitRejected => "commit_rejected",
-            Self::IpcRejected => "ipc_rejected",
-            Self::OutboundQueueFull => "outbound_queue_full",
-            Self::OutboundQueueDropped => "outbound_queue_dropped",
-            Self::WorkerFaultInjected => "worker_fault_injected",
-            Self::FaultReleased => "fault_released",
-            Self::InputFocusChanged => "input_focus_changed",
-            Self::InputInjection => "input_injection",
-            Self::InputRejected => "input_rejected",
-            Self::InputSource => "input_source",
-            Self::SeatLifecycle => "seat_lifecycle",
-            Self::WmSceneTransaction => "wm_scene_transaction",
-            Self::SessionLock => "session_lock",
-            Self::PresenterFallback => "presenter_fallback",
-            Self::ControlTransaction => "control_transaction",
-            Self::ControlRollback => "control_rollback",
-            Self::ControlTransactionPresented => "control_transaction_presented",
-            Self::ControlTransactionPresentationSuperseded => {
-                "control_transaction_presentation_superseded"
-            }
-            Self::BindingTable => "binding_table",
-            Self::Capture => "capture",
-            Self::AgentInput => "agent_input",
-        }
-    }
-
-    pub const ALL: &'static [JournalKind] = &[
-        Self::ClientConnected,
-        Self::ClientDisconnected,
-        Self::WorkerSpawnScheduled,
-        Self::WorkerSpawned,
-        Self::WorkerSpawnFailed,
-        Self::WorkerSpawnRefused,
-        Self::WorkerReady,
-        Self::WorkerFailed,
-        Self::WorkerRetired,
-        Self::EpochAdvanced,
-        Self::RestorationStarted,
-        Self::RestorationCompleted,
-        Self::OutputEstablishFailed,
-        Self::OutputInvalidated,
-        Self::StaleRejected,
-        Self::DuplicateIgnored,
-        Self::SnapshotRejected,
-        Self::SnapshotBudgetRefused,
-        Self::CommitRejected,
-        Self::IpcRejected,
-        Self::OutboundQueueFull,
-        Self::OutboundQueueDropped,
-        Self::WorkerFaultInjected,
-        Self::FaultReleased,
-        Self::InputFocusChanged,
-        Self::InputInjection,
-        Self::InputRejected,
-        Self::InputSource,
-        Self::SeatLifecycle,
-        Self::WmSceneTransaction,
-        Self::SessionLock,
-        Self::PresenterFallback,
-        Self::ControlTransaction,
-        Self::ControlRollback,
-        Self::ControlTransactionPresented,
-        Self::ControlTransactionPresentationSuperseded,
-        Self::BindingTable,
-        Self::Capture,
-        Self::AgentInput,
-    ];
+journal_kinds! {
+    ClientConnected => "client_connected",
+    ClientDisconnected => "client_disconnected",
+    WorkerSpawnScheduled => "worker_spawn_scheduled",
+    WorkerSpawned => "worker_spawned",
+    WorkerSpawnFailed => "worker_spawn_failed",
+    WorkerSpawnRefused => "worker_spawn_refused",
+    WorkerReady => "worker_ready",
+    WorkerFailed => "worker_failed",
+    WorkerRetired => "worker_retired",
+    EpochAdvanced => "epoch_advanced",
+    RestorationStarted => "restoration_started",
+    RestorationCompleted => "restoration_completed",
+    OutputEstablishFailed => "output_establish_failed",
+    OutputInvalidated => "output_invalidated",
+    StaleRejected => "stale_rejected",
+    DuplicateIgnored => "duplicate_ignored",
+    SnapshotRejected => "snapshot_rejected",
+    SnapshotBudgetRefused => "snapshot_budget_refused",
+    CommitRejected => "commit_rejected",
+    IpcRejected => "ipc_rejected",
+    OutboundQueueFull => "outbound_queue_full",
+    OutboundQueueDropped => "outbound_queue_dropped",
+    WorkerFaultInjected => "worker_fault_injected",
+    FaultReleased => "fault_released",
+    InputFocusChanged => "input_focus_changed",
+    InputInjection => "input_injection",
+    InputRejected => "input_rejected",
+    InputSource => "input_source",
+    SeatLifecycle => "seat_lifecycle",
+    WmSceneTransaction => "wm_scene_transaction",
+    SessionLock => "session_lock",
+    PresenterFallback => "presenter_fallback",
+    ControlTransaction => "control_transaction",
+    ControlRollback => "control_rollback",
+    ControlTransactionPresented => "control_transaction_presented",
+    ControlTransactionPresentationSuperseded => "control_transaction_presentation_superseded",
+    BindingTable => "binding_table",
+    Capture => "capture",
+    AgentInput => "agent_input",
 }
 
 /// Closed output-establishment failure stage codes.

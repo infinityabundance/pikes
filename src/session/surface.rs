@@ -391,9 +391,7 @@ impl SurfaceHierarchy {
         key: SurfaceKey,
         parent: SurfaceKey,
     ) -> Result<(), &'static str> {
-        if key == parent {
-            return Err("popup cannot be its own parent");
-        }
+        reject_if(key == parent, "popup cannot be its own parent")?;
         let Some(parent_node) = self.nodes.get(&parent) else {
             return Err("popup parent is not a live layer surface");
         };
@@ -406,12 +404,8 @@ impl SurfaceHierarchy {
         let Some(node) = self.nodes.get(&key) else {
             return Err("popup is not live");
         };
-        if !matches!(node.role, NodeRole::Popup(_)) {
-            return Err("not a popup");
-        }
-        if node.parent.is_some() {
-            return Err("popup already has a parent");
-        }
+        reject_if(!matches!(node.role, NodeRole::Popup(_)), "not a popup")?;
+        reject_if(node.parent.is_some(), "popup already has a parent")?;
         if self
             .depth(parent)
             .saturating_add(1)
@@ -496,9 +490,7 @@ impl SurfaceHierarchy {
             if ref_node.parent != Some(parent) || !matches!(ref_node.role, NodeRole::Subsurface) {
                 return Err("surface is not a sibling or parent");
             }
-            if reference == child {
-                return Err("surface is not a sibling or parent");
-            }
+            reject_if(reference == child, "surface is not a sibling or parent")?;
         }
         let Some(parent_node) = self.nodes.get_mut(&parent) else {
             return Err("surface is not a sibling or parent");

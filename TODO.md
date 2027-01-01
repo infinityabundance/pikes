@@ -4046,6 +4046,47 @@ claim without evidence. Keep classifications honest and the authority razor-thin
   differential/live `wayland-info` run (D282 measured 22 interfaces before
   this global; current code advertises one more); no Verified parity claim;
   `requirements-v3.tsv`, budgets and adapter untouched.
+  **D284 `zwlr_screencopy_manager_v1` (v3):** the authority now advertises the
+  wlr screencopy manager at v3 and serves `capture_output`,
+  `capture_output_region`, `copy` and `copy_with_damage` from
+  `src/session/screencopy.rs` for the single live same-connection `wl_output`
+  (standard protocol, not gated by the trusted-controller allowlist; session
+  lock is fail-closed). `buffer` advertises only `wl_shm` Xrgb8888; v3 adds
+  `buffer_done`; `linux_dmabuf` is never offered. Region capture clips to the
+  output logical extents and fails empty regions. `copy_with_damage` reports
+  one conservative full-frame `damage` before `flags`/`ready` and never
+  blocks. `overlay_cursor != 0` fails closed (`failed`, no buffer events)
+  because Pikes has no cursor renderer. `ready` carries a real
+  `CLOCK_MONOTONIC` timestamp (seconds hi/lo, nsec < 1e9). Pixels travel the
+  existing authority→worker capture IPC path (new `background` u32 in
+  `Message::Capture`/`CaptureArena` header arg3, `IPC_VERSION` 12→13;
+  controller window capture keeps opaque black) and are written into the
+  validated same-connection shm buffer with volatile writes. Bounds: 32
+  frames session-wide, 16 per connection, 16 pending captures; invalid,
+  mismatched or foreign buffers raise `invalid_buffer` (1) and frame reuse
+  raises `already_used` (0). Pending captures fail on lock engagement, worker
+  failure/replacement, disconnect, frame destroy and the 2 s capture timeout;
+  manager destroy is a no-op with frames still valid; snapshot mutation is
+  conservatively blocked while a screencopy capture is pending. Tests:
+  `tests/screencopy.rs` (14 real-client tests: v1/v2/v3 event sequences and
+  conservative copy_with_damage damage, full/region/clipped/edge captures
+  matching presented pixels including the theme background, protocol errors,
+  manager/frame destroy lifecycle, concurrent frames/disconnect/frame limit,
+  lock fail-closed at request and pending, worker-unavailable recovery, and
+  CLOCK_MONOTONIC ready timestamp window). Fresh orchestrator verification:
+  fmt PASS (`fmt-1798832195`), focused suites 123 passed / 1 ignored
+  (`shell-1798832222`, incl. screencopy 14/0), full `./lab/run test`
+  1,111/0/61 (`test-1798832239`), budget PASS (`budget-1798832369`):
+  authority 52,312/52,400 (88 headroom), renderer 2,367/2,400, adapter
+  13,364/13,450 unchanged, deployment 72,548/72,800, stripped authority
+  4,624,600/4,700,000 B, deployment stripped 6,462,232/6,650,000 B, idle CPU
+  0 ns / 0 context switches, ready RSS 5,844/6,656 KiB; consumer audit PASS
+  (`shell-1798832485`, unchanged manifest). No cursor overlay, no
+  dmabuf/accelerated path, no dedicated 2 s expiry wire test, no real
+  `grim`/portal/recording run and no differential/live `wayland-info` run
+  (D282 measured 22 interfaces; current code advertises two more, 24 by
+  construction); no Verified parity claim; `requirements-v3.tsv`, budgets and
+  adapter untouched.
 - [ ] **Full-resolution real applications and capture.** Prove at 1440p, 4K and
   5K with real full-screen GTK, Qt, Chromium, wallpaper layer surfaces and
   multiple tiled/overlapping windows, plus capture, resizing, renderer recovery
@@ -4463,7 +4504,12 @@ claim without evidence. Keep classifications honest and the authority razor-thin
   authority relative-motion semantics, so the current missing list is also
   minus `zwp_relative_pointer_manager_v1`; the 18/71 counts remain the
   historical pre-D276..D279 measurement (no new oracle `wayland-info` run).
-  Still
+  **D283/D284 note:** `zwp_pointer_constraints_v1` (D283) and
+  `zwlr_screencopy_manager_v1` v3 (D284, wl_shm Xrgb8888 only, no cursor
+  overlay/dmabuf) are now advertised, so the current missing list is also
+  minus those two; the 18/71 counts remain the historical pre-D276..D284
+  measurement (D282 live `wayland-info` measured 22 interfaces; current code
+  advertises 24 by construction, not live-measured). Still
   open: comparison/harness image builds and live comparison run, the named
   workflow rows, protocol closure, and differential parity claims (none
   claimed).
@@ -4498,8 +4544,9 @@ claim without evidence. Keep classifications honest and the authority razor-thin
   visual/pixel comparison NOT_RUN (`visual_parity_claim=NO`,
   `performance_claim=NO`); single TCG timing observation reference 2242 ms /
   candidate 149 ms is not a certification. D283 subsequently added
-  `zwp_pointer_constraints_v1` in code (23 interfaces by construction; not
-  live-measured in the comparison).
+  `zwp_pointer_constraints_v1` and D284 added `zwlr_screencopy_manager_v1` v3
+  in code (24 interfaces by construction; not live-measured in the
+  comparison).
 - [ ] **Fair timing comparison in the same emulator.** Time menu open, workspace
   switch and wallpaper change on Hyprland and Pikes under identical emulated
   hardware, reporting medians and tail observations honestly (emulator/TCG

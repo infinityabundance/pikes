@@ -14,8 +14,8 @@ use crate::core::control::{
     parse_request_json, render_error_json, simulate_action, wm_layout_equal, ActionSimulation,
     ConfirmationLevel, ControlAction, ControlActionCode, ControlErrorCode,
     ControlPresentationOutcome, ControlRollbackOutcome, ControlTransactionOutcome, InspectTarget,
-    SchemaBuilder, APPLY_SCHEMA, CONTROL_PROTOCOL, CONTROL_PROTOCOL_VERSION, DELTA_SCHEMA,
-    DELTA_WINDOW_SCHEMA, DELTA_WORKSPACE_SCHEMA, EVENTS_SCHEMA, EVENT_RECORD_SCHEMA,
+    SchemaBuilder, SchemaDef, APPLY_SCHEMA, CONTROL_PROTOCOL, CONTROL_PROTOCOL_VERSION,
+    DELTA_SCHEMA, DELTA_WINDOW_SCHEMA, DELTA_WORKSPACE_SCHEMA, EVENTS_SCHEMA, EVENT_RECORD_SCHEMA,
     INSPECT_METRICS_SCHEMA, INSPECT_POLICIES_SCHEMA, INSPECT_RECOVERY_SCHEMA,
     INSPECT_RENDERER_SCHEMA, INSPECT_RESOURCES_SCHEMA, INSPECT_SCENE_SCHEMA,
     INSPECT_SURFACE_SCHEMA, INSPECT_WORKSPACE_SCHEMA, MAX_CAPABILITIES_BYTES,
@@ -103,6 +103,13 @@ impl SessionState {
         builder.u64("authority_state_generation", self.state_generation);
         builder.u64("layout_generation", self.layout_generation);
         builder.u64("presentation_seq", self.core.presented_seq);
+    }
+
+    fn control_inspect_builder(&self, schema: &'static SchemaDef, target: &str) -> SchemaBuilder {
+        let mut b = SchemaBuilder::new(schema);
+        self.control_common(&mut b, "inspect");
+        b.label("target", target);
+        b
     }
 
     fn control_error(
@@ -481,9 +488,7 @@ impl SessionState {
         rect.u64("height", u64::from(area.height));
         let rect_json = rect.finish()?;
         let focus = actual_focus.map(surface_key_label);
-        let mut b = SchemaBuilder::new(&INSPECT_WORKSPACE_SCHEMA);
-        self.control_common(&mut b, "inspect");
-        b.label("target", "workspace");
+        let mut b = self.control_inspect_builder(&INSPECT_WORKSPACE_SCHEMA, "workspace");
         b.u64("workspace", displayed as u64 + 1);
         b.u64("workspace_count", WORKSPACE_COUNT as u64);
         b.null_label("focus", focus.as_deref());
@@ -537,9 +542,7 @@ impl SessionState {
             b.bool("visible", true);
             layer_items.push(b.finish()?);
         }
-        let mut b = SchemaBuilder::new(&INSPECT_SCENE_SCHEMA);
-        self.control_common(&mut b, "inspect");
-        b.label("target", "scene");
+        let mut b = self.control_inspect_builder(&INSPECT_SCENE_SCHEMA, "scene");
         b.u64("scene_generation", self.core.scene_generation);
         b.u64("scene_acked_generation", self.core.scene_acked_generation);
         let accepted = self.core.scene_generation > 0;
@@ -571,9 +574,7 @@ impl SessionState {
 
     fn control_render_inspect_renderer(&self) -> Result<String, String> {
         let now_ms = u64::from(self.now_ms());
-        let mut b = SchemaBuilder::new(&INSPECT_RENDERER_SCHEMA);
-        self.control_common(&mut b, "inspect");
-        b.label("target", "renderer");
+        let mut b = self.control_inspect_builder(&INSPECT_RENDERER_SCHEMA, "renderer");
         b.label(
             "presentation_mode",
             presentation_mode_label(self.config.in_process_presenter),
@@ -624,10 +625,8 @@ impl SessionState {
                 ),
                 None => (0, 0, 0, 0),
             };
-        let mut b = SchemaBuilder::new(&INSPECT_RESOURCES_SCHEMA);
         let reader_epoch_entries = self.reader_epoch_entries();
-        self.control_common(&mut b, "inspect");
-        b.label("target", "resources");
+        let mut b = self.control_inspect_builder(&INSPECT_RESOURCES_SCHEMA, "resources");
         b.u64("snapshots", self.snapshots.len() as u64);
         b.u64("live_snapshot_bytes", self.live_snapshot_bytes());
         b.u64("snapshot_budget_bytes", self.config.snapshot_budget_bytes);
@@ -661,9 +660,7 @@ impl SessionState {
     }
 
     fn control_render_inspect_policies(&self) -> Result<String, String> {
-        let mut b = SchemaBuilder::new(&INSPECT_POLICIES_SCHEMA);
-        self.control_common(&mut b, "inspect");
-        b.label("target", "policies");
+        let mut b = self.control_inspect_builder(&INSPECT_POLICIES_SCHEMA, "policies");
         b.bool("wm_enabled", self.config.wm_enabled);
         let cfg = self.wm.config();
         b.label("wm_layout_policy", self.wm.current_layout_label());
@@ -729,9 +726,7 @@ impl SessionState {
             ),
             None => ("none", 0, 0, 0),
         };
-        let mut b = SchemaBuilder::new(&INSPECT_RECOVERY_SCHEMA);
-        self.control_common(&mut b, "inspect");
-        b.label("target", "recovery");
+        let mut b = self.control_inspect_builder(&INSPECT_RECOVERY_SCHEMA, "recovery");
         b.u64("worker_epoch", self.core.epoch.0);
         b.u64("output_epoch", self.output_epoch);
         b.label(
@@ -762,9 +757,7 @@ impl SessionState {
     }
 
     fn control_render_inspect_metrics(&self) -> Result<String, String> {
-        let mut b = SchemaBuilder::new(&INSPECT_METRICS_SCHEMA);
-        self.control_common(&mut b, "inspect");
-        b.label("target", "metrics");
+        let mut b = self.control_inspect_builder(&INSPECT_METRICS_SCHEMA, "metrics");
         b.u64("uptime_ms", self.monotonic_ms());
         b.u64("commits", self.core.commits);
         b.u64("rejected_commits", self.rejected_commits);
@@ -850,9 +843,7 @@ impl SessionState {
         let focused = self.focused_window() == Some(key);
         let visible = self.core.visible.contains(&key);
         let stack_index = self.core.visible_stack_index(key);
-        let mut b = SchemaBuilder::new(&INSPECT_SURFACE_SCHEMA);
-        self.control_common(&mut b, "inspect");
-        b.label("target", "surface");
+        let mut b = self.control_inspect_builder(&INSPECT_SURFACE_SCHEMA, "surface");
         b.label("surface", &surface_key_label(key));
         if let Some(window_id) = self.window_id_for(key) {
             b.u64("window_id", window_id);

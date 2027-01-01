@@ -35,7 +35,7 @@ use std::os::unix::fs::FileExt;
 pub(crate) const CONTROLLER_CAP_CAPTURE: u8 = 1;
 pub(crate) const CONTROLLER_CAP_INPUT: u8 = 2;
 pub(super) const MAX_TRUSTED_CONTROLLERS: usize = 8;
-const CAPTURE_TIMEOUT: Duration = Duration::from_secs(2);
+pub(super) const CAPTURE_TIMEOUT: Duration = Duration::from_secs(2);
 const CAPTURE_FORMAT: &str = "ppm_p6";
 const CAPTURE_HASH_ALGORITHM: &str = "fnv1a64";
 const CAPTURE_FRESHNESS_FRESH: &str = "fresh_worker";
@@ -159,7 +159,7 @@ pub(super) fn capture_content_generation(layers: &[Layer]) -> u64 {
     hash.max(1)
 }
 
-fn validate_capture_file(
+pub(super) fn validate_capture_file(
     file: &File,
     width: u32,
     height: u32,
@@ -332,11 +332,12 @@ impl SessionState {
         }
     }
 
-    fn send_capture_request(
+    pub(super) fn send_capture_request(
         &mut self,
         capture_id: u64,
         width: u32,
         height: u32,
+        background: u32,
         layers: &[Layer],
         output_fd: &OwnedFd,
     ) -> bool {
@@ -370,6 +371,7 @@ impl SessionState {
                 capture_id,
                 width,
                 height,
+                background,
                 layers: metas,
             };
             let effect = WorkerStateEffect::CaptureArena {
@@ -410,6 +412,7 @@ impl SessionState {
                 capture_id,
                 width,
                 height,
+                background,
                 layers: metas,
             };
             let build_owned = |files: &[&File], send_fd: &OwnedFd| -> Option<Vec<OwnedFd>> {
@@ -552,7 +555,7 @@ impl SessionState {
                 return Err(reject(self, ControlErrorCode::CaptureUnavailable));
             }
         };
-        if !self.send_capture_request(capture_id, width, height, &layers, &output_fd) {
+        if !self.send_capture_request(capture_id, width, height, 0xff00_0000, &layers, &output_fd) {
             self.worker.shadow.remove_capture(capture_id);
             self.flush_arena_retire();
             self.capture_journal(CaptureOutcome::Unavailable, window_id, width, height);
@@ -648,6 +651,7 @@ impl SessionState {
             .into_iter()
             .collect();
         if pending.is_empty() {
+            self.screencopy_fail_all();
             return;
         }
         for (capture_id, capture) in pending {
@@ -655,6 +659,7 @@ impl SessionState {
             let done = self.capture_fail(capture, CaptureOutcome::Unavailable);
             self.capture_done.insert(capture_id, done);
         }
+        self.screencopy_fail_all();
         self.flush_arena_retire();
     }
 
@@ -763,6 +768,7 @@ impl SessionState {
                 self.capture_done.insert(capture_id, done);
             }
         }
+        self.screencopy_expire(now);
         self.flush_arena_retire();
     }
 
@@ -777,6 +783,7 @@ impl SessionState {
     pub(super) fn capture_drain_transport(&mut self) {
         self.capture_pending.clear();
         self.capture_done.clear();
+        self.screencopy_drain_transport();
     }
 }
 

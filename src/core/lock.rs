@@ -21,7 +21,7 @@
 //!   after `locked` unlocks.
 #![deny(unsafe_code)]
 
-use super::{SurfaceKey, MAX_LAYERS};
+use super::{reject_if, SurfaceKey, MAX_LAYERS};
 
 /// Number of outputs currently advertised by this milestone (one headless
 /// output). Lock output state is keyed by a small slot index so multiple
@@ -104,9 +104,7 @@ impl LockSurfaceHandshake {
         let valid = serial != 0
             && serial <= self.serial
             && self.acked_serial.is_none_or(|acked| serial > acked);
-        if !valid {
-            return Err(LockSurfaceError::InvalidSerial);
-        }
+        reject_if(!valid, LockSurfaceError::InvalidSerial)?;
         self.acked_serial = Some(serial);
         self.configured = serial == self.serial;
         Ok(())

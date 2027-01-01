@@ -26,7 +26,7 @@ use super::exec::{
 };
 use super::status::write_field_value;
 use super::wayland::{SEAT_REPEAT_DELAY, SEAT_REPEAT_RATE};
-use super::{SessionLockPhase, SessionState, StateError};
+use super::{reject_if, SessionLockPhase, SessionState, StateError};
 use crate::core::bindings::{
     is_pointer_pseudo_keycode, parse_action_token, supported_keycode, validate_alias,
     validate_global_target, BindingAction, BindingLabel, BindingRecord, BindingTable,
@@ -181,9 +181,7 @@ fn parse_key_request(parts: &[&str]) -> Result<AdapterKeyRequest, &'static str> 
         return Err("invalid_key_token");
     }
     let token: u64 = parts[1].parse().map_err(|_| "invalid_key_token")?;
-    if token == 0 {
-        return Err("invalid_key_token");
-    }
+    reject_if(token == 0, "invalid_key_token")?;
     let mods: u32 = parts[2].parse().map_err(|_| "invalid_key_mods")?;
     if mods == 0 || mods & !MOD_ALLOWED_MASK != 0 {
         return Err("invalid_key_mods");
@@ -672,6 +670,7 @@ impl AdapterConnection {
 }
 
 /// Authority-owned adapter socket, connection state and active binding table.
+#[derive(Default)]
 pub(super) struct AdapterBridge {
     socket_path: PathBuf,
     listener: Option<UnixListener>,
@@ -740,58 +739,8 @@ impl AdapterBridge {
         Self {
             socket_path,
             listener,
-            connection: None,
-            bindings: BindingTable::new(),
-            config: WmConfig::default(),
-            env: BTreeMap::new(),
-            action: None,
-            ready: None,
-            staged: None,
-            committed: None,
-            activation_request: None,
-            local_deadline: None,
-            accepted: 0,
-            disconnects: 0,
-            installs_ok: 0,
-            installs_rejected: 0,
-            dispatch_queued: 0,
-            dispatch_dropped: 0,
-            repeat: Vec::new(),
-            key_queue: VecDeque::new(),
-            key_queued: 0,
-            key_dropped: 0,
-            key_rejected: 0,
-            rule_count: 0,
-            policy_requests: 0,
-            policy_ok: 0,
-            policy_eval_requests: 0,
-            policy_eval_ok: 0,
-            policy_coalesced: 0,
-            policy_malformed: 0,
-            policy_stale: 0,
-            policy_unsupported: 0,
-            policy_replies_dropped: 0,
-            policy_fallbacks: [0; 9],
-            rules_changed: 0,
-            rules_props_changed: 0,
-            policy_replies: VecDeque::new(),
-            malformed_policy_tokens: Vec::new(),
-            reload_pending: None,
-            reload_cancelled: None,
             reload_next_token: 1,
-            reloads_requested: 0,
-            reloads_ok: 0,
-            reloads_rejected: 0,
-            reloads_staged: 0,
-            reloads_committed: 0,
-            reloads_activated: 0,
-            reloads_partial: 0,
-            reloads_rolled_back: 0,
-            reload_stale: 0,
-            reload_malformed: 0,
-            reload_partial_cause: None,
-            config_error: None,
-            reload_outcomes: VecDeque::new(),
+            ..Self::default()
         }
     }
 
