@@ -4046,10 +4046,18 @@ claim without evidence. Keep classifications honest and the authority razor-thin
   Hyprland default fields (`visible`, `acceptsInput`, `xwayland`,
   `pinFullscreened`, `fullscreenHandler`, `allowedOverFullscreen`, `grouped`,
   `swallowing`, `inhibitingIdle`, `xdgTag`, `xdgDescription`, `contentType`,
-  `tearingHint`). Remaining reference-shape differences recorded for later
-  work: workspace entries lack `address/type/lastwindow/lastwindowtitle/
-  ispersistent`, nested workspace objects lack `address/type`, monitors differ
-  in available modes/hardware fields, and Pikes advertises 18 Wayland
+  `tearingHint`). **D258 closes the workspace-shape differential:** workspace
+  entries now emit `address/type/lastwindow/lastwindowtitle/ispersistent`
+  (verified against the pinned Hyprland 0.57.2 reference output and binary
+  `HyprCtl` format strings, with `lastwindow`/`lastwindowtitle` from the
+  focused or highest-id window on that workspace), and nested workspace
+  objects (clients, monitor `activeWorkspace`/`specialWorkspace`) emit
+  `address/id/type/name` in the reference order; empty `specialWorkspace` is
+  `{address:"",type:"",name:""}`. Remaining recorded differences: Pikes
+  keeps documented synthetic sequential negative ids (`-1`, `-2`, ...) for
+  special workspaces where Hyprland's reference reports `-99` (Quickshell
+  stock fixture) and gives specials a stable `special:<name>` address;
+  monitors differ in available modes/hardware fields, and Pikes advertises 18 Wayland
   interfaces against the oracle's 71 (measured `wayland-info`; missing
   interface list includes `wp_cursor_shape_manager_v1`, `wp_viewporter`,
   `wp_fractional_scale_manager_v1`, `wp_presentation`, `wp_single_pixel_buffer_manager_v1`,
@@ -4103,6 +4111,11 @@ claim without evidence. Keep classifications honest and the authority razor-thin
   photon).
 - [ ] **Direct DRM/KMS/physical presentation validation** remains outstanding
   and must not be claimed from the software/nested lab.
+- [ ] **Workspace JSON special-id parity (D258 remaining):** verify on a live
+  oracle special workspace whether Hyprland reports `id: -99` in
+  `j/workspaces`/clients and decide whether Pikes should adopt `-99` (all
+  specials) plus `address` disambiguation instead of documented sequential
+  `-1`, `-2` synthetic ids; keep address stable either way.
 - [ ] **Architecture discipline.** Minimize architectural complexity, not merely
   lines; consolidate duplicated primitives first, justify every new authority
   primitive independently of Hyprland, never compress/obscure correct code to

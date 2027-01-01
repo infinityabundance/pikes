@@ -21021,3 +21021,37 @@ Omarchy edit, no diagnose schema change (`field_count=76`), no minification.
   1000:1000.
 - **Reverse if:** harness locks diverge from pinned snapshot or any compose
   volume is initialized with non-uid-1000 ownership.
+
+## D258 — Pinned Hyprland workspace JSON shape parity
+
+- **Decision.** Make the external Hyprland IPC adapter emit the pinned
+  Hyprland 0.57.2 workspace object shape: `j/workspaces` entries and
+  `j/activeworkspace` carry `address`, `id`, `type`, `name`, `monitor`,
+  `monitorID`, `windows`, `hasfullscreen`, `lastwindow`, `lastwindowtitle`,
+  `ispersistent`, `tiledLayout`; nested client `workspace` objects and monitor
+  `activeWorkspace`/`specialWorkspace` objects carry `address`, `id`, `type`,
+  `name` in the reference order, with the empty special workspace exactly
+  `{"address":"","type":"","name":""}`. Address is the stable workspace
+  identity string (`<id>` for numbered workspaces, `special:<name>` for
+  special workspaces); `lastwindow`/`lastwindowtitle` report the focused
+  window on that workspace or the highest-id window there (`0x0`/empty when
+  none). Special workspaces keep the documented synthetic sequential negative
+  ids (`-1`, `-2`, ...) pending a live-oracle special-id check.
+- **Evidence source.** Raw reference evidence from the live pinned oracle run
+  (`pikes-comparison-reference-evidence` volume: `workspaces-before.json`,
+  `workspaces-after.json`, `clients.json`, `monitors-before.json`) and the
+  pinned oracle binary's `HyprCtl` format strings (`"address": "{}",{}`
+  optional `"id": {},` fragment, `type` `normal`/`special`, plus
+  `lastwindow`/`lastwindowtitle`/`ispersistent`/`tiledLayout`).
+- **Alternatives.** Reordering-only or guessing the shape without the oracle
+  (rejected: the oracle run and binary give exact field names/order);
+  removing the documented synthetic special ids (rejected this increment:
+  stock Quickshell skips `id <= 0` and existing contracts/tests rely on the
+  unique negative ids; recorded as follow-up verification).
+- **Acceptance.** `pikes-compat-hypr` unit 32/0; `hypr_ipc_adapter` 34/0;
+  full `./lab/run test` 1,028/0/61; `./lab/run budget` PASS (authority
+  52,378/52,400, adapter Rust 13,386/13,450, deployment 72,666/72,800,
+  stripped deployment 6,429,112/6,650,000 B).
+- **Reverse if:** a live oracle special-workspace query shows a different
+  `id`/`address` contract needed by stock consumers or a consumer rejects the
+  added fields.

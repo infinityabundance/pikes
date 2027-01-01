@@ -525,19 +525,21 @@ pub fn monitors_json(snapshot: &Snapshot) -> String {
     } else {
         ",\"solitaryBlockedBy\":[]"
     });
-    let _ = write!(
-        out,
-        ",\"activeWorkspace\":{{\"id\":{},\"name\":\"{}\"}}",
-        snapshot.workspace, snapshot.workspace
+    out.push_str(",\"activeWorkspace\":");
+    push_workspace_identity(
+        &mut out,
+        snapshot,
+        snapshot.workspace,
+        snapshot.workspace as i32,
     );
+    out.push('}');
     out.push_str(",\"specialWorkspace\":");
     match snapshot.specials.iter().find(|special| special.active) {
         Some(special) => {
-            let _ = write!(out, "{{\"id\":{},\"name\":", special.id);
-            push_json_string(&mut out, &special.name);
+            push_workspace_identity(&mut out, snapshot, special.workspace, special.id);
             out.push('}');
         }
-        None => out.push_str("{\"id\":0,\"name\":\"\"}"),
+        None => out.push_str("{\"address\":\"\",\"type\":\"\",\"name\":\"\"}"),
     }
     let _ = write!(out, ",\"reserved\":[{left},{top},{right},{bottom}]");
     let _ = write!(
@@ -634,10 +636,41 @@ fn workspace_stats(snapshot: &Snapshot, id: u32) -> (u32, bool) {
     (windows, fullscreen)
 }
 
+fn workspace_kind(id: i32) -> &'static str {
+    if id < 0 {
+        "special"
+    } else {
+        "normal"
+    }
+}
+
+/// Pinned Hyprland workspace object identity prefix: `address`, `id`, `type`
+/// and `name` in the reference `HyprCtl` order. The address is the stable
+/// workspace identity string (`<id>` for numbered workspaces, the
+/// `special:<name>` identity for special workspaces).
+fn push_workspace_identity(out: &mut String, snapshot: &Snapshot, workspace: u32, id: i32) {
+    out.push_str("{\"address\":");
+    match snapshot
+        .specials
+        .iter()
+        .find(|special| special.workspace == workspace)
+    {
+        Some(special) => push_json_string(out, &special.name),
+        None => {
+            let _ = write!(out, "\"{id}\"");
+        }
+    }
+    let _ = write!(
+        out,
+        ",\"id\":{id},\"type\":\"{}\",\"name\":",
+        workspace_kind(id)
+    );
+    push_workspace_name_json(out, snapshot, workspace);
+}
+
 fn push_workspace_entry(out: &mut String, snapshot: &Snapshot, entry: (i32, u32, u32, bool)) {
     let (id, workspace, windows, hasfullscreen) = entry;
-    let _ = write!(out, "{{\"id\":{id},\"name\":");
-    push_workspace_name_json(out, snapshot, workspace);
+    push_workspace_identity(out, snapshot, workspace, id);
     out.push_str(",\"monitor\":");
     push_json_string(out, &snapshot.output_name);
     let layout = snapshot
@@ -646,9 +679,30 @@ fn push_workspace_entry(out: &mut String, snapshot: &Snapshot, entry: (i32, u32,
         .find(|entry| entry.id == workspace)
         .map(|entry| entry.layout)
         .unwrap_or(snapshot.wm_layout.as_str());
+    let last = snapshot
+        .windows
+        .iter()
+        .filter(|window| window.workspace == workspace)
+        .max_by_key(|window| {
+            (
+                snapshot.focus.as_deref() == Some(window.key.as_str()),
+                window.id,
+            )
+        });
     let _ = write!(
         out,
-        ",\"monitorID\":0,\"windows\":{windows},\"hasfullscreen\":{hasfullscreen},\"tiledLayout\":\"{layout}\"}}"
+        ",\"monitorID\":0,\"windows\":{windows},\"hasfullscreen\":{hasfullscreen},\"lastwindow\":\""
+    );
+    match last {
+        Some(window) => {
+            let _ = write!(out, "0x{:x}\",\"lastwindowtitle\":", window.id);
+            push_json_string(out, &window.title);
+        }
+        None => out.push_str("0x0\",\"lastwindowtitle\":\"\""),
+    }
+    let _ = write!(
+        out,
+        ",\"ispersistent\":false,\"tiledLayout\":\"{layout}\"}}"
     );
 }
 
@@ -718,8 +772,7 @@ fn push_window_json(
     push_json_string(out, &window.title);
     let _ = write!(out, ",\"pid\":{},\"workspace\":", window.pid);
     let ws_id = workspace_id(snapshot, window.workspace);
-    let _ = write!(out, "{{\"id\":{ws_id},\"name\":");
-    push_workspace_name_json(out, snapshot, window.workspace);
+    push_workspace_identity(out, snapshot, window.workspace, ws_id);
     out.push('}');
     let _ = write!(
         out,
@@ -2063,7 +2116,7 @@ mod tests {
         assert_eq!(snapshot.windows[0].y, 12);
         assert_eq!(
             active_workspace_json(&snapshot),
-            "{\"id\":1,\"name\":\"1\",\"monitor\":\"HEADLESS-1\",\"monitorID\":0,\"windows\":1,\"hasfullscreen\":false,\"tiledLayout\":\"scrolling\"}"
+            "{\"address\":\"1\",\"id\":1,\"type\":\"normal\",\"name\":\"1\",\"monitor\":\"HEADLESS-1\",\"monitorID\":0,\"windows\":1,\"hasfullscreen\":false,\"lastwindow\":\"0x7\",\"lastwindowtitle\":\"alpha\",\"ispersistent\":false,\"tiledLayout\":\"scrolling\"}"
         );
         assert!(workspaces_json(&snapshot).contains("\"tiledLayout\":\"scrolling\""));
         assert_eq!(
@@ -2278,11 +2331,14 @@ mod tests {
         assert!(monitors.contains("\"locked\":false,\"lockPhase\":\"unlocked\""));
         assert!(monitors.contains("\"solitaryBlockedBy\":[]"));
         assert!(!monitors.contains("\"LOCK\""));
-        assert!(monitors.contains("\"activeWorkspace\":{\"id\":1,\"name\":\"1\"}"));
-        assert!(monitors.contains("\"specialWorkspace\":{\"id\":0,\"name\":\"\"}"));
+        assert!(monitors.contains(
+            "\"activeWorkspace\":{\"address\":\"1\",\"id\":1,\"type\":\"normal\",\"name\":\"1\"}"
+        ));
+        assert!(monitors
+            .contains("\"specialWorkspace\":{\"address\":\"\",\"type\":\"\",\"name\":\"\"}"));
         assert!(monitors.contains("\"reserved\":[0,0,0,0]"));
         assert!(monitors.contains("\"availableModes\":[\"320x240@60.00Hz\"]"));
-        assert!(!monitors.contains("\"address\""));
+        assert!(!monitors.contains("\"hardwareDetails\""));
         snapshot.usable_area = (0, 24, 320, 216);
         snapshot.locked = true;
         snapshot.lock_phase = "locked".to_string();
@@ -2302,9 +2358,9 @@ mod tests {
         let workspaces = workspaces_json(&snapshot);
         assert_eq!(
             workspaces,
-            "[{\"id\":1,\"name\":\"1\",\"monitor\":\"HEADLESS-1\",\"monitorID\":0,\"windows\":2,\"hasfullscreen\":true,\"tiledLayout\":\"dwindle\"},{\"id\":3,\"name\":\"3\",\"monitor\":\"HEADLESS-1\",\"monitorID\":0,\"windows\":1,\"hasfullscreen\":false,\"tiledLayout\":\"dwindle\"}]"
+            "[{\"address\":\"1\",\"id\":1,\"type\":\"normal\",\"name\":\"1\",\"monitor\":\"HEADLESS-1\",\"monitorID\":0,\"windows\":2,\"hasfullscreen\":true,\"lastwindow\":\"0x2\",\"lastwindowtitle\":\"beta\\\"title\\\\x\",\"ispersistent\":false,\"tiledLayout\":\"dwindle\"},{\"address\":\"3\",\"id\":3,\"type\":\"normal\",\"name\":\"3\",\"monitor\":\"HEADLESS-1\",\"monitorID\":0,\"windows\":1,\"hasfullscreen\":false,\"lastwindow\":\"0x3\",\"lastwindowtitle\":\"gamma\",\"ispersistent\":false,\"tiledLayout\":\"dwindle\"}]"
         );
-        assert!(!workspaces.contains("address"));
+        assert!(workspaces.contains("\"address\":\"1\""));
 
         snapshot.workspace = 1;
         snapshot.windows[0].pid = 4321;
@@ -2315,7 +2371,9 @@ mod tests {
         assert!(clients.starts_with("[{\"address\":\"0x1\""));
         assert!(clients.contains("\"title\":\"alpha-title\""));
         assert!(clients.contains("\"class\":\"pikes.alpha\",\"initialClass\":\"pikes.alpha\""));
-        assert!(clients.contains("\"workspace\":{\"id\":1,\"name\":\"1\"}"));
+        assert!(clients.contains(
+            "\"workspace\":{\"address\":\"1\",\"id\":1,\"type\":\"normal\",\"name\":\"1\"}"
+        ));
         assert!(clients.contains("\"at\":[0,0],\"size\":[160,240]"));
         assert!(clients.contains("\"floating\":false,\"fullscreen\":0,\"fullscreenClient\":0"));
         assert!(clients.contains("\"focusHistoryID\":1"));
@@ -2329,7 +2387,9 @@ mod tests {
         assert!(clients.contains("\"focusHistoryID\":0"));
         assert!(clients.contains("\"stableId\":\"2\""));
         assert!(clients.contains("\"address\":\"0x3\""));
-        assert!(clients.contains("\"workspace\":{\"id\":3,\"name\":\"3\"}"));
+        assert!(clients.contains(
+            "\"workspace\":{\"address\":\"3\",\"id\":3,\"type\":\"normal\",\"name\":\"3\"}"
+        ));
         // Sorted by workspace then window id, deterministic focus history ids.
         let pos1 = clients.find("\"address\":\"0x1\"").unwrap();
         let pos2 = clients.find("\"address\":\"0x2\"").unwrap();
@@ -2346,12 +2406,12 @@ mod tests {
         // activeworkspace is the active workspace entry matching j/workspaces.
         assert_eq!(
             active_workspace_json(&snapshot),
-            "{\"id\":1,\"name\":\"1\",\"monitor\":\"HEADLESS-1\",\"monitorID\":0,\"windows\":2,\"hasfullscreen\":true,\"tiledLayout\":\"dwindle\"}"
+            "{\"address\":\"1\",\"id\":1,\"type\":\"normal\",\"name\":\"1\",\"monitor\":\"HEADLESS-1\",\"monitorID\":0,\"windows\":2,\"hasfullscreen\":true,\"lastwindow\":\"0x2\",\"lastwindowtitle\":\"beta\\\"title\\\\x\",\"ispersistent\":false,\"tiledLayout\":\"dwindle\"}"
         );
         snapshot.workspace = 3;
         assert_eq!(
             active_workspace_json(&snapshot),
-            "{\"id\":3,\"name\":\"3\",\"monitor\":\"HEADLESS-1\",\"monitorID\":0,\"windows\":1,\"hasfullscreen\":false,\"tiledLayout\":\"dwindle\"}"
+            "{\"address\":\"3\",\"id\":3,\"type\":\"normal\",\"name\":\"3\",\"monitor\":\"HEADLESS-1\",\"monitorID\":0,\"windows\":1,\"hasfullscreen\":false,\"lastwindow\":\"0x3\",\"lastwindowtitle\":\"gamma\",\"ispersistent\":false,\"tiledLayout\":\"dwindle\"}"
         );
 
         // cursorpos JSON and plain forms carry signed authority coordinates.
@@ -3099,16 +3159,19 @@ mod tests {
         assert_eq!(active.specials[0].id, -1);
         assert_eq!(active.specials[0].name, "special:scratchpad");
         assert!(active.specials[0].active);
-        assert!(monitors_json(&active)
-            .contains("\"specialWorkspace\":{\"id\":-1,\"name\":\"special:scratchpad\"}"));
-        assert!(workspaces_json(&active).contains(
-            "{\"id\":-1,\"name\":\"special:scratchpad\",\"monitor\":\"HEADLESS-1\",\"monitorID\":0,\"windows\":1,\"hasfullscreen\":false,\"tiledLayout\":\"dwindle\"}"
+        assert!(monitors_json(&active).contains(
+            "\"specialWorkspace\":{\"address\":\"special:scratchpad\",\"id\":-1,\"type\":\"special\",\"name\":\"special:scratchpad\"}"
         ));
-        assert!(clients_json(&active)
-            .contains("\"workspace\":{\"id\":-1,\"name\":\"special:scratchpad\"}"));
+        assert!(workspaces_json(&active).contains(
+            "{\"address\":\"special:scratchpad\",\"id\":-1,\"type\":\"special\",\"name\":\"special:scratchpad\",\"monitor\":\"HEADLESS-1\",\"monitorID\":0,\"windows\":1,\"hasfullscreen\":false,\"lastwindow\":\"0x1\",\"lastwindowtitle\":\"alpha-title\",\"ispersistent\":false,\"tiledLayout\":\"dwindle\"}"
+        ));
+        assert!(clients_json(&active).contains(
+            "\"workspace\":{\"address\":\"special:scratchpad\",\"id\":-1,\"type\":\"special\",\"name\":\"special:scratchpad\"}"
+        ));
         let inactive =
             parse_ok(&base.replace("focus_key=", "special_entry=11,scratchpad,0,1\nfocus_key="));
-        assert!(monitors_json(&inactive).contains("\"specialWorkspace\":{\"id\":0,\"name\":\"\"}"));
+        assert!(monitors_json(&inactive)
+            .contains("\"specialWorkspace\":{\"address\":\"\",\"type\":\"\",\"name\":\"\"}"));
         assert_eq!(
             diff_events(&inactive, &active),
             vec![
@@ -3151,11 +3214,16 @@ mod tests {
         assert_eq!(two.specials[0].id, -1);
         assert_eq!(two.specials[1].id, -2);
         assert_eq!(two.specials[1].name, "special:qconsole");
-        assert!(monitors_json(&two)
-            .contains("\"specialWorkspace\":{\"id\":-2,\"name\":\"special:qconsole\"}"));
+        assert!(monitors_json(&two).contains(
+            "\"specialWorkspace\":{\"address\":\"special:qconsole\",\"id\":-2,\"type\":\"special\",\"name\":\"special:qconsole\"}"
+        ));
         let list = workspaces_json(&two);
-        assert!(list.contains("{\"id\":-1,\"name\":\"special:scratchpad\""));
-        assert!(list.contains("{\"id\":-2,\"name\":\"special:qconsole\""));
+        assert!(list.contains(
+            "{\"address\":\"special:scratchpad\",\"id\":-1,\"type\":\"special\",\"name\":\"special:scratchpad\""
+        ));
+        assert!(list.contains(
+            "{\"address\":\"special:qconsole\",\"id\":-2,\"type\":\"special\",\"name\":\"special:qconsole\""
+        ));
         let empty_active = parse_ok(&base.replace("window=1:10,11,", "window=1:10,12,").replace(
             "focus_key=",
             "special_entry=11,scratchpad,0,0\nspecial_entry=12,qconsole,1,1\nfocus_key=",

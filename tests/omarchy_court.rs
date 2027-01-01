@@ -5142,11 +5142,14 @@ fn unmodified_omarchy_shell_consumes_external_hyprland_ipc_adapter() {
     assert!(initial_monitors.contains("\"width\":320,\"height\":240"));
     assert!(initial_monitors.contains("\"focused\":true"));
     assert!(initial_monitors.contains("\"locked\":false,\"lockPhase\":\"unlocked\""));
-    assert!(initial_monitors.contains("\"activeWorkspace\":{\"id\":1,\"name\":\"1\"}"));
+    assert!(initial_monitors.contains(
+        "\"activeWorkspace\":{\"address\":\"1\",\"id\":1,\"type\":\"normal\",\"name\":\"1\"}"
+    ));
     assert!(initial_monitors.contains("\"reserved\":[0,0,0,0]"));
     let initial_workspaces = adapter.request("j/workspaces");
     assert!(initial_workspaces.starts_with('[') && initial_workspaces.ends_with(']'));
-    assert!(initial_workspaces.contains("{\"id\":1,\"name\":\"1\""));
+    assert!(initial_workspaces
+        .contains("{\"address\":\"1\",\"id\":1,\"type\":\"normal\",\"name\":\"1\""));
     assert!(initial_workspaces.contains("\"windows\":0"));
     assert_eq!(adapter.request("j/clients"), "[]");
     assert_eq!(hypr_file_mode(&adapter.socket_dir), 0o700);
@@ -5214,7 +5217,9 @@ fn unmodified_omarchy_shell_consumes_external_hyprland_ipc_adapter() {
         "\"reserved\":[0,26,0,0]",
         "shell-exclusive monitor reserved area",
     );
-    assert!(monitors_after_shell.contains("\"activeWorkspace\":{\"id\":1,\"name\":\"1\"}"));
+    assert!(monitors_after_shell.contains(
+        "\"activeWorkspace\":{\"address\":\"1\",\"id\":1,\"type\":\"normal\",\"name\":\"1\"}"
+    ));
     assert_eq!(adapter.request("j/clients"), "[]");
 
     let ping_reply = qs_ipc_ok(&ctx, &["shell", "ping"], "shell ping with IPC");
@@ -5280,18 +5285,20 @@ fn unmodified_omarchy_shell_consumes_external_hyprland_ipc_adapter() {
     let monitors_2 = wait_hypr_request_contains(
         &adapter,
         "j/monitors",
-        "\"activeWorkspace\":{\"id\":2,\"name\":\"2\"}",
+        "\"activeWorkspace\":{\"address\":\"2\",\"id\":2,\"type\":\"normal\",\"name\":\"2\"}",
         "monitor workspace 2",
     );
     assert!(monitors_2.contains("\"reserved\":[0,26,0,0]"));
     let workspaces_2 = wait_hypr_request_contains(
         &adapter,
         "j/workspaces",
-        "{\"id\":2,\"name\":\"2\"",
+        "{\"address\":\"2\",\"id\":2,\"type\":\"normal\",\"name\":\"2\"",
         "workspace 2 list",
     );
     assert!(workspaces_2.contains("\"windows\":0"));
-    assert!(!workspaces_2.contains("{\"id\":1,\"name\":\"1\""));
+    assert!(
+        !workspaces_2.contains("{\"address\":\"1\",\"id\":1,\"type\":\"normal\",\"name\":\"1\"")
+    );
     let (_, ws2_pixels) = wait_stable_output_with_header(
         &sess,
         1,
@@ -5330,7 +5337,7 @@ fn unmodified_omarchy_shell_consumes_external_hyprland_ipc_adapter() {
     wait_hypr_request_contains(
         &adapter,
         "j/monitors",
-        "\"activeWorkspace\":{\"id\":1,\"name\":\"1\"}",
+        "\"activeWorkspace\":{\"address\":\"1\",\"id\":1,\"type\":\"normal\",\"name\":\"1\"}",
         "monitor back to workspace 1",
     );
     wait_hypr_request(
@@ -5394,7 +5401,8 @@ fn unmodified_omarchy_shell_consumes_external_hyprland_ipc_adapter() {
     );
     assert!(clients.contains("\"title\":\"pikes-hypr-title\""));
     assert!(clients.contains("\"class\":\"pikes.hypr\""));
-    assert!(clients.contains("\"workspace\":{\"id\":1,\"name\":\"1\"}"));
+    assert!(clients
+        .contains("\"workspace\":{\"address\":\"1\",\"id\":1,\"type\":\"normal\",\"name\":\"1\"}"));
     assert!(clients.contains(&format!("\"stableId\":\"{win_id}\"")));
     let workspaces_win = wait_hypr_request_contains(
         &adapter,
@@ -5402,7 +5410,9 @@ fn unmodified_omarchy_shell_consumes_external_hyprland_ipc_adapter() {
         "\"windows\":1",
         "workspace 1 occupied",
     );
-    assert!(workspaces_win.contains("{\"id\":1,\"name\":\"1\""));
+    assert!(
+        workspaces_win.contains("{\"address\":\"1\",\"id\":1,\"type\":\"normal\",\"name\":\"1\"")
+    );
     let (_, win_pixels) = wait_stable_output_with_header(
         &sess,
         1,
@@ -5492,18 +5502,19 @@ fn unmodified_omarchy_shell_consumes_external_hyprland_ipc_adapter() {
     let clients_2 = wait_hypr_request_contains(
         &adapter,
         "j/clients",
-        "\"workspace\":{\"id\":2,\"name\":\"2\"}",
+        "\"workspace\":{\"address\":\"2\",\"id\":2,\"type\":\"normal\",\"name\":\"2\"}",
         "client workspace 2",
     );
     assert!(clients_2.contains(&format!("\"address\":\"{addr}\"")));
     let workspaces_moved = wait_hypr_request_contains(
         &adapter,
         "j/workspaces",
-        "{\"id\":2,\"name\":\"2\"",
+        "{\"address\":\"2\",\"id\":2,\"type\":\"normal\",\"name\":\"2\"",
         "workspace 2 occupied",
     );
     assert!(workspaces_moved.contains("\"windows\":1"));
-    assert!(!workspaces_moved.contains("{\"id\":1,\"name\":\"1\""));
+    assert!(!workspaces_moved
+        .contains("{\"address\":\"1\",\"id\":1,\"type\":\"normal\",\"name\":\"1\""));
     let (_, moved_pixels) = wait_stable_output_with_header(
         &sess,
         1,
@@ -5549,10 +5560,12 @@ fn unmodified_omarchy_shell_consumes_external_hyprland_ipc_adapter() {
     let workspaces_back = wait_hypr_request_contains(
         &adapter,
         "j/workspaces",
-        "{\"id\":1,\"name\":\"1\"",
+        "{\"address\":\"1\",\"id\":1,\"type\":\"normal\",\"name\":\"1\"",
         "workspace 1 occupied while active 2",
     );
-    assert!(workspaces_back.contains("{\"id\":2,\"name\":\"2\""));
+    assert!(
+        workspaces_back.contains("{\"address\":\"2\",\"id\":2,\"type\":\"normal\",\"name\":\"2\"")
+    );
     assert!(workspaces_back.contains("\"windows\":1"));
 
     assert_eq!(
@@ -5699,7 +5712,8 @@ fn unmodified_omarchy_shell_consumes_external_hyprland_ipc_adapter() {
         &adapter,
         "j/workspaces",
         |response| {
-            response.contains("{\"id\":1,\"name\":\"1\"") && response.contains("\"windows\":0")
+            response.contains("{\"address\":\"1\",\"id\":1,\"type\":\"normal\",\"name\":\"1\"")
+                && response.contains("\"windows\":0")
         },
         "workspace 1 empty after close",
     );
@@ -5924,10 +5938,14 @@ fn unmodified_omarchy_shell_consumes_external_hyprland_ipc_adapter() {
     assert!(monitors_rec.contains("\"name\":\"HEADLESS-1\""));
     assert!(monitors_rec.contains("\"width\":320,\"height\":240"));
     assert!(monitors_rec.contains("\"focused\":true"));
-    assert!(monitors_rec.contains("\"activeWorkspace\":{\"id\":1,\"name\":\"1\"}"));
+    assert!(monitors_rec.contains(
+        "\"activeWorkspace\":{\"address\":\"1\",\"id\":1,\"type\":\"normal\",\"name\":\"1\"}"
+    ));
     assert!(monitors_rec.contains("\"reserved\":[0,26,0,0]"));
     let workspaces_rec = adapter.request("j/workspaces");
-    assert!(workspaces_rec.contains("{\"id\":1,\"name\":\"1\""));
+    assert!(
+        workspaces_rec.contains("{\"address\":\"1\",\"id\":1,\"type\":\"normal\",\"name\":\"1\"")
+    );
     assert!(workspaces_rec.contains("\"windows\":0"));
     assert_eq!(adapter.request("j/clients"), "[]");
     let ping_after = qs_ipc_ok(&ctx, &["shell", "ping"], "shell ping after recovery");
@@ -5972,7 +5990,7 @@ fn unmodified_omarchy_shell_consumes_external_hyprland_ipc_adapter() {
     wait_hypr_request_contains(
         &adapter,
         "j/monitors",
-        "\"activeWorkspace\":{\"id\":2,\"name\":\"2\"}",
+        "\"activeWorkspace\":{\"address\":\"2\",\"id\":2,\"type\":\"normal\",\"name\":\"2\"}",
         "post-recovery monitor workspace 2",
     );
     let (_, rec_ws2_pixels) = wait_stable_output_with_header(
@@ -6006,7 +6024,7 @@ fn unmodified_omarchy_shell_consumes_external_hyprland_ipc_adapter() {
     wait_hypr_request_contains(
         &adapter,
         "j/monitors",
-        "\"activeWorkspace\":{\"id\":1,\"name\":\"1\"}",
+        "\"activeWorkspace\":{\"address\":\"1\",\"id\":1,\"type\":\"normal\",\"name\":\"1\"}",
         "post-recovery monitor workspace 1",
     );
     let (_, rec_ws1_pixels) = wait_stable_output_with_header(
@@ -6064,9 +6082,12 @@ fn unmodified_omarchy_shell_consumes_external_hyprland_ipc_adapter() {
         monitors_locked.contains("\"locked\":true,\"lockPhase\":\"locked\""),
         "locked real-shell monitor state: {monitors_locked}"
     );
-    assert!(monitors_locked.contains("\"activeWorkspace\":{\"id\":1,\"name\":\"1\"}"));
+    assert!(monitors_locked.contains(
+        "\"activeWorkspace\":{\"address\":\"1\",\"id\":1,\"type\":\"normal\",\"name\":\"1\"}"
+    ));
     let workspaces_locked = adapter.request("j/workspaces");
-    assert!(workspaces_locked.contains("{\"id\":1,\"name\":\"1\""));
+    assert!(workspaces_locked
+        .contains("{\"address\":\"1\",\"id\":1,\"type\":\"normal\",\"name\":\"1\""));
     assert!(workspaces_locked.contains("\"windows\":0"));
     assert_eq!(adapter.request("j/clients"), "[]");
     let locked_state = omarchy_state_ignoring_shell_layers(&sess.ctl("omarchy-state"));
@@ -9308,10 +9329,10 @@ fn unmodified_omarchy_shell_consumes_special_workspace_events() {
     );
     assert!(hypr_adapter
         .request("j/monitors")
-        .contains("\"specialWorkspace\":{\"id\":0,\"name\":\"\"}"));
+        .contains("\"specialWorkspace\":{\"address\":\"\",\"type\":\"\",\"name\":\"\"}"));
     assert!(hypr_adapter
         .request("j/workspaces")
-        .contains("{\"id\":1,\"name\":\"1\""));
+        .contains("{\"address\":\"1\",\"id\":1,\"type\":\"normal\",\"name\":\"1\""));
 
     align_away_from_minute_rollover();
     let (_, baseline_pixels) = wait_real_shell_base_render(
@@ -9351,14 +9372,16 @@ fn unmodified_omarchy_shell_consumes_special_workspace_events() {
     let monitors_qconsole = wait_hypr_request_contains(
         &hypr_adapter,
         "j/monitors",
-        "\"specialWorkspace\":{\"id\":-1,\"name\":\"special:qconsole\"}",
+        "\"specialWorkspace\":{\"address\":\"special:qconsole\",\"id\":-1,\"type\":\"special\",\"name\":\"special:qconsole\"}",
         "monitor active qconsole special",
     );
-    assert!(monitors_qconsole.contains("\"activeWorkspace\":{\"id\":1,\"name\":\"1\"}"));
+    assert!(monitors_qconsole.contains(
+        "\"activeWorkspace\":{\"address\":\"1\",\"id\":1,\"type\":\"normal\",\"name\":\"1\"}"
+    ));
     let workspaces_qconsole = wait_hypr_request_contains(
         &hypr_adapter,
         "j/workspaces",
-        "{\"id\":-1,\"name\":\"special:qconsole\",",
+        "{\"address\":\"special:qconsole\",\"id\":-1,\"type\":\"special\",\"name\":\"special:qconsole\",",
         "qconsole special workspace listed",
     );
     assert!(workspaces_qconsole.contains("\"windows\":0"));
@@ -9415,7 +9438,7 @@ fn unmodified_omarchy_shell_consumes_special_workspace_events() {
     wait_hypr_request_contains(
         &hypr_adapter,
         "j/monitors",
-        "\"specialWorkspace\":{\"id\":0,\"name\":\"\"}",
+        "\"specialWorkspace\":{\"address\":\"\",\"type\":\"\",\"name\":\"\"}",
         "monitor no active special after qconsole hide",
     );
     let (_, qconsole_closed_pixels) = wait_settled_output(
@@ -9451,14 +9474,16 @@ fn unmodified_omarchy_shell_consumes_special_workspace_events() {
     let monitors_scratchpad = wait_hypr_request_contains(
         &hypr_adapter,
         "j/monitors",
-        "\"specialWorkspace\":{\"id\":-2,\"name\":\"special:scratchpad\"}",
+        "\"specialWorkspace\":{\"address\":\"special:scratchpad\",\"id\":-2,\"type\":\"special\",\"name\":\"special:scratchpad\"}",
         "monitor active scratchpad special",
     );
-    assert!(monitors_scratchpad.contains("\"activeWorkspace\":{\"id\":1,\"name\":\"1\"}"));
+    assert!(monitors_scratchpad.contains(
+        "\"activeWorkspace\":{\"address\":\"1\",\"id\":1,\"type\":\"normal\",\"name\":\"1\"}"
+    ));
     let workspaces_scratchpad = wait_hypr_request_contains(
         &hypr_adapter,
         "j/workspaces",
-        "{\"id\":-2,\"name\":\"special:scratchpad\",",
+        "{\"address\":\"special:scratchpad\",\"id\":-2,\"type\":\"special\",\"name\":\"special:scratchpad\",",
         "scratchpad special workspace listed",
     );
     assert!(workspaces_scratchpad.contains("\"windows\":0"));
@@ -9488,7 +9513,7 @@ fn unmodified_omarchy_shell_consumes_special_workspace_events() {
     wait_hypr_request_contains(
         &hypr_adapter,
         "j/monitors",
-        "\"specialWorkspace\":{\"id\":0,\"name\":\"\"}",
+        "\"specialWorkspace\":{\"address\":\"\",\"type\":\"\",\"name\":\"\"}",
         "monitor no active special after scratchpad hide",
     );
     let (_, final_pixels) = wait_settled_output(

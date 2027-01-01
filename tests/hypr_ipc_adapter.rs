@@ -660,20 +660,20 @@ fn hypr_ipc_serves_state_dispatch_events_and_refusals() {
     assert!(monitors.contains("\"width\":320,\"height\":240"));
     assert!(monitors.contains("\"focused\":true"));
     assert!(monitors.contains("\"locked\":false,\"lockPhase\":\"unlocked\""));
-    assert!(monitors.contains("\"activeWorkspace\":{\"id\":1,\"name\":\"1\"}"));
+    assert!(monitors.contains(
+        "\"activeWorkspace\":{\"address\":\"1\",\"id\":1,\"type\":\"normal\",\"name\":\"1\"}"
+    ));
     assert!(monitors.contains("\"reserved\":[0,0,0,0]"));
-    assert!(!monitors.contains("\"address\""));
     assert!(!monitors.ends_with('\n'));
 
     let workspaces = adapter.request("j/workspaces", false);
-    assert!(workspaces.contains("{\"id\":1,\"name\":\"1\""));
+    assert!(workspaces.contains("{\"address\":\"1\",\"id\":1,\"type\":\"normal\",\"name\":\"1\""));
     assert!(workspaces.contains("\"windows\":0"));
-    assert!(!workspaces.contains("address"));
     assert_eq!(adapter.request("j/clients", false), "[]");
     assert_eq!(adapter.request("j/activewindow", false), "{}");
     assert_eq!(
         adapter.request("j/activeworkspace", false),
-        "{\"id\":1,\"name\":\"1\",\"monitor\":\"HEADLESS-1\",\"monitorID\":0,\"windows\":0,\"hasfullscreen\":false,\"tiledLayout\":\"dwindle\"}"
+        "{\"address\":\"1\",\"id\":1,\"type\":\"normal\",\"name\":\"1\",\"monitor\":\"HEADLESS-1\",\"monitorID\":0,\"windows\":0,\"hasfullscreen\":false,\"lastwindow\":\"0x0\",\"lastwindowtitle\":\"\",\"ispersistent\":false,\"tiledLayout\":\"dwindle\"}"
     );
     assert_eq!(adapter.request("cursorpos", false), "-1, -1");
     assert_eq!(adapter.request("j/cursorpos", false), "{\"x\":-1,\"y\":-1}");
@@ -725,7 +725,8 @@ fn hypr_ipc_serves_state_dispatch_events_and_refusals() {
         clients.contains(&format!("\"pid\":{}", std::process::id())),
         "clients must report the verified peer pid: {clients}"
     );
-    assert!(clients.contains("\"workspace\":{\"id\":1,\"name\":\"1\"}"));
+    assert!(clients
+        .contains("\"workspace\":{\"address\":\"1\",\"id\":1,\"type\":\"normal\",\"name\":\"1\"}"));
     assert!(clients.contains("\"monitor\":0"));
     assert!(clients.contains("\"at\":["));
     assert!(clients.contains("\"size\":["));
@@ -741,7 +742,8 @@ fn hypr_ipc_serves_state_dispatch_events_and_refusals() {
     );
     assert!(active.contains("\"title\":\"alpha-title\""));
     assert!(active.contains("\"class\":\"pikes.alpha\",\"initialClass\":\"pikes.alpha\""));
-    assert!(active.contains("\"workspace\":{\"id\":1,\"name\":\"1\"}"));
+    assert!(active
+        .contains("\"workspace\":{\"address\":\"1\",\"id\":1,\"type\":\"normal\",\"name\":\"1\"}"));
     assert!(active.contains("\"size\":["));
     assert!(active.contains("\"pinned\":false"));
     assert!(active.contains("\"fullscreenClient\":0"));
@@ -896,22 +898,22 @@ fn hypr_ipc_serves_state_dispatch_events_and_refusals() {
             |response| response.contains("\"id\":2"),
             "activeworkspace 2"
         ),
-        "{\"id\":2,\"name\":\"2\",\"monitor\":\"HEADLESS-1\",\"monitorID\":0,\"windows\":0,\"hasfullscreen\":false,\"tiledLayout\":\"dwindle\"}"
+        "{\"address\":\"2\",\"id\":2,\"type\":\"normal\",\"name\":\"2\",\"monitor\":\"HEADLESS-1\",\"monitorID\":0,\"windows\":0,\"hasfullscreen\":false,\"lastwindow\":\"0x0\",\"lastwindowtitle\":\"\",\"ispersistent\":false,\"tiledLayout\":\"dwindle\"}"
     );
     let monitors = wait_request_contains(
         &adapter,
         "j/monitors",
-        "\"activeWorkspace\":{\"id\":2,\"name\":\"2\"}",
+        "\"activeWorkspace\":{\"address\":\"2\",\"id\":2,\"type\":\"normal\",\"name\":\"2\"}",
         "monitor workspace 2",
     );
     assert!(monitors.contains("\"reserved\":[0,0,0,0]"));
     let workspaces = wait_request_contains(
         &adapter,
         "j/workspaces",
-        "{\"id\":2,\"name\":\"2\"",
+        "{\"address\":\"2\",\"id\":2,\"type\":\"normal\",\"name\":\"2\"",
         "workspace 2 list",
     );
-    assert!(workspaces.contains("{\"id\":1,\"name\":\"1\""));
+    assert!(workspaces.contains("{\"address\":\"1\",\"id\":1,\"type\":\"normal\",\"name\":\"1\""));
     assert!(workspaces.contains("\"windows\":0"));
     assert_eq!(
         adapter.dispatch("hl.dsp.focus({ monitor = \"HEADLESS-1\" })"),
@@ -932,7 +934,7 @@ fn hypr_ipc_serves_state_dispatch_events_and_refusals() {
         |response| !response.contains("\"id\":2,"),
         "workspace 2 removed",
     );
-    assert!(workspaces.contains("{\"id\":1,\"name\":\"1\""));
+    assert!(workspaces.contains("{\"address\":\"1\",\"id\":1,\"type\":\"normal\",\"name\":\"1\""));
 
     // Focus by synthetic address with and without 0x / hl.get_window.
     let (map, wins) = wait_authority(&sess, |_, _| true, "current state");
@@ -992,7 +994,7 @@ fn hypr_ipc_serves_state_dispatch_events_and_refusals() {
     let workspaces = wait_request_contains(
         &adapter,
         "j/workspaces",
-        "\"id\":2,\"name\":\"2\"",
+        "\"address\":\"2\",\"id\":2,\"type\":\"normal\",\"name\":\"2\"",
         "workspace 2 occupied",
     );
     assert!(workspaces.contains("\"windows\":1"));
@@ -1238,9 +1240,9 @@ fn hypr_ipc_serves_state_dispatch_events_and_refusals() {
         "ok"
     );
     wait_workspace(&sess, "2", "workspace 2 after restart dispatch");
-    assert!(adapter
-        .request("j/monitors", false)
-        .contains("\"activeWorkspace\":{\"id\":2,\"name\":\"2\"}"));
+    assert!(adapter.request("j/monitors", false).contains(
+        "\"activeWorkspace\":{\"address\":\"2\",\"id\":2,\"type\":\"normal\",\"name\":\"2\"}"
+    ));
 }
 
 #[test]
@@ -1311,7 +1313,7 @@ fn hypr_ipc_serves_delayed_and_concurrent_request_writes() {
         assert!(
             text.starts_with('[')
                 && text.ends_with(']')
-                && text.contains("{\"id\":1,\"name\":\"1\""),
+                && text.contains("{\"address\":\"1\",\"id\":1,\"type\":\"normal\",\"name\":\"1\""),
             "concurrent delayed request {index} response={text:?}"
         );
     }
@@ -1594,20 +1596,24 @@ fn hypr_ipc_reports_special_workspace_state_events_and_dispatch() {
     let workspaces = wait_request_contains(
         &adapter,
         "j/workspaces",
-        "{\"id\":-1,\"name\":\"special:scratchpad\",",
+        "{\"address\":\"special:scratchpad\",\"id\":-1,\"type\":\"special\",\"name\":\"special:scratchpad\",",
         "hidden special workspace listed",
     );
     assert!(workspaces.contains("\"windows\":1"));
     let clients = wait_request_contains(
         &adapter,
         "j/clients",
-        "\"workspace\":{\"id\":-1,\"name\":\"special:scratchpad\"}",
+        "\"workspace\":{\"address\":\"special:scratchpad\",\"id\":-1,\"type\":\"special\",\"name\":\"special:scratchpad\"}",
         "client reports special workspace",
     );
     assert!(clients.contains(&format!("\"address\":\"{addr}\"")));
     let monitors = adapter.request("j/monitors", false);
-    assert!(monitors.contains("\"activeWorkspace\":{\"id\":1,\"name\":\"1\"}"));
-    assert!(monitors.contains("\"specialWorkspace\":{\"id\":0,\"name\":\"\"}"));
+    assert!(monitors.contains(
+        "\"activeWorkspace\":{\"address\":\"1\",\"id\":1,\"type\":\"normal\",\"name\":\"1\"}"
+    ));
+    assert!(
+        monitors.contains("\"specialWorkspace\":{\"address\":\"\",\"type\":\"\",\"name\":\"\"}")
+    );
 
     // Toggle the special workspace on and off: exact event payloads and JSON.
     events.clear();
@@ -1638,10 +1644,12 @@ fn hypr_ipc_reports_special_workspace_state_events_and_dispatch() {
     let monitors = wait_request_contains(
         &adapter,
         "j/monitors",
-        "\"specialWorkspace\":{\"id\":-1,\"name\":\"special:scratchpad\"}",
+        "\"specialWorkspace\":{\"address\":\"special:scratchpad\",\"id\":-1,\"type\":\"special\",\"name\":\"special:scratchpad\"}",
         "monitor active special",
     );
-    assert!(monitors.contains("\"activeWorkspace\":{\"id\":1,\"name\":\"1\"}"));
+    assert!(monitors.contains(
+        "\"activeWorkspace\":{\"address\":\"1\",\"id\":1,\"type\":\"normal\",\"name\":\"1\"}"
+    ));
 
     events.clear();
     assert_eq!(
@@ -1668,7 +1676,7 @@ fn hypr_ipc_reports_special_workspace_state_events_and_dispatch() {
     wait_request_contains(
         &adapter,
         "j/monitors",
-        "\"specialWorkspace\":{\"id\":0,\"name\":\"\"}",
+        "\"specialWorkspace\":{\"address\":\"\",\"type\":\"\",\"name\":\"\"}",
         "monitor no active special",
     );
 
@@ -1692,17 +1700,21 @@ fn hypr_ipc_reports_special_workspace_state_events_and_dispatch() {
     let workspaces = wait_request_contains(
         &adapter,
         "j/workspaces",
-        "{\"id\":-2,\"name\":\"special:qconsole\",",
+        "{\"address\":\"special:qconsole\",\"id\":-2,\"type\":\"special\",\"name\":\"special:qconsole\",",
         "empty active qconsole listed",
     );
-    assert!(workspaces.contains("\"id\":-1,\"name\":\"special:scratchpad\""));
+    assert!(workspaces.contains(
+        "\"address\":\"special:scratchpad\",\"id\":-1,\"type\":\"special\",\"name\":\"special:scratchpad\""
+    ));
     let monitors = wait_request_contains(
         &adapter,
         "j/monitors",
-        "\"specialWorkspace\":{\"id\":-2,\"name\":\"special:qconsole\"}",
+        "\"specialWorkspace\":{\"address\":\"special:qconsole\",\"id\":-2,\"type\":\"special\",\"name\":\"special:qconsole\"}",
         "monitor active qconsole",
     );
-    assert!(monitors.contains("\"activeWorkspace\":{\"id\":1,\"name\":\"1\"}"));
+    assert!(monitors.contains(
+        "\"activeWorkspace\":{\"address\":\"1\",\"id\":1,\"type\":\"normal\",\"name\":\"1\"}"
+    ));
     assert_eq!(
         adapter.dispatch("hl.dsp.workspace.toggle_special(\"qconsole\")"),
         "ok"
@@ -1746,7 +1758,7 @@ fn hypr_ipc_reports_special_workspace_state_events_and_dispatch() {
     wait_request_contains(
         &adapter,
         "j/clients",
-        "\"workspace\":{\"id\":-2,\"name\":\"special:qconsole\"}",
+        "\"workspace\":{\"address\":\"special:qconsole\",\"id\":-2,\"type\":\"special\",\"name\":\"special:qconsole\"}",
         "client moved to qconsole",
     );
 
@@ -1786,7 +1798,7 @@ fn hypr_ipc_reports_special_workspace_state_events_and_dispatch() {
     wait_request_contains(
         &adapter,
         "j/clients",
-        "\"workspace\":{\"id\":1,\"name\":\"1\"}",
+        "\"workspace\":{\"address\":\"1\",\"id\":1,\"type\":\"normal\",\"name\":\"1\"}",
         "client back on workspace 1",
     );
     // Both named specials are now empty and inactive: they stay out of
@@ -2124,7 +2136,7 @@ fn hypr_ipc_window_tag_eval_and_minimized_dock_roundtrip() {
     let clients = wait_request_contains(
         &adapter,
         "j/clients",
-        "\"workspace\":{\"id\":-1,\"name\":\"special:minimized\"}",
+        "\"workspace\":{\"address\":\"special:minimized\",\"id\":-1,\"type\":\"special\",\"name\":\"special:minimized\"}",
         "clients minimized special workspace",
     );
     assert!(clients.contains(&format!("\"address\":\"{addr}\"")));
@@ -2195,7 +2207,7 @@ fn hypr_ipc_window_tag_eval_and_minimized_dock_roundtrip() {
     wait_request_contains(
         &adapter,
         "j/clients",
-        "\"workspace\":{\"id\":1,\"name\":\"1\"}",
+        "\"workspace\":{\"address\":\"1\",\"id\":1,\"type\":\"normal\",\"name\":\"1\"}",
         "clients restored workspace 1",
     );
     assert!(state_tags(&sess.ctl("omarchy-state"))
@@ -2632,10 +2644,12 @@ fn hypr_ipc_answers_reads_and_rejects_dispatch_while_locked() {
         monitors.contains("\"locked\":true,\"lockPhase\":\"locked\""),
         "locked monitor state: {monitors}"
     );
-    assert!(monitors.contains("\"activeWorkspace\":{\"id\":1,\"name\":\"1\"}"));
+    assert!(monitors.contains(
+        "\"activeWorkspace\":{\"address\":\"1\",\"id\":1,\"type\":\"normal\",\"name\":\"1\"}"
+    ));
     let workspaces = adapter.request("j/workspaces", false);
     assert!(workspaces.starts_with('[') && workspaces.ends_with(']'));
-    assert!(workspaces.contains("{\"id\":1,\"name\":\"1\""));
+    assert!(workspaces.contains("{\"address\":\"1\",\"id\":1,\"type\":\"normal\",\"name\":\"1\""));
     let clients = adapter.request("j/clients", false);
     assert!(clients.starts_with('[') && clients.ends_with(']'));
     assert!(clients.len() <= 64 * 1024);

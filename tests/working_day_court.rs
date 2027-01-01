@@ -10713,7 +10713,7 @@ fn run_shell_working_day(lines: &mut Vec<String>, lines_static: &mut Vec<String>
     wait_hypr_request_contains(
         &hypr_adapter,
         "j/monitors",
-        "\"specialWorkspace\":{\"id\":-1,\"name\":\"special:qconsole\"}",
+        "\"specialWorkspace\":{\"address\":\"special:qconsole\",\"id\":-1,\"type\":\"special\",\"name\":\"special:qconsole\"}",
         "monitor active qconsole",
     );
     let qconsole_pixels = wait_stable_pixels(

@@ -19858,3 +19858,30 @@ no host devices, no Python). Artifacts are fresh under `lab/artifacts/`.
 - **Non-claims.** The ignored integration courts (resolutions, working-day,
   WM court and other explicit lab commands) were not re-executed in this
   final pass; earlier live evidence remains separately scoped.
+
+## D258 — Pinned Hyprland workspace JSON shape parity
+
+- **Reference evidence read (authorized host Docker, no rebuild).** Inspected
+  the live pinned oracle evidence volume `pikes-comparison-reference-evidence`
+  (produced by D257 comparison run): `workspaces-before.json` and
+  `workspaces-after.json` show workspace objects with `address`, `id`, `type`,
+  `name`, `monitor`, `monitorID`, `windows`, `hasfullscreen`, `lastwindow`,
+  `lastwindowtitle`, `ispersistent`, `tiledLayout`; `clients.json` shows
+  nested `workspace: {address,id,type,name}`; `monitors-before.json` shows
+  `activeWorkspace: {address,id,type,name}` and empty
+  `specialWorkspace: {address:"",type:"",name:""}`. The pinned
+  `/usr/sbin/Hyprland` binary's format strings confirm the optional `id`
+  fragment and type strings (`normal`/`special`).
+- **Validation actually run.** `./lab/run fmt-fix` (repo writable) clean;
+  `./lab/run shell -- cargo test --locked --offline --features lab-hooks --bin
+  pikes-compat-hypr` 32/0; `--test hypr_ipc_adapter` 34/0; full
+  `./lab/run test` PASS (artifact `test-1798802206`, 70 s, peak 707,035,136 B,
+  oom_kill 0): 1,028 passed / 0 failed / 61 ignored; `./lab/run budget` PASS
+  (`budget-1798802279`): authority SLOC 52,378/52,400, renderer 2,397/2,400,
+  adapter Rust 13,386/13,450, deployment 72,666/72,800, deployment stripped
+  6,429,112/6,650,000 B.
+- **Non-claims.** The live comparison deployment was not re-run after this
+  change, so no new differential-parity row is claimed; no live special
+  workspace oracle query was performed (recorded as a follow-up); monitor
+  hardware/availableModes and Wayland protocol interface differences remain
+  open.
