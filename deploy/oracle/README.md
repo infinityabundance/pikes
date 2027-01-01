@@ -77,15 +77,42 @@ pinned Arch snapshot and Omarchy databases (SHA-256
 `057b7e6f496c55b436180b5075f91138aad5d46364174a500974e6f85ea393d7`); the
 Dockerfile checks the lock hash and verifies every cached downloaded
 `.pkg.tar.zst` plus the required pinned `omarchy-themes-backgrounds` artifact
-before `pacman -Scc`. Static validation passes; live image rebuild/download
-verification is NOT RUN.
+before `pacman -Scc`. The lock also pins the transient `python` package
+artifact downloaded by the pinned closure and removed before image
+finalisation; `deploy/validate.sh` permits only explicitly named transient
+artifact rows (`python`, `llvm-lit`) absent from the Python-free package lock.
+Package removal now targets each transient name independently so an absent
+package name cannot abort the whole removal transaction. Static validation
+passes.
 
-The image build, Compose execution, QEMU guest boot, Hyprland/Quickshell run
-and VNC viewer are **NOT RUN** here: the bounded lab container intentionally
-has no Docker socket. Unverified specifics: direct 9p chroot boot, QEMU VNC
-with virtio-gpu, Seatd/libinput virtual-keyboard/mouse input path inside the
-guest, live stock lock-screen/PAM authentication and the live
-`omarchy-launch-shell` autostart/fallback path. Only static `sh -n`,
-`deploy/validate.sh` and `git diff --check` were run. No compatibility, visual
-or performance result is claimed here; existing D247–D249 lab evidence remains
-the only executed desktop evidence.
+**Live image build and reference run (2027-01-01, authorized host Docker
+outside the bounded lab container):** `docker compose -f
+deploy/oracle/compose.yaml build` completed the pinned package closure,
+digest verification, Omarchy v4.6.3 commit checkout, PAM/shadow staging and
+guest initramfs build after two latent Dockerfile defects were fixed: the
+artifact lock omitted the transient `python` download, and the initramfs
+builder received `oracle` instead of the image path segment `pikes-oracle`.
+`docker compose ... up -d --no-build` booted unmodified Hyprland 0.57.2
+(package commit `11cbc6c577b84ffb1edf4df3fc5b6128c3ae6947`) on QEMU
+TCG/virtio-gpu/llvmpipe, the unmodified stock `omarchy-launch-shell`
+Quickshell 0.3.2 shell, D-Bus/PipeWire/WirePlumber/portals and stock theme
+assets, and recorded `result=RAN`. Settled reference evidence in the evidence
+volume: layer namespaces
+`omarchy-background,omarchy-bar-mist,omarchy-bar,omarchy-dock,omarchy-notifications`,
+`workspace_count=1`, `client_count=1`, `protocol_count=71`,
+`bind_count=252`, and a clean `frame.png` capture 115,937 B SHA-256
+`7ad20c2cedaa7019405b2cb890bbe9bae8767fe125a1485369408cd992caa585`.
+`activewindow.json` reports the `oracle-foot` window at `[12,38]` with size
+`[1256,670]`, exactly matching the live Pikes session's authoritative
+`12,38,1256,670` tiled geometry and its five stock layer namespaces.
+First-boot TCG config reload can leave a stale stock error overlay; the guest
+script performs a bounded clean `hyprctl reload` loop and records
+`config_errors=${config_errors:-none}` before capture (the settled rerun
+recorded `config_reload_attempts=0 config_errors=none`).
+
+Still NOT RUN / unverified: the comparison and harness images, live
+lock-screen/PAM authentication inside the oracle guest, QEMU VNC interactive
+input, and all differential workload/timing certification rows beyond the
+single reference capture above. The bounded lab container itself still has no
+Docker socket; these live runs depend on the explicitly authorized host
+Docker phase.

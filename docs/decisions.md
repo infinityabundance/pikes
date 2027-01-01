@@ -20894,3 +20894,56 @@ Omarchy edit, no diagnose schema change (`field_count=76`), no minification.
 - **Reverse if:** progress below the stall bound starts fencing workers, a
   stalled worker survives its timeout, or recovery alters the restored frame
   or connection identity.
+
+## D257 — oracle reference deployment build fixes and first clean reference capture
+
+- **Decision.** Keep artifact digest pinning strict while allowing explicitly
+  named transient packages: the reference/oracle closure downloads `python` and
+  removes it before image finalisation, so `package-artifacts.lock` pins it
+  (name/version/filename/SHA-256/repo) while `packages.lock` stays Python-free;
+  `deploy/validate.sh` permits artifact rows absent from the package lock only
+  for the fixed transient set (`python`, `llvm-lit`). Remove transient packages
+  one target at a time so an absent package name cannot abort the transaction.
+  Pass the image path segment (`pikes-oracle`) to the initramfs builder so the
+  generated guest init executes the existing `/opt/pikes-oracle/guest-boot.sh`.
+  Require both `omarchy-background` and `omarchy-bar` layers for oracle shell
+  readiness, settle before capturing, record clients/activewindow/workspaces/
+  layers/binds/wayland protocols, and perform a bounded clean `hyprctl reload`
+  if a TCG first-boot config timeout leaves the stock error overlay.
+- **Alternatives.** Adding Python to `packages.lock` (rejected: deployment
+  contract forbids Python in package locks); dropping transient digest
+  verification (rejected: every downloaded artifact must be digest-pinned);
+  disabling the stock error overlay with `seterror disable` (rejected: hides a
+  real configuration error instead of re-running the unmodified config); keeping
+  the old `oracle` initramfs deployment argument (broken in the guest).
+- **Acceptance.** Oracle image build PASSED against the pinned network
+  repositories; live Compose boot emitted `result=RAN` with unmodified
+  Hyprland 0.57.2; settled evidence recorded five stock layer namespaces,
+  `workspace_count=1`, `client_count=1`, `protocol_count=71`,
+  `bind_count=252`, `config_reload_attempts=0 config_errors=none`, clean frame
+  115,937 B SHA-256 `7ad20c2c…`; `activewindow` `[12,38] [1256,670]` matched
+  Pikes' live tiled geometry exactly; static `deploy/validate.sh` PASS=151.
+- **Reverse if:** any artifact download becomes unpinned, reference/oracle
+  package locks contain Python, oracle readiness passes without the stock
+  background/bar layers, or a first-boot config error is silently hidden.
+
+## D257 — expanded software-renderer QML fallbacks
+
+- **Decision.** Keep the deployment-only `software-renderer-effects.patch`
+  identical in Pikes and comparison candidate, adding
+  `Quickshell.env("QT_QUICK_BACKEND") === "software"` fallbacks for Toast
+  thumbnails/icons, symbolic tray icons, BackgroundIntro theme transitions,
+  LockView wallpaper effect, Bar poof cloud and Avatar image; every GPU path
+  remains unchanged and the oracle stays unmodified. The patch also adds the
+  missing `import Quickshell` in LockView where the conditional uses it.
+- **Alternatives.** Patching Quickshell itself (rejected: deployment shim out
+  of the oracle and outside upstream); approximating colorized/blurred effects
+  with new dependencies (rejected: no new packages and software backend has no
+  shader pipeline); disabling notification/tray rendering (rejected: blank UI).
+- **Acceptance.** Both patch files are byte-identical, apply cleanly to the
+  pinned fixture with `git apply --check`, and `qmlformat` parses all changed
+  files; static `deploy/validate.sh` PASS=151. Live visual verification of the
+  expanded patch is still NOT RUN.
+- **Reverse if:** any fallback alters GPU behaviour, any patch copy diverges,
+  or a fallback hides content instead of providing an approximate software
+  rendering.

@@ -19724,3 +19724,50 @@ no host devices, no Python). Artifacts are fresh under `lab/artifacts/`.
   heartbeat inside one synchronous composition); the deployment 8 s worker
   stall qualification and normal 500 ms default are unchanged; this court is
   headless software-REPLACEMENT only (no GL/DMA-BUF/DRM).
+
+## D257 — pinned Hyprland oracle built, booted and captured
+
+- **What changed.** `deploy/oracle/package-artifacts.lock` and
+  `deploy/comparison/reference-artifacts.lock` pin transient
+  `python 3.14.10-1` (`python-3.14.10-1-x86_64.pkg.tar.zst`,
+  SHA-256 `1e40927a…ff6ec2a6`, `extra`, locked file SHA-256
+  `057b7e6f496c55b436180b5075f91138aad5d46364174a500974e6f85ea393d7`); oracle
+  and reference Dockerfile ARGs/deployment locks/READMEs updated;
+  `deploy/validate.sh` permits only the fixed transient artifact set (`python`,
+  `llvm-lit`) outside the package lock. Transient removal loops target each
+  package independently in oracle/reference/harness Dockerfiles. Oracle
+  Dockerfile passes `pikes-oracle` to `build-initramfs.sh`. Oracle guest boot
+  requires `omarchy-background` + `omarchy-bar`, settles, captures
+  layers/monitors/workspaces/clients/activewindow/binds/wayland protocols/
+  frame, and records `config_errors` after a bounded clean reload loop.
+- **Validation actually run (authorized host Docker phase).**
+  `docker compose -f deploy/oracle/compose.yaml build` failed first on
+  unpinned transient `python`, then on `build-initramfs(oracle): FAIL: missing
+  guest boot script /opt/oracle/guest-boot.sh`; after the fixes it built the
+  pinned image `pikes-oracle-omarchy:4.6.3-hyprland0.57.2-arch2026-12-20-d250`.
+  Live `up -d --no-build` booted QEMU TCG/virtio-gpu/llvmpipe and logged
+  Hyprland 0.57.2 (commit `11cbc6c577b84ffb1edf4df3fc5b6128c3ae6947`),
+  Quickshell 0.3.2, Omarchy v4.6.3, D-Bus/PipeWire/WirePlumber/portals,
+  stock assets, stock launcher path and `result=RAN`. Clean settled run
+  evidence (`pikes-oracle-evidence`): `layer_namespaces=omarchy-background,omarchy-bar-mist,omarchy-bar,omarchy-dock,omarchy-notifications`,
+  `workspace_count=1 client_count=1 protocol_count=71 bind_count=252`,
+  `config_reload_attempts=0 config_errors=none`, `frame.png` 115,937 B
+  SHA-256 `7ad20c2cedaa7019405b2cb890bbe9bae8767fe125a1485369408cd992caa585`,
+  `activewindow.json` `[12,38]` size `[1256,670]`. Live Pikes desktop evidence
+  matched five stock layer namespaces and authoritative window geometry
+  `12,38,1256,670`. `./lab/run shell -- sh /pikes/deploy/validate.sh`
+  PASS=151 FAIL=0; `sh -n deploy/oracle/scripts/guest-boot.sh` PASS.
+- **Non-claims.** No comparison/harness image or live differential workload
+  run; no differential parity claim beyond the single settled reference
+  observation; oracle lock-screen/PAM and VNC interactive input inside the
+  guest are not claimed.
+
+## D257 — expanded software-renderer QML fallback patch
+
+- **What changed.** Both deployment patch copies now cover Toast, symbolic
+  Tray icons, BackgroundIntro theme transitions, LockView wallpaper blur/
+  contrast, Bar poof cloud and Avatar picture with software-only conditionals;
+  LockView gained the required `import Quickshell`. Patch file SHA-256
+  `f0e715d2…`; `git apply --check -p1` PASS against a pinned fixture shell
+  copy; `qmlformat` parsed all eight changed files; `deploy/validate.sh`
+  PASS=151. Expanded patch not live-visual-verified.

@@ -448,10 +448,11 @@ main_shell_pid >/dev/null 2>&1 || fail_guest "omarchy_launch_shell_failed"
 
 i=0
 shell_ready=no
-while [ "$i" -lt 600 ]; do
+while [ "$i" -lt 900 ]; do
     main_shell_pid >/dev/null 2>&1 || break
-    if as_desktop /usr/bin/hyprctl -j layers 2>/dev/null \
-            | grep -Eq '"namespace"[[:space:]]*:[[:space:]]*"omarchy-bar"'; then
+    layers_now="$(as_desktop /usr/bin/hyprctl -j layers 2>/dev/null || true)"
+    if printf '%s' "$layers_now" | grep -Eq '"namespace"[[:space:]]*:[[:space:]]*"omarchy-bar"' \
+            && printf '%s' "$layers_now" | grep -Eq '"namespace"[[:space:]]*:[[:space:]]*"omarchy-background"'; then
         shell_ready=yes
         break
     fi
@@ -464,19 +465,20 @@ main_shell_pid >/dev/null 2>&1 && shell_alive=yes
 ev "shell_pid=${shell_pid:-none} alive=$shell_alive wait_quarters=$i"
 [ "$shell_alive" = yes ] || fail_guest "shell_not_running"
 [ "$shell_ready" = yes ] || fail_guest "shell_layers_not_ready"
-as_desktop /usr/bin/hyprctl -j layers > "$EVIDENCE/layers.json" 2>"$EVIDENCE/layers.err" || true
-as_desktop /usr/bin/hyprctl -j monitors > "$EVIDENCE/monitors.json" 2>/dev/null || true
-as_desktop /usr/bin/hyprctl -j workspaces > "$EVIDENCE/workspaces.json" 2>/dev/null || true
-ev "layer_namespaces=$(grep -oE '"namespace"[[:space:]]*:[[:space:]]*"[^"]*"' "$EVIDENCE/layers.json" 2>/dev/null | sed 's/.*"\([^"]*\)"$/\1/' | tr '\n' ',' | sed 's/,$//')"
-ev "hyprctl_layers=$([ -s "$EVIDENCE/layers.json" ] && echo ok || echo unavailable)"
 
-if [ -n "${WAYLAND_DISPLAY:-}" ] && command -v grim >/dev/null 2>&1; then
-    if as_desktop /usr/bin/grim "$EVIDENCE/frame.png" > "$EVIDENCE/grim.log" 2>&1; then
-        ev "frame_capture=ok bytes=$(stat -c %s "$EVIDENCE/frame.png" 2>/dev/null || echo 0) sha256=$(sha256sum "$EVIDENCE/frame.png" 2>/dev/null | awk '{print $1}')"
-    else
-        ev "frame_capture=failed reason=$(head -n1 "$EVIDENCE/grim.log" 2>/dev/null | tr '\n' ' ' | head -c 160)"
-    fi
-fi
+# Under TCG emulation the first Lua config load can exceed Hyprland's
+# config-reload budget and leave the stock error overlay up even though the
+# configuration is valid. Perform a bounded clean reload and record the
+# resulting stock configerrors state before capturing the reference desktop.
+reload_attempts=0
+config_errors="$(as_desktop /usr/bin/hyprctl configerrors 2>/dev/null | tr -d '\n' || true)"
+while [ -n "$config_errors" ] && [ "$reload_attempts" -lt 3 ]; do
+    reload_attempts=$((reload_attempts + 1))
+    as_desktop /usr/bin/hyprctl reload >/dev/null 2>&1 || true
+    sleep 4
+    config_errors="$(as_desktop /usr/bin/hyprctl configerrors 2>/dev/null | tr -d '\n' || true)"
+done
+ev "config_reload_attempts=$reload_attempts config_errors=${config_errors:-none}"
 
 if command -v foot >/dev/null 2>&1; then
     as_desktop /usr/bin/foot --app-id=oracle-foot --title=oracle-foot \
@@ -491,6 +493,28 @@ if command -v foot >/dev/null 2>&1; then
         i=$((i + 1))
     done
     ev "foot_pid=$foot_pid mapped=$mapped"
+fi
+
+# Let stock startup notifications, wallpaper decode and shell plugins settle
+# before capturing the complete reference desktop state.
+sleep 5
+as_desktop /usr/bin/hyprctl -j layers > "$EVIDENCE/layers.json" 2>"$EVIDENCE/layers.err" || true
+as_desktop /usr/bin/hyprctl -j monitors > "$EVIDENCE/monitors.json" 2>/dev/null || true
+as_desktop /usr/bin/hyprctl -j workspaces > "$EVIDENCE/workspaces.json" 2>/dev/null || true
+as_desktop /usr/bin/hyprctl -j clients > "$EVIDENCE/clients.json" 2>/dev/null || true
+as_desktop /usr/bin/hyprctl -j activewindow > "$EVIDENCE/activewindow.json" 2>/dev/null || true
+as_desktop /usr/bin/hyprctl binds > "$EVIDENCE/binds.txt" 2>/dev/null || true
+as_desktop /usr/sbin/wayland-info > "$EVIDENCE/protocols.txt" 2>/dev/null || true
+ev "layer_namespaces=$(grep -oE '"namespace"[[:space:]]*:[[:space:]]*"[^"]*"' "$EVIDENCE/layers.json" 2>/dev/null | sed 's/.*"\([^"]*\)"$/\1/' | tr '\n' ',' | sed 's/,$//')"
+ev "hyprctl_layers=$([ -s "$EVIDENCE/layers.json" ] && echo ok || echo unavailable)"
+ev "workspace_count=$(as_desktop /usr/sbin/jq -r 'length' "$EVIDENCE/workspaces.json" 2>/dev/null || echo unavailable) client_count=$(as_desktop /usr/sbin/jq -r 'length' "$EVIDENCE/clients.json" 2>/dev/null || echo unavailable) protocol_count=$(grep -c '^interface:' "$EVIDENCE/protocols.txt" 2>/dev/null || echo 0) bind_count=$(grep -c '^bind' "$EVIDENCE/binds.txt" 2>/dev/null || echo 0)"
+
+if [ -n "${WAYLAND_DISPLAY:-}" ] && command -v grim >/dev/null 2>&1; then
+    if as_desktop /usr/bin/grim "$EVIDENCE/frame.png" > "$EVIDENCE/grim.log" 2>&1; then
+        ev "frame_capture=ok bytes=$(stat -c %s "$EVIDENCE/frame.png" 2>/dev/null || echo 0) sha256=$(sha256sum "$EVIDENCE/frame.png" 2>/dev/null | awk '{print $1}')"
+    else
+        ev "frame_capture=failed reason=$(head -n1 "$EVIDENCE/grim.log" 2>/dev/null | tr '\n' ' ' | head -c 160)"
+    fi
 fi
 ev "result=RAN"
 ev "backend=qemu-tcg-virtio-gpu-llvmpipe-oracle"

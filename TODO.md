@@ -3893,6 +3893,16 @@ claim without evidence. Keep classifications honest and the authority razor-thin
   background intros/theme transitions, bar glass); add conditional fallback
   where needed and improve fallback fidelity (masked/rounded previews, non-wipe
   reveal) while keeping the upstream oracle unmodified.
+  **D257 partial:** both `deploy/pikes/patches/software-renderer-effects.patch`
+  and `deploy/comparison/patches/software-renderer-effects.patch` are identical
+  and now cover Toast thumbnails/icons, symbolic tray icons, BackgroundIntro
+  theme transitions (opacity crossfade instead of cut mask), LockView
+  wallpaper blur/contrast wash, Bar poof cloud and Avatar image, in addition
+  to ImagePicker/Background; all use `QT_QUICK_BACKEND === "software"`
+  conditionals and keep GPU paths unchanged. Patch applies cleanly to the
+  pinned fixture with `git apply --check`; `qmlformat` parsed all eight changed
+  files; static `deploy/validate.sh` PASS=151; live rebuilt-image visual
+  verification of this expanded patch is NOT RUN (oracle stays unmodified).
 - [ ] **Pause packaging expansion once the above image fixes are done.** The
   next value is desktop behaviour, not more package scaffolding.
 
@@ -3958,13 +3968,20 @@ claim without evidence. Keep classifications honest and the authority razor-thin
   artifact to be cached and verified before `pacman -Scc`; installed
   name/version checks remain. `deployment.lock` records all artifact-lock
   filenames and SHA-256 values. `deploy/validate.sh` statically verifies lock
+  `deploy/validate.sh` statically verifies lock
   existence/hashes, package-lock coverage with 64-hex digests/filenames,
   Pikes/candidate identity and Dockerfile post-install verification/omarchy
   requirement order: PASS=139 FAIL=0 in the bounded lab; cache-verification
   shell logic also passed offline synthetic matched/unpinned/tampered-digest/
   missing-omarchy checks. Live Pikes image rebuild with real network package
-  download/digest verification PASSED (see the live result above); comparison/
-  oracle/harness image rebuilds with the same checks remain NOT RUN.
+  download/digest verification PASSED (see the live result above); **live
+  oracle image rebuild with the same digest verification PASSED (2027-01-01)
+  after pinning the transient `python` artifact the reference closure downloads
+  and removes before finalisation (`deploy/validate.sh` allows only explicitly
+  named transient artifact rows absent from the Python-free package lock);**
+  comparison/harness image rebuilds remain NOT RUN. Also fixed the oracle
+  image's `build-initramfs.sh` deployment argument so the generated init executes
+  the existing `/opt/pikes-oracle/guest-boot.sh`.
 - [ ] **Execute the pinned Hyprland differential oracle and first full desktop
   workflow.** Run real stock Omarchy under pinned Hyprland, capture reference
   behaviour, then reproduce the same workflow under Pikes. Add rows for 800×600
@@ -3973,6 +3990,29 @@ claim without evidence. Keep classifications honest and the authority razor-thin
   comparison table (27 matches / 56 differences / 5 unknown as recorded).
   Prioritize protocols Omarchy actually needs. No differential parity claims
   until measured.
+  **D257 partial (pinned oracle built and first reference desktop captured
+  2027-01-01):** `deploy/oracle/compose.yaml` image built successfully after
+  fixing `deploy/oracle` defects (transient `python` artifact pinned in
+  `package-artifacts.lock`/reference lock, per-package removal loop, and
+  `build-initramfs.sh pikes-oracle` so the guest init chroots to the existing
+  `/opt/pikes-oracle/guest-boot.sh`). Live oracle booted unmodified Hyprland
+  0.57.2 (`11cbc6c577b84ffb1edf4df3fc5b6128c3ae6947`), unmodified stock
+  `omarchy-launch-shell` Quickshell 0.3.2, D-Bus/PipeWire/WirePlumber/portals
+  and stock Tokyo Night assets, `result=RAN`. Clean settled reference evidence:
+  layer namespaces `omarchy-background,omarchy-bar-mist,omarchy-bar,omarchy-dock,omarchy-notifications`,
+  `workspace_count=1`, `client_count=1`, `protocol_count=71`, `bind_count=252`,
+  `frame.png` 115,937 B SHA-256
+  `7ad20c2cedaa7019405b2cb890bbe9bae8767fe125a1485369408cd992caa585`,
+  `activewindow.json` window `[12,38]` size `[1256,670]`. The live Pikes
+  desktop matched the same five stock layer namespaces and authoritative tiled
+  window geometry `12,38,1256,670`. Oracle guest readiness now waits for both
+  `omarchy-background` and `omarchy-bar`, records clients/activewindow/binds/
+  protocols/workspaces after a settle delay, and performs a bounded clean
+  reload if a TCG first-boot config timeout leaves the stock error overlay
+  (`config_reload_attempts=0 config_errors=none` on the settled run). Still
+  open: comparison/harness image builds and live comparison run, the named
+  workflow rows, Pikes protocol inventory vs 71 reference interfaces, and
+  differential parity claims (none claimed).
 - [ ] **Fair timing comparison in the same emulator.** Time menu open, workspace
   switch and wallpaper change on Hyprland and Pikes under identical emulated
   hardware, reporting medians and tail observations honestly (emulator/TCG
