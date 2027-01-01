@@ -648,6 +648,14 @@ fn hypr_ipc_serves_state_dispatch_events_and_refusals() {
     assert_eq!(file_mode(&adapter.socket_dir), 0o700);
     assert_eq!(file_mode(&adapter.request_socket), 0o600);
     assert_eq!(file_mode(&adapter.event_socket), 0o600);
+    let lock_path = adapter.socket_dir.join("hyprland.lock");
+    assert_eq!(file_mode(&lock_path), 0o600);
+    let lock_pid: u32 = fs::read_to_string(&lock_path)
+        .expect("read hyprland.lock")
+        .trim()
+        .parse()
+        .expect("numeric hyprland.lock pid");
+    assert_eq!(lock_pid, sess.pid, "hyprland.lock reports authority pid");
 
     // Quickshell writes raw bytes without newline or write shutdown; both that
     // and a half-closed request client must receive one complete response.

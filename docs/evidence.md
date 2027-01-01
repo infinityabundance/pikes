@@ -19921,3 +19921,23 @@ no host devices, no Python). Artifacts are fresh under `lab/artifacts/`.
   dispatch, `layout`, `window.swap`, `cycle_next`, `bring_to_top`, `drag`,
   field-less mouse `resize()`, `group.*`, `global`, relative workspace/monitor
   focus, group move fields, `o.workspaces.move_*`, and `binds` (Q19).
+
+## D260 — Adapter instance lock file and expanded differential comparison rows
+
+- **Implementation and validation actually run.** Added `write_instance_lock`
+  in `src/bin/pikes-compat-hypr.rs` (0600 `hyprland.lock` containing
+  `<authority pid>\n`) and asserted mode/numeric PID in
+  `tests/hypr_ipc_adapter.rs` (`hypr_ipc_serves_state_dispatch_events_and_refusals`
+  PASS; full `hypr_ipc_adapter` 34/0). Extended
+  `deploy/comparison/scripts/workload.sh` and `compare-evidence.sh`; `sh -n`
+  clean for both in the bounded lab; synthetic observation fixture through
+  `compare-evidence.sh` produced `rows=19 match=16 diff=3 unknown=0`,
+  `timing key=workspace_switch_dispatch_ms ... note=single-emulated-tcg-observation-not-certification`,
+  `comparison_complete=yes`. `deploy/validate.sh` PASS=151. Budget PASS:
+  authority 52,378/52,400, adapter Rust 13,442/13,450, deployment
+  72,722/72,800, stripped deployment 6,432,256/6,650,000 B.
+- **Non-claims.** Comparison images were not rebuilt and the live QEMU TCG
+  comparison was not re-run in this increment; the new row values
+  (protocol/binds counts, 800×600 geometry, `hl.env` across reload, workspace
+  switch timing) are NOT YET captured against the pinned Hyprland reference.
+  `monitoradded*`/`monitorremoved*` event emission remains unimplemented.

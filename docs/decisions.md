@@ -21095,3 +21095,30 @@ Omarchy edit, no diagnose schema change (`field_count=76`), no minification.
 - **Reverse if:** a later pinned fixture revision adds or removes consumer
   call sites (the census gate must then be reconciled, not bypassed), or any
   new legacy alias mapping misinterprets Hyprland selector semantics.
+
+## D260 — Adapter instance lock file and expanded differential comparison rows
+
+- **Decision.** The external Hyprland compatibility adapter writes the pinned
+  Hyprland instance file `$XDG_RUNTIME_DIR/hypr/<signature>/hyprland.lock`
+  (mode 0600, first line = authority PID) after creating its private runtime
+  directory, so stock `omarchy-restart-hyprctl` replaced-binary checks and
+  `omarchy-hw-software-rendering` discovery read a truthful authority PID
+  instead of a missing file. Extend the independent comparison workload and
+  harness with rows for workspace count before/after, client count, layer
+  namespaces, offered Wayland protocol count/set fingerprint, `binds` count,
+  800×600 floating geometry, `hl.env` value before/after reload, and a single
+  emulated workspace-switch dispatch timing observation (explicitly labelled
+  as one TCG observation, not performance certification).
+- **Alternatives.** Writing a fake compositor PID or leaving the file absent
+  (rejected: stock scripts inspect `/proc/<pid>`); claiming timing parity from
+  one TCG sample (rejected: report keeps `performance_claim=NO` and labels the
+  timing line); excluding protocol/binds counts from the report to keep
+  `diff=0` (rejected: the harness must expose honest differences).
+- **Acceptance.** `hypr_ipc_adapter` 34/0 (lock file mode/PID asserted);
+  `sh -n` clean for both comparison scripts; synthetic harness self-test 19
+  rows (`match=16 diff=3 unknown=0`, `comparison_complete=yes`);
+  `deploy/validate.sh` PASS=151; architecture budget PASS (authority
+  52,378/52,400, adapter 13,442/13,450, deployment 72,722/72,800). Live
+  comparison image rebuild/run is NOT claimed here.
+- **Reverse if:** a pinned stock script expects a different lock-file format,
+  or the new workload steps make the bounded TCG workload exceed its timeout.

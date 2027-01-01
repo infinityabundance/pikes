@@ -264,6 +264,16 @@ fn ensure_private_dir(path: &Path) -> Result<(), &'static str> {
     }
 }
 
+fn write_instance_lock(dir: &Path, pid: u32) -> Result<(), &'static str> {
+    if pid == 0 {
+        return Err("invalid_authority_pid");
+    }
+    let path = dir.join("hyprland.lock");
+    fs::write(&path, format!("{pid}\n")).map_err(|_| "instance_lock_write_failed")?;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o600))
+        .map_err(|_| "instance_lock_permissions_failed")
+}
+
 fn setup_socket_dir(signature: &str) -> Result<PathBuf, &'static str> {
     let xdg = env::var_os("XDG_RUNTIME_DIR")
         .map(PathBuf::from)
@@ -2033,6 +2043,10 @@ fn run_main() -> i32 {
             return 1;
         }
     };
+    if let Err(code) = write_instance_lock(&socket_dir, snapshot.pid) {
+        logger.log(&format!("event instance_lock_error code={code}"));
+        return 1;
+    }
     let request_listener =
         match bind_listener(&socket_dir.join(".socket.sock"), REQUEST_LISTEN_BACKLOG) {
             Ok(listener) => listener,

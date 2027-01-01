@@ -3662,6 +3662,15 @@ claim without evidence. Keep classifications honest and the authority razor-thin
 - [ ] **Workspace count.** Pikes reports 10 where pinned Hyprland reports 2 in
   the stock session; reconcile with pinned Hyprland semantics and add a
   comparison row.
+  **D260:** `deploy/comparison/scripts/workload.sh` now records
+  `workspace_count_before`/`workspace_count_after` from `j/workspaces`
+  (active+occupied), plus differential rows for `client_count`,
+  `layer_namespaces`, `protocol_count`/`protocol_interfaces_sha256`,
+  `binds_count`, `floating_800x600_size`, `env_before_reload`/`env_after_reload`
+  and an honest single-observation `workspace_switch_dispatch_ms` timing line;
+  `compare-evidence.sh` compares them (synthetic harness self-test 19 rows
+  PASS). Live comparison deployment was not re-run after these rows were added,
+  so their observed values are NOT YET captured.
   **D257 partial status:** `ed60f84` changed `lab/compat_court.sh` to measure
   Pikes' active+occupied workspace count like `hyprctl -j workspaces`
   (`workspace_capacity` records the status shortcut capacity 10 separately);
@@ -4137,11 +4146,12 @@ claim without evidence. Keep classifications honest and the authority razor-thin
   and must not be claimed from the software/nested lab.
 - [ ] **Event-socket and runtime-file companion contracts (D259 research):**
   stock `omarchy-hyprland-monitor-watch` subscribes to `monitoradded*`/
-  `monitorremoved*` events which Pikes does not emit yet; stock
-  `omarchy-restart-hyprctl` and `omarchy-hw-software-rendering` read
-  `$XDG_RUNTIME_DIR/hypr/<sig>/hyprland.lock`, which the adapter does not
-  create. Establish truthful event emission and runtime-file contracts (or
-  document supported alternatives) and add them to the differential rows.
+  `monitorremoved*` events which Pikes does not emit yet; establish truthful
+  event emission (or document supported alternatives) and add it to the
+  differential rows. **D260:** the adapter now writes the private
+  `$XDG_RUNTIME_DIR/hypr/<sig>/hyprland.lock` with the authority PID (0600)
+  on startup; tested in `hypr_ipc_adapter`. `monitoradded*`/`monitorremoved*`
+  event emission remains open.
 - [ ] **Workspace JSON special-id parity (D258 remaining):** verify on a live
   oracle special workspace whether Hyprland reports `id: -99` in
   `j/workspaces`/clients and decide whether Pikes should adopt `-99` (all
