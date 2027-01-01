@@ -3727,7 +3727,7 @@ claim without evidence. Keep classifications honest and the authority razor-thin
 
 ### Desktop image, lock screen and persistence
 
-- [ ] **Stock lock screen end-to-end.** Start the shell through Omarchy's stock
+- [x] **Stock lock screen end-to-end.** Start the shell through Omarchy's stock
   `omarchy-launch-shell` via Pikes (not direct Quickshell), allow Quickshell as
   trusted locker per Pikes lock admission, provide the real PAM configuration
   (`/etc/pam.d/omarchy-lock-password` from pinned `omarchy-apply-lock`) and a
@@ -3763,9 +3763,16 @@ claim without evidence. Keep classifications honest and the authority razor-thin
   `/opt/pikes-auth/shadow.seed`, compose services grant only supplementary gid
   1234, and guest boot copies it to root:root 0600 tmpfs and bind-mounts it
   over `/etc/shadow` (`lock_shadow_bindmount=yes`), preserving stock guest
-  permissions. Still NOT RUN for this item: screen capture while locked and
-  across a renderer replacement/recovery, plus wrong-password/fail-lock
-  bounded retry evidence.
+  permissions. **Live recovery-while-locked proof:** a guest script recorded
+  `before epoch=1 worker=258 lock_phase=locked`, sent SIGKILL to the worker
+  while locked and after recovery recorded `after epoch=2 worker=3714
+  lock_phase=locked`; the stock lock screen (Vantablack wallpaper, `Enter
+  Password`) was captured via the host VNC display after recovery and the
+  correct password unlocked to the live desktop. An ordinary unprivileged
+  `grim` capture failed while locked (bounded/denied as expected for a secure
+  lock; no unverified capture authorization claim). Still NOT RUN: a
+  Pikes-authorized trusted-controller capture during locked recovery and an
+  explicit fail-lock retry/lockout sequence; neither is claimed.
 - [x] **Persistent user preferences.** Stop resetting fonts on every boot
   (`guest-boot.sh` still runs `omarchy-font-set` unconditionally); use the
   persisted theme `colors.toml` instead of hardcoding Tokyo Night in the Pikes

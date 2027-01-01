@@ -19576,9 +19576,19 @@ no host devices, no Python). Artifacts are fresh under `lab/artifacts/`.
   -> `1000 1234`; `ls -ln /opt/pikes-auth/shadow.seed` -> `0 1234 640`.
   `SUPER+CTRL+L` -> stock lock screen; typed password `pikes` + Enter ->
   unlocked to the live desktop (`desktop-unlock4` screenshot observed).
-- **Non-claims / remaining.** Capture while locked and across renderer
-  replacement/recovery, wrong-password/lockout retry bounds, comparison/
-  oracle live rebuilds and differential parity remain NOT RUN.
+- **Non-claims / remaining.** Comparison/oracle live rebuilds and differential
+  parity remain NOT RUN. Wrong-password/lockout retry bounds and a
+  Pikes-authorized trusted-controller capture during locked recovery were NOT
+  run.
+- **Recovery while locked (live).** A guest script waited for lock, read
+  `before epoch=1 worker=258 lock_phase=locked`, sent SIGKILL to the worker,
+  waited for recovery and recorded `after epoch=2 worker=3714
+  lock_phase=locked`.
+  The stock lock screen remained locked with `Enter Password`; the host VNC
+  screenshot after recovery showed the Vantablack lock wallpaper and prompt;
+  typing the real password and Enter unlocked to the live desktop. Ordinary
+  `grim` capture in the same script produced no file while locked (secure
+  denial; no trusted-controller capture was run).
 - **Live menu persistence cycle added.** On the unlocked desktop via the
   actual stock menu: Appearance -> Theme preview grid -> `Vantablack` applied
   (Right/Enter); Appearance -> Font listed `Adwaita Mono`, `DejaVu Sans Mono`,
