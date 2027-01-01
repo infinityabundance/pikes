@@ -3710,13 +3710,17 @@ claim without evidence. Keep classifications honest and the authority razor-thin
   `input:kb_layout` and `input:kb_variant`, both implemented (Q23/Q24);
   unknown input option names remain rejected. **D259 exhaustive dynamic census
   and dispatch closure:** the independent inventory now has **107 consumer
-  contracts** (`Q01`..`Q107`): **59 Implemented / 13 Partial / 35 Missing**
-  (3 also Environment blocked), 0 Verified parity. Newly enumerated from the
-  concrete dynamic/fallback call sites: legacy `focuswindow`, `resizewindowpixel`,
-  `movewindowpixel`, `togglefloating`, `resizeactive`, `moveactive`,
-  `centerwindow`, `pin`, `alterzorder`, `tagwindow`, `exec`, `sendshortcut`,
-  `workspace`, `hl.dsp.send_key_state/dpms/cursor.move/hl.device`, plain
-  `--batch` dispatch and batch queries, stateful rule `eval`, multiline Lua
+  contracts** (`Q01`..`Q107`): **61 Implemented / 13 Partial / 33 Missing**
+  (3 also Environment blocked), 0 Verified parity. D269 implemented pinned
+  `hl.dsp.layout("togglesplit")` (Q87) and
+  `hl.dsp.window.swap({ direction = "l|r|u|d" })` (Q88) via bounded
+  `omarchy-toggle-split`/`omarchy-swap-direction` control commands reusing
+  existing `WmCommand::ToggleSplit`/`WmCommand::SwapDirection`. Newly
+  enumerated from the concrete dynamic/fallback call sites: legacy
+  `focuswindow`, `resizewindowpixel`, `movewindowpixel`, `togglefloating`,
+  `resizeactive`, `moveactive`, `centerwindow`, `pin`, `alterzorder`,
+  `tagwindow`, `exec`, `sendshortcut`, `workspace`,
+  `hl.dsp.send_key_state/dpms/cursor.move/hl.device`, plain `--batch` dispatch and batch queries, stateful rule `eval`, multiline Lua
   function dispatch, and the pinned Lua bind expressions absent from the menu
   replay path (`window.close()`, `layout`, `window.swap`, `cycle_next`,
   `bring_to_top`, `drag`, field-less `resize()`, `group.*`, `global`,
@@ -3736,7 +3740,7 @@ claim without evidence. Keep classifications honest and the authority razor-thin
   `rows=107 citations=188 content_matches=107 citation_matches=188
   evidence_symbols=46 dynamic_lines=65 companion_lines=21 uncovered_dynamic=0
   uncovered_companion=0 pinned_quickshell=0.3.2 verdict=PASS`. Q19 `binds`
-  and the 42 Missing / 13 Partial contracts remain open.
+  and the 33 Missing / 13 Partial contracts remain open.
 - [ ] **Full-resolution real applications and capture.** Prove at 1440p, 4K and
   5K with real full-screen GTK, Qt, Chromium, wallpaper layer surfaces and
   multiple tiled/overlapping windows, plus capture, resizing, renderer recovery

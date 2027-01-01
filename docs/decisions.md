@@ -21294,3 +21294,33 @@ Omarchy edit, no diagnose schema change (`field_count=76`), no minification.
   13,445/13,450.
 - **Reverse if:** any control command accepts/rejects different argument counts,
   returns a different reply string, or changes validation/guard ordering.
+
+## D269 — `hl.dsp.layout("togglesplit")` and `hl.dsp.window.swap` IPC closure
+
+- **Decision.** Expose two pinned tiling dispatch expressions through existing
+  authority primitives: new bounded control commands
+  `omarchy-toggle-split` and `omarchy-swap-direction <left|right|up|down>`
+  reusing `WmCommand::ToggleSplit` and
+  `WmCommand::SwapDirection { window: None, direction }`; adapter mapping
+  `hl.dsp.layout("togglesplit")` (only that exact action) and
+  `hl.dsp.window.swap({ direction = "l|r|u|d" })` (only the single direction
+  field). `fields_ok` became `require_fields` returning
+  `Result<(), &'static str>` at unchanged `ERR_UNSUPPORTED` call sites;
+  `short_direction` and `single_string_action` deduplicate direction and
+  one-string-argument parsing across focus/toggle_special/layout. `Q87` and
+  `Q88` reclassified Missing → Implemented with unchanged provenance.
+- **Alternatives.** Mapping layout actions beyond `togglesplit` (rejected: no
+  pinned consumer and no verified Hyprland semantics for the rest); accepting
+  window-qualified swap fields (rejected: pinned bind only swaps the focused
+  window and a window-targeted form would be unverified behaviour).
+- **Acceptance.** `pikes-compat-hypr` 32/0 and `hypr_ipc_adapter` 34/0 (mapping
+  and rejection cases, including single quotes, extra/duplicate/object forms);
+  `wm` 31/0 with a new two-window test proving toggle-split geometry/pixels,
+  all four swap directions' tree order, layout, focus and pixels, and exact
+  usage/invalid-direction replies; `ipc_consumer_audit.sh` PASS
+  `rows=107 citations=188 ... verdict=PASS`; full `./lab/run test`
+  1,029/0/61 (67 s); budget PASS: authority 52,249/52,400, adapter Rust
+  13,447/13,450, deployment 72,598/72,800.
+- **Reverse if:** live differential shows Hyprland's `layout togglesplit` or
+  `swapwindow` semantics differ from the tested Pikes tree model; adapter
+  budget growth requires measured consolidation before further mappings.

@@ -5855,6 +5855,207 @@ fn wm_groups_configured_bindings_pixels_focus_recovery_and_lock() {
     assert_eq!(sess.status()["wm_focus"], key_b);
 }
 
+#[test]
+fn wm_control_toggle_split_and_swap_direction_layout_order_and_focus() {
+    let sess = SessionProc::launch_wm(1000, 3000, None);
+    sess.wait_epoch_running(1, T);
+    let mut a = WmFixtureClient::connect(&sess.socket_path, true).expect("connect a");
+    a.commit_solid(COL_A, 320, 240, T).expect("a commit");
+    let mut b = WmFixtureClient::connect(&sess.socket_path, true).expect("connect b");
+    b.commit_solid(COL_B, 320, 240, T).expect("b commit");
+    let (_, layout) = wait_layout(
+        &sess,
+        |l| {
+            l.len() == 2
+                && l.iter()
+                    .all(|e| e.visible && e.tile_w == 160 && e.tile_h == 240)
+        },
+        "two horizontal tiles",
+    );
+    let key_a = layout[0].key();
+    let key_b = layout[1].key();
+    assert_eq!(sess.status()["wm_focus"], key_b);
+    let scene = |layers: [(i32, i32, u32, u32, [u8; 4]); 2]| {
+        expected_solid_scene(&layers.map(|(x, y, tile_w, tile_h, color)| SolidLayer {
+            x,
+            y,
+            tile_w,
+            tile_h,
+            src_w: 320,
+            src_h: 240,
+            color,
+        }))
+    };
+    wait_output(
+        &sess,
+        &scene([(0, 0, 160, 240, COL_A), (160, 0, 160, 240, COL_B)]),
+        "initial horizontal pixels",
+    );
+
+    // Swap direction left: focused B exchanges leaves with left neighbor A;
+    // tree order becomes [B, A] and focus stays on B.
+    assert_eq!(
+        sess.ctl("omarchy-swap-direction left").trim(),
+        "ok wm-swap-direction left"
+    );
+    let (status, _) = wait_layout(
+        &sess,
+        |l| {
+            l.len() == 2
+                && l[0].key() == key_b
+                && l[0].x == 0
+                && l[0].tile_w == 160
+                && l[0].focused
+                && l[1].key() == key_a
+                && l[1].x == 160
+                && l[1].tile_w == 160
+                && !l[1].focused
+        },
+        "swap left reorders tree leaves",
+    );
+    assert_eq!(status["wm_focus"], key_b);
+    wait_output(
+        &sess,
+        &scene([(0, 0, 160, 240, COL_B), (160, 0, 160, 240, COL_A)]),
+        "swap left pixels",
+    );
+
+    assert_eq!(
+        sess.ctl("omarchy-swap-direction right").trim(),
+        "ok wm-swap-direction right"
+    );
+    let (status, _) = wait_layout(
+        &sess,
+        |l| {
+            l.len() == 2
+                && l[0].key() == key_a
+                && l[0].x == 0
+                && !l[0].focused
+                && l[1].key() == key_b
+                && l[1].x == 160
+                && l[1].focused
+        },
+        "swap right restores tree order",
+    );
+    assert_eq!(status["wm_focus"], key_b);
+    wait_output(
+        &sess,
+        &scene([(0, 0, 160, 240, COL_A), (160, 0, 160, 240, COL_B)]),
+        "swap right restores horizontal pixels",
+    );
+
+    // Toggle split flips the focused root split to vertical halves.
+    assert_eq!(
+        sess.ctl("omarchy-toggle-split").trim(),
+        "ok wm-toggle-split"
+    );
+    let (status, _) = wait_layout(
+        &sess,
+        |l| {
+            l.len() == 2
+                && l[0].key() == key_a
+                && l[0].y == 0
+                && l[0].tile_w == 320
+                && l[0].tile_h == 120
+                && !l[0].focused
+                && l[1].key() == key_b
+                && l[1].y == 120
+                && l[1].tile_w == 320
+                && l[1].tile_h == 120
+                && l[1].focused
+        },
+        "toggle split flips to vertical halves",
+    );
+    assert_eq!(status["wm_focus"], key_b);
+    wait_output(
+        &sess,
+        &scene([(0, 0, 320, 120, COL_A), (0, 120, 320, 120, COL_B)]),
+        "vertical split pixels",
+    );
+
+    // Swap up/down walks the vertical split and preserves focus on B.
+    assert_eq!(
+        sess.ctl("omarchy-swap-direction up").trim(),
+        "ok wm-swap-direction up"
+    );
+    let (status, _) = wait_layout(
+        &sess,
+        |l| {
+            l.len() == 2
+                && l[0].key() == key_b
+                && l[0].y == 0
+                && l[0].tile_w == 320
+                && l[0].tile_h == 120
+                && l[0].focused
+                && l[1].key() == key_a
+                && l[1].y == 120
+                && !l[1].focused
+        },
+        "swap up reorders vertical leaves",
+    );
+    assert_eq!(status["wm_focus"], key_b);
+    wait_output(
+        &sess,
+        &scene([(0, 0, 320, 120, COL_B), (0, 120, 320, 120, COL_A)]),
+        "swap up pixels",
+    );
+
+    assert_eq!(
+        sess.ctl("omarchy-swap-direction down").trim(),
+        "ok wm-swap-direction down"
+    );
+    let (status, _) = wait_layout(
+        &sess,
+        |l| {
+            l.len() == 2
+                && l[0].key() == key_a
+                && l[0].y == 0
+                && !l[0].focused
+                && l[1].key() == key_b
+                && l[1].y == 120
+                && l[1].focused
+        },
+        "swap down restores vertical order",
+    );
+    assert_eq!(status["wm_focus"], key_b);
+    assert_eq!(
+        sess.ctl("omarchy-toggle-split").trim(),
+        "ok wm-toggle-split"
+    );
+    let (_, layout) = wait_layout(
+        &sess,
+        |l| {
+            l.len() == 2
+                && l[0].key() == key_a
+                && l[0].x == 0
+                && l[0].tile_w == 160
+                && l[1].key() == key_b
+                && l[1].x == 160
+                && l[1].tile_w == 160
+                && l[1].focused
+        },
+        "second toggle restores horizontal split",
+    );
+    assert_eq!(layout.len(), 2);
+    assert_eq!(
+        sess.ctl("omarchy-swap-direction").trim(),
+        "err usage: omarchy-swap-direction left|right|up|down"
+    );
+    assert_eq!(
+        sess.ctl("omarchy-swap-direction left extra").trim(),
+        "err usage: omarchy-swap-direction left|right|up|down"
+    );
+    assert_eq!(
+        sess.ctl("omarchy-swap-direction diagonal").trim(),
+        "err invalid swap direction"
+    );
+    assert_eq!(
+        sess.ctl("omarchy-toggle-split extra").trim(),
+        "err usage: omarchy-toggle-split"
+    );
+    let _ = (&mut a, &mut b);
+}
+
 fn proc_io_bytes(pid: u32, field: &str) -> u64 {
     let text = std::fs::read_to_string(format!("/proc/{pid}/io")).unwrap_or_default();
     text.lines()

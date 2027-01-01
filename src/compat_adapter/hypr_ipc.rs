@@ -25,6 +25,8 @@
 //! * `hl.dsp.focus({ window = "address:<hex>" })` and
 //!   `hl.dsp.focus({ window = hl.get_window("address:<hex>") })`
 //! * `hl.dsp.focus({ direction = "l"|"r"|"u"|"d" })`
+//! * `hl.dsp.layout("togglesplit")` (other layout actions rejected)
+//! * `hl.dsp.window.swap({ direction = "l"|"r"|"u"|"d" })`
 //! * `hl.dsp.window.set_prop({ prop = "no_anim", value = "1"|"unset",
 //!   window = <window ref> })` (Pikes has no animations: ok no-op)
 //! * `hl.dsp.window.move({ workspace = "<N>", follow = true|false,
@@ -77,8 +79,8 @@
 //! relative/named workspaces (`special:<name>` is accepted only by the two
 //! commands above; `hl.dsp.focus` still rejects it), `maximized` as a
 //! `fullscreen` mode, unknown/extra/duplicate fields, malformed/overflowing
-//! integers, escapes, control characters, multiline Lua functions,
-//! `hl.dsp.layout`, `hl.dsp.global`, `hl.dsp.exec_cmd` option objects,
+//! integers, escapes, control characters, multiline Lua functions, other
+//! `hl.dsp.layout` actions, `hl.dsp.global`, `hl.dsp.exec_cmd` option objects,
 //! `window.tag` missing sign/invalid/oversized name,
 //! `hl.config`, `hl.window_rule`, arbitrary `eval` expressions (the pinned
 //! minimize focus-without-warp template is translated by the external
@@ -195,6 +197,8 @@ pub enum DispatchAction {
     FocusCycle(bool),
     Group(&'static str),
     GroupActive(u32),
+    ToggleSplit,
+    SwapDirection(Direction),
     MoveWindow {
         window: u64,
         workspace: u32,
@@ -277,6 +281,10 @@ impl DispatchAction {
             )),
             DispatchAction::Group(action) => Some(format!("omarchy-group {action}")),
             DispatchAction::GroupActive(index) => Some(format!("omarchy-group active {index}")),
+            DispatchAction::ToggleSplit => Some("omarchy-toggle-split".to_string()),
+            DispatchAction::SwapDirection(direction) => {
+                Some(format!("omarchy-swap-direction {}", direction.label()))
+            }
             DispatchAction::MoveWindow {
                 window,
                 workspace,
@@ -1404,9 +1412,36 @@ fn expect_int(value: &FieldValue) -> Result<i32, &'static str> {
 }
 
 /// Bound field set: every required key present and no unknown keys.
-fn fields_ok(fields: &BTreeMap<String, FieldValue>, required: &[&str], allowed: &[&str]) -> bool {
-    required.iter().all(|key| fields.contains_key(*key))
-        && fields.keys().all(|key| allowed.contains(&key.as_str()))
+fn require_fields(
+    fields: &BTreeMap<String, FieldValue>,
+    required: &[&str],
+    allowed: &[&str],
+) -> Result<(), &'static str> {
+    let ok = required.iter().all(|key| fields.contains_key(*key))
+        && fields.keys().all(|key| allowed.contains(&key.as_str()));
+    ok.then_some(()).ok_or(ERR_UNSUPPORTED)
+}
+
+fn short_direction(value: &str) -> Result<Direction, &'static str> {
+    match value {
+        "l" => Ok(Direction::Left),
+        "r" => Ok(Direction::Right),
+        "u" => Ok(Direction::Up),
+        "d" => Ok(Direction::Down),
+        _ => Err(ERR_UNSUPPORTED),
+    }
+}
+
+fn single_string_action(
+    parser: &mut ExprParser<'_>,
+    accept: impl FnOnce(&str) -> bool,
+) -> Result<String, &'static str> {
+    parser.skip_spaces();
+    let value = parser.parse_string()?;
+    parser.skip_spaces();
+    parser.expect(")")?;
+    parser.finish()?;
+    accept(&value).then_some(value).ok_or(ERR_UNSUPPORTED)
 }
 
 fn parse_window_field(value: &FieldValue, snapshot: &Snapshot) -> Result<u64, &'static str> {
@@ -1614,15 +1649,12 @@ pub fn parse_dispatch(
         };
     }
     if path.as_slice() == ["workspace", "toggle_special"] {
-        parser.skip_spaces();
-        let name = parser.parse_string()?;
-        parser.skip_spaces();
-        parser.expect(")")?;
-        parser.finish()?;
-        if !valid_special_name(&name) {
-            return Err(ERR_UNSUPPORTED);
-        }
+        let name = single_string_action(&mut parser, valid_special_name)?;
         return Ok(DispatchAction::ToggleSpecial(name));
+    }
+    if path.as_slice() == ["layout"] {
+        single_string_action(&mut parser, |action| action == "togglesplit")?;
+        return Ok(DispatchAction::ToggleSplit);
     }
     let fields = parser.parse_fields()?;
     parser.skip_spaces();
@@ -1646,13 +1678,9 @@ pub fn parse_dispatch(
                         Err(ERR_UNSUPPORTED)
                     }
                 }
-                "direction" => match expect_str(value)? {
-                    "l" => Ok(DispatchAction::FocusDirection(Direction::Left)),
-                    "r" => Ok(DispatchAction::FocusDirection(Direction::Right)),
-                    "u" => Ok(DispatchAction::FocusDirection(Direction::Up)),
-                    "d" => Ok(DispatchAction::FocusDirection(Direction::Down)),
-                    _ => Err(ERR_UNSUPPORTED),
-                },
+                "direction" => {
+                    short_direction(expect_str(value)?).map(DispatchAction::FocusDirection)
+                }
                 "window" => Ok(DispatchAction::FocusWindow(parse_window_field(
                     value, snapshot,
                 )?)),
@@ -1660,13 +1688,11 @@ pub fn parse_dispatch(
             }
         }
         ["window", "set_prop"] => {
-            if !fields_ok(
+            require_fields(
                 &fields,
                 &["prop", "value", "window"],
                 &["prop", "value", "window"],
-            ) {
-                return Err(ERR_UNSUPPORTED);
-            }
+            )?;
             let window = parse_window_field(&fields["window"], snapshot)?;
             match expect_str(&fields["prop"])? {
                 "no_anim" => match expect_str(&fields["value"])? {
@@ -1705,9 +1731,7 @@ pub fn parse_dispatch(
                 return Ok(DispatchAction::Group(target));
             }
             if fields.contains_key("workspace") {
-                if !fields_ok(&fields, &["workspace"], &["workspace", "window", "follow"]) {
-                    return Err(ERR_UNSUPPORTED);
-                }
+                require_fields(&fields, &["workspace"], &["workspace", "window", "follow"])?;
                 let workspace_arg = expect_str(&fields["workspace"])?;
                 let follow = match fields.get("follow") {
                     Some(value) => expect_bool(value)?,
@@ -1736,9 +1760,7 @@ pub fn parse_dispatch(
                     .map(expect_bool)
                     .transpose()?
                     .unwrap_or(false);
-                if !fields_ok(&fields, &["x", "y"], &["x", "y", "relative", "window"]) {
-                    return Err(ERR_UNSUPPORTED);
-                }
+                require_fields(&fields, &["x", "y"], &["x", "y", "relative", "window"])?;
                 let x = expect_int(&fields["x"])?;
                 let y = expect_int(&fields["y"])?;
                 let window = resolve_window_field(&fields, snapshot)?;
@@ -1757,9 +1779,7 @@ pub fn parse_dispatch(
             }
         }
         ["window", "tag"] => {
-            if !fields_ok(&fields, &["tag"], &["tag", "window"]) {
-                return Err(ERR_UNSUPPORTED);
-            }
+            require_fields(&fields, &["tag"], &["tag", "window"])?;
             let raw = expect_str(&fields["tag"])?;
             let (add, name) = match raw.as_bytes().first() {
                 Some(b'+') => (true, &raw[1..]),
@@ -1777,26 +1797,20 @@ pub fn parse_dispatch(
             })
         }
         ["window", "close"] => {
-            if !fields_ok(&fields, &[], &["window"]) {
-                return Err(ERR_UNSUPPORTED);
-            }
+            require_fields(&fields, &[], &["window"])?;
             Ok(DispatchAction::CloseWindow(resolve_window_field(
                 &fields, snapshot,
             )?))
         }
         ["window", "cycle_next"] => {
-            if !fields_ok(&fields, &[], &["next"]) {
-                return Err(ERR_UNSUPPORTED);
-            }
+            require_fields(&fields, &[], &["next"])?;
             Ok(DispatchAction::FocusCycle(match fields.get("next") {
                 None => true,
                 Some(value) => expect_bool(value)?,
             }))
         }
         ["group", "active"] => {
-            if !fields_ok(&fields, &["index"], &["index"]) {
-                return Err(ERR_UNSUPPORTED);
-            }
+            require_fields(&fields, &["index"], &["index"])?;
             let index = expect_int(&fields["index"])?;
             if !(1..=8).contains(&index) {
                 return Err(ERR_UNSUPPORTED);
@@ -1804,9 +1818,7 @@ pub fn parse_dispatch(
             Ok(DispatchAction::GroupActive(index as u32))
         }
         ["window", "float"] => {
-            if !fields_ok(&fields, &["action"], &["action", "window"]) {
-                return Err(ERR_UNSUPPORTED);
-            }
+            require_fields(&fields, &["action"], &["action", "window"])?;
             let action = expect_str(&fields["action"])?;
             let window = resolve_window_field(&fields, snapshot)?;
             let floating = window_entry(snapshot, window)
@@ -1821,9 +1833,7 @@ pub fn parse_dispatch(
             }
         }
         ["window", "fullscreen"] => {
-            if !fields_ok(&fields, &["mode"], &["mode", "window", "action"]) {
-                return Err(ERR_UNSUPPORTED);
-            }
+            require_fields(&fields, &["mode"], &["mode", "window", "action"])?;
             let mode = expect_str(&fields["mode"])?;
             let action = fields.get("action").map(expect_str).transpose()?;
             let window = resolve_window_field(&fields, snapshot)?;
@@ -1853,13 +1863,11 @@ pub fn parse_dispatch(
             Ok(DispatchAction::SetFullscreen { window, mode })
         }
         ["window", "fullscreen_state"] => {
-            if !fields_ok(
+            require_fields(
                 &fields,
                 &["internal", "client"],
                 &["internal", "client", "window"],
-            ) {
-                return Err(ERR_UNSUPPORTED);
-            }
+            )?;
             if expect_int(&fields["internal"])? != 0 {
                 return Err(ERR_UNSUPPORTED);
             }
@@ -1873,9 +1881,7 @@ pub fn parse_dispatch(
                 .map(expect_bool)
                 .transpose()?
                 .unwrap_or(false);
-            if !fields_ok(&fields, &["x", "y"], &["x", "y", "relative", "window"]) {
-                return Err(ERR_UNSUPPORTED);
-            }
+            require_fields(&fields, &["x", "y"], &["x", "y", "relative", "window"])?;
             let x = expect_int(&fields["x"])?;
             let y = expect_int(&fields["y"])?;
             if relative {
@@ -1902,9 +1908,7 @@ pub fn parse_dispatch(
             })
         }
         ["window", "pin"] => {
-            if !fields_ok(&fields, &[], &["action", "window"]) {
-                return Err(ERR_UNSUPPORTED);
-            }
+            require_fields(&fields, &[], &["action", "window"])?;
             let pinned = match fields.get("action") {
                 None => None,
                 Some(value) => match expect_str(value)? {
@@ -1918,16 +1922,18 @@ pub fn parse_dispatch(
             Ok(DispatchAction::PinWindow { window, pinned })
         }
         ["window", "center"] => {
-            if !fields_ok(&fields, &[], &["window"]) {
-                return Err(ERR_UNSUPPORTED);
-            }
+            require_fields(&fields, &[], &["window"])?;
             let window = resolve_window_field(&fields, snapshot)?;
             Ok(DispatchAction::CenterFloat(window))
         }
+        ["window", "swap"] => {
+            require_fields(&fields, &["direction"], &["direction"])?;
+            Ok(DispatchAction::SwapDirection(short_direction(expect_str(
+                &fields["direction"],
+            )?)?))
+        }
         ["window", "alter_zorder"] => {
-            if !fields_ok(&fields, &["mode"], &["mode", "window"]) {
-                return Err(ERR_UNSUPPORTED);
-            }
+            require_fields(&fields, &["mode"], &["mode", "window"])?;
             let top = match expect_str(&fields["mode"])? {
                 "top" => true,
                 "bottom" => false,
@@ -2846,6 +2852,23 @@ mod tests {
                 "hl.dsp.group.active({ index = 2 })",
                 Some("omarchy-group active 2"),
             ),
+            ("hl.dsp.layout(\"togglesplit\")", Some("omarchy-toggle-split")),
+            (
+                "hl.dsp.window.swap({ direction = \"l\" })",
+                Some("omarchy-swap-direction left"),
+            ),
+            (
+                "hl.dsp.window.swap({ direction = \"r\" })",
+                Some("omarchy-swap-direction right"),
+            ),
+            (
+                "hl.dsp.window.swap({ direction = \"u\" })",
+                Some("omarchy-swap-direction up"),
+            ),
+            (
+                "hl.dsp.window.swap({direction = \"d\"})",
+                Some("omarchy-swap-direction down"),
+            ),
             (
                 "hl.dsp.window.move({ workspace = \"2\" })",
                 Some("omarchy-move-window 26 2 follow"),
@@ -3154,6 +3177,13 @@ mod tests {
             "hl.dsp.exec_cmd(\"unterminated)",
             "hl.dsp.exec_cmd(\"\")",
             "hl.dsp.layout(\"dwindle\")",
+            "hl.dsp.layout(\"toggle_split\")",
+            "hl.dsp.layout(\"\")",
+            "hl.dsp.layout('togglesplit')",
+            "hl.dsp.layout(\"togglesplit\", \"extra\")",
+            "hl.dsp.layout(\"togglesplit\", {})",
+            "hl.dsp.layout({ action = \"togglesplit\" })",
+            "hl.dsp.layout()",
             "hl.dsp.global(\"fullscreen\")",
             "hl.dsp.window.alter_zorder({ window = \"address:0x1a\" })",
             "hl.dsp.window.pin({ window = \"address:0x1a\", action = \"set\" })",
@@ -3194,6 +3224,15 @@ mod tests {
             "hl.dsp.window.move({ out_of_group = false })",
             "hl.dsp.window.move({ into_group = \"x\" })",
             "hl.dsp.window.move({ into_group = \"l\", x = 1 })",
+            "hl.dsp.window.swap()",
+            "hl.dsp.window.swap({})",
+            "hl.dsp.window.swap({ direction = \"left\" })",
+            "hl.dsp.window.swap({ direction = \"x\" })",
+            "hl.dsp.window.swap({ direction = true })",
+            "hl.dsp.window.swap({ direction = \"l\", extra = 1 })",
+            "hl.dsp.window.swap({ direction = \"l\", window = \"address:0x1a\" })",
+            "hl.dsp.window.swap({ direction = \"l\", direction = \"r\" })",
+            "hl.dsp.window.swap({ direction = \"l\" }, {})",
             "hl.dsp.window.float({ window = \"address:0x1a\" })",
             "hl.dsp.window.float({ action = \"on\", window = \"address:0x1a\", extra = true })",
             "hl.dsp.window.fullscreen({ mode = \"maximized\", action = \"bogus\", window = \"address:0x1a\" })",

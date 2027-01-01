@@ -368,6 +368,28 @@ impl SessionState {
                 self.wm_handle_command(WmCommand::FocusDirection(direction));
                 format!("ok wm-focus-direction {}\n", direction.label())
             }
+            Some("omarchy-toggle-split") => {
+                if parts.next().is_some() {
+                    return Err("err usage: omarchy-toggle-split\n".into());
+                }
+                self.wm_control_ready()?;
+                self.wm_handle_command(WmCommand::ToggleSplit);
+                "ok wm-toggle-split\n".to_string()
+            }
+            Some("omarchy-swap-direction") => {
+                let Some([label]) = exact_args::<1>(&mut parts) else {
+                    return Err("err usage: omarchy-swap-direction left|right|up|down\n".into());
+                };
+                let Some(direction) = Direction::from_label(label) else {
+                    return Err("err invalid swap direction\n".into());
+                };
+                self.wm_control_ready()?;
+                self.wm_handle_command(WmCommand::SwapDirection {
+                    window: None,
+                    direction,
+                });
+                format!("ok wm-swap-direction {}\n", direction.label())
+            }
             Some("omarchy-workspace-layout") => {
                 let Some([workspace, layout]) = exact_args::<2>(&mut parts) else {
                     return Err("err usage: omarchy-workspace-layout N dwindle|scrolling\n".into());

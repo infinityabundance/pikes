@@ -20068,3 +20068,20 @@ no host devices, no Python). Artifacts are fresh under `lab/artifacts/`.
   `budget_verdict=PASS`.
 - **Non-claims.** No behavior change intended or claimed; 173 authority SLOC of
   headroom created for protocol/renderer work, not yet spent.
+
+## D269 — `hl.dsp.layout("togglesplit")` and `hl.dsp.window.swap` IPC closure
+
+- **Validation actually run.** `./lab/run fmt` exit 0; lab shell
+  `cargo test --features lab-hooks --bin pikes-compat-hypr` 32/0,
+  `--test wm` 31/0, `--test hypr_ipc_adapter` 34/0, then
+  `sh /pikes/lab/ipc_consumer_audit.sh`: `rows=107 citations=188
+  content_matches=107 citation_matches=188 evidence_symbols=46
+  uncovered_dynamic=0 uncovered_companion=0 pinned_quickshell=0.3.2
+  verdict=PASS`; full `./lab/run test` PASS (`test-1798807711`, 67 s,
+  peak 538,767,360 B, oom_kill 0) 1,029/0/61; `./lab/run budget` PASS:
+  authority 52,249/52,400, adapter Rust 13,447/13,450, lua shim 2,201/2,250,
+  renderer 2,397/2,400, deployment 72,598/72,800,
+  `budget_verdict=PASS` (`budget-1798807780`).
+- **Non-claims.** No live differential observation of `togglesplit` or
+  `swapwindow` against the pinned Hyprland oracle; inventory remains
+  61 Implemented / 13 Partial / 33 Missing with 0 Verified parity.
