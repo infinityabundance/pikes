@@ -7,6 +7,7 @@
 
 use super::exec::{self, ExecStatus};
 use super::*;
+use crate::core::bindings::validate_global_target;
 use crate::core::wm::{
     valid_window_tag, Direction, FullscreenMode, SpecialWorkspaceName, WorkspaceLayout,
     MAX_FLOAT_COORD, MAX_FLOAT_DIMENSION, MAX_FLOAT_REL_STEP, MAX_GROUP_MEMBERS, MAX_RESIZE_PIXELS,
@@ -571,6 +572,22 @@ impl SessionState {
                 }
                 self.wm_handle_command(WmCommand::ToggleSpecial(special));
                 format!("ok wm-toggle-special {}\n", special.as_str())
+            }
+            Some("omarchy-global-shortcut") => {
+                let Some([target]) = exact_args::<1>(&mut parts) else {
+                    return Err("err usage: omarchy-global-shortcut TARGET\n".into());
+                };
+                if validate_global_target(target).is_err() {
+                    return Err("err invalid global shortcut target\n".into());
+                }
+                self.wm_control_ready()?;
+                // Hyprland's global dispatcher activates the shortcut; emit the
+                // complete press/release pair to live matching resources. An
+                // accepted dispatch with no live match still replies ok and
+                // never claims that a shortcut action ran.
+                self.trigger_global_shortcut(target, true);
+                self.trigger_global_shortcut(target, false);
+                "ok global-shortcut\n".to_string()
             }
             Some("omarchy-close-window") => {
                 let id = self.dispatch_window_command(

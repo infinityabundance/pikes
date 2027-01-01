@@ -25,6 +25,8 @@ pub const MAX_SPECIAL_WORKSPACES: usize = 8;
 pub const MAX_SPECIAL_NAME_BYTES: usize = 32;
 pub const MAX_LAYERS: usize = 32;
 pub const MAX_NAMESPACE_BYTES: usize = 64;
+pub const MAX_GLOBAL_TARGET_BYTES: usize = MAX_GLOBAL_TARGET_PART_BYTES * 2 + 1;
+pub const MAX_GLOBAL_TARGET_PART_BYTES: usize = 128;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct WorkspaceEntry {
@@ -67,6 +69,52 @@ pub fn valid_window_tag(tag: &str) -> bool {
         && tag
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b'*'))
+}
+
+/// Split and validate a bounded global-shortcut target (`app_id:name`). Splits
+/// on the first colon so the name may itself contain colons; both parts must
+/// be non-empty, bounded and printable ASCII over `A-Za-z0-9_.:-`. Mirrors the
+/// authority's `core::bindings::global_target_parts` rule set.
+pub fn global_target_parts(target: &str) -> Option<(&str, &str)> {
+    if target.is_empty() || target.len() > MAX_GLOBAL_TARGET_BYTES {
+        return None;
+    }
+    let (app_id, name) = target.split_once(':')?;
+    if app_id.is_empty()
+        || name.is_empty()
+        || app_id.len() > MAX_GLOBAL_TARGET_PART_BYTES
+        || name.len() > MAX_GLOBAL_TARGET_PART_BYTES
+    {
+        return None;
+    }
+    let valid =
+        |byte: u8| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'.' | b':' | b'-');
+    target.bytes().all(valid).then_some((app_id, name))
+}
+
+pub fn push_json_string(out: &mut String, value: &str) {
+    out.push('"');
+    for ch in value.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if c.is_control() => {
+                use std::fmt::Write as _;
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+}
+
+pub fn json_string(value: &str) -> String {
+    let mut out = String::with_capacity(value.len() + 2);
+    push_json_string(&mut out, value);
+    out
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

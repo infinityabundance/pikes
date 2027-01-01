@@ -33,10 +33,13 @@ mod generated {
 }
 
 use std::collections::BTreeMap;
-use std::io::{BufRead, BufReader, Write};
+use std::fs;
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::Shutdown;
 use std::os::unix::net::UnixStream;
 use std::path::Path;
+use std::process::{Command, Stdio};
+use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use common::{LockFixtureClient, SessionProc};
@@ -933,5 +936,136 @@ fn hyprland_global_shortcuts_string_metadata_rejection_and_disconnect_bounds() {
     wait_connections_at_most(&sess, baseline, "global shortcut cleanup");
     wait_shortcut_counts(&sess, 0, 0, "global shortcut counts");
     assert_eq!(sess.status()["phase"], "running");
+    sess.quit();
+}
+
+#[test]
+fn hyprland_global_shortcuts_adapter_global_dispatch_activates_live_shortcut() {
+    let mut sess = start_wm();
+    let mut client = ShortcutClient::connect(&sess.socket_path).expect("connect shortcut client");
+    let menu = client
+        .register_shortcut(0, "menu.root", "omarchy", "Root menu", "SUPER + M")
+        .expect("register menu shortcut");
+    let panel = client
+        .register_shortcut(0, "panelAt.right:1", "omarchy", "Right panel", "SUPER + G")
+        .expect("register panel shortcut");
+    client.roundtrip().expect("registered shortcuts roundtrip");
+
+    let xdg = std::env::temp_dir().join(format!(
+        "pikes-global-shortcut-adapter-{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&xdg);
+    fs::create_dir_all(&xdg).expect("create adapter xdg dir");
+    let signature = format!("hypr-hs-{}", std::process::id());
+    let log = xdg.join("adapter.log");
+    let mut child = Command::new(env!("CARGO_BIN_EXE_pikes-compat-hypr"))
+        .env("XDG_RUNTIME_DIR", &xdg)
+        .arg("--runtime-dir")
+        .arg(&sess.runtime_dir)
+        .arg("--signature")
+        .arg(&signature)
+        .arg("--interval-ms")
+        .arg("20")
+        .arg("--log")
+        .arg(&log)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn pikes-compat-hypr");
+    let request_path = xdg.join("hypr").join(&signature).join(".socket.sock");
+    let send = |text: &str| -> Result<String, String> {
+        let mut stream = UnixStream::connect(&request_path).map_err(|e| e.to_string())?;
+        stream
+            .set_read_timeout(Some(T))
+            .map_err(|e| e.to_string())?;
+        stream
+            .set_write_timeout(Some(T))
+            .map_err(|e| e.to_string())?;
+        stream
+            .write_all(text.as_bytes())
+            .map_err(|e| e.to_string())?;
+        stream
+            .shutdown(Shutdown::Write)
+            .map_err(|e| e.to_string())?;
+        let mut out = Vec::new();
+        stream.read_to_end(&mut out).map_err(|e| e.to_string())?;
+        String::from_utf8(out).map_err(|e| e.to_string())
+    };
+    let deadline = Instant::now() + T;
+    loop {
+        if send("j/status").as_deref() == Ok("{\"configProvider\":\"lua\"}") {
+            break;
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!(
+                "hypr adapter did not become ready; log={:?}",
+                fs::read_to_string(&log)
+            );
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+
+    assert_eq!(
+        send("dispatch hl.dsp.global(\"omarchy:menu.root\")").as_deref(),
+        Ok("ok")
+    );
+    client
+        .wait_events(menu, 1, 1, "adapter global dispatch pressed+released")
+        .expect("menu shortcut activation");
+    check_timestamp(client.state.pressed(menu)[0], "menu pressed");
+    check_timestamp(client.state.released(menu)[0], "menu released");
+    assert!(
+        (
+            timestamp_seconds(client.state.released(menu)[0]),
+            client.state.released(menu)[0].2
+        ) >= (
+            timestamp_seconds(client.state.pressed(menu)[0]),
+            client.state.pressed(menu)[0].2
+        ),
+        "released timestamp precedes pressed"
+    );
+    assert_eq!(client.state.pressed_count(panel), 0);
+    assert_eq!(client.state.released_count(panel), 0);
+
+    // An unmatched target is still an accepted dispatch (Hyprland returns ok)
+    // and the adapter never fabricates events for it.
+    assert_eq!(
+        send("dispatch hl.dsp.global(\"omarchy:absent\")").as_deref(),
+        Ok("ok")
+    );
+    let invalid = send("dispatch hl.dsp.global(\"omarchy:bad/name\")").expect("invalid send");
+    assert!(
+        !invalid.starts_with("ok") && invalid != "ok",
+        "invalid global target must be rejected: {invalid:?}"
+    );
+    client
+        .pump_for(Duration::from_millis(40))
+        .expect("pump unmatched/invalid dispatch");
+    assert_eq!(client.state.pressed_count(menu), 1);
+    assert_eq!(client.state.released_count(menu), 1);
+    assert_eq!(client.state.pressed_count(panel), 0);
+    assert_eq!(client.state.released_count(panel), 0);
+
+    // Colon-containing name targets activate only the intended shortcut.
+    assert_eq!(
+        send("dispatch hl.dsp.global(\"omarchy:panelAt.right:1\")").as_deref(),
+        Ok("ok")
+    );
+    client
+        .wait_events(panel, 1, 1, "adapter global dispatch panel")
+        .expect("panel shortcut activation");
+    check_timestamp(client.state.pressed(panel)[0], "panel pressed");
+    check_timestamp(client.state.released(panel)[0], "panel released");
+    assert_eq!(client.state.pressed_count(menu), 1);
+    assert_eq!(client.state.released_count(menu), 1);
+
+    let _ = child.kill();
+    let _ = child.wait();
+    drop(client);
+    let _ = fs::remove_dir_all(&xdg);
     sess.quit();
 }

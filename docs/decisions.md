@@ -21361,3 +21361,42 @@ Omarchy edit, no diagnose schema change (`field_count=76`), no minification.
   unverified forms; relative/previous switching diverges from the existing
   asserted `SwitchWorkspaceRelative`/`SwitchWorkspacePrevious` reducer
   semantics; adapter SLOC exceeds its ceiling.
+
+## D271 — Global-shortcut dispatch, monitor wire events and truthful version query
+
+- **Decision.** Close three remaining Hyprland IPC surface gaps:
+  (1) `hl.dsp.global("<app_id>:<name>")` over `hyprctl dispatch` (Q97) maps
+  through a bounded `omarchy-global-shortcut TARGET` authority control command
+  that validates the target with the existing `validate_global_target` rule,
+  refuses locked/no-WM sessions, and emits a complete press/release activation
+  pair to live matching `hyprland_global_shortcuts_v1` resources; the adapter
+  accepts only the exact single-string Lua form with the shared bounded
+  `app_id:name` validator (centralized in `compat_adapter/state.rs`, reused by
+  the Lua adapter protocol and `hyprctl` JSON escaping) and never fabricates
+  events or success semantics. (2) `hypr_ipc::diff_events` now emits the pinned
+  Hyprland `monitorremoved>>NAME`, `monitorremovedv2>>ID,NAME,DESCRIPTION`,
+  `monitoradded>>NAME` and `monitoraddedv2>>ID,NAME,DESCRIPTION` pairs when the
+  output identity changes (id 0, shared `Pikes Software Headless` description,
+  no fabricated EDID data and no replay while the output is unchanged).
+  (3) `j/version`/`version` now serve truthful Pikes identity
+  (`compositor=pikes`, Cargo package version, commit/date explicitly
+  `unknown`) without fabricating Hyprland metadata. Duplicated adapter socket
+  exchange, authority-down logging and Lua-adapter callback completion code was
+  consolidated behavior-preservingly to fit the adapter SLOC ceiling.
+- **Alternatives.** Claiming a Hyprland version/commit in `j/version` (rejected:
+  untruthful); replying `ok` while silently ignoring malformed global targets
+  (rejected); emitting monitor events on every poll (rejected: event socket has
+  no replay and pinned Hyprland emits on actual add/remove).
+- **Acceptance.** Unit mapping/rejection tables and monitor diff/version tests
+  in `hypr_ipc.rs`; real `hyprland_global_shortcuts_v1` client + real
+  `pikes-compat-hypr` process test proving press/release activation only on
+  matching targets, accepted `ok` with no live match and invalid-target
+  rejection; `tests/hypr_ipc_adapter.rs` version/shim and adapter-stream monitor
+  event ordering; `tests/omarchy_commands.rs` bounded control command with
+  no-WM/locked refusal; `ipc_consumer_audit.sh` PASS
+  (`rows=107 citations=188 ... verdict=PASS`); full `./lab/run test`
+  1,037/0/61; budget PASS: authority 52,294/52,400, adapter Rust
+  13,435/13,450, deployment 72,631/72,800.
+- **Reverse if:** global dispatch emits events for unmatched/invalid targets or
+  bypasses lock/WM guards; monitor events fabricate identity or replay on static
+  output; version output claims Hyprland identity; adapter SLOC exceeds ceiling.

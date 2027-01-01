@@ -1581,6 +1581,25 @@ impl Adapter {
         let _ = stream.shutdown(Shutdown::Both);
     }
 
+    fn finish_runtime_invoke(&mut self, runtime: &mut LuaRuntime) {
+        let Some(call) = runtime.pending_call.take() else {
+            return;
+        };
+        let Some(invoke) = call.invoke else {
+            return;
+        };
+        let (response, label) = call.counts.runtime_uncertain();
+        self.logger.log(&format!(
+            "event workspace_mode result={label} reason=runtime_ended workspace={} mode={} accepted={} rejected={} uncertain={}",
+            invoke.workspace,
+            invoke.mode,
+            call.counts.accepted,
+            call.counts.rejected,
+            call.counts.uncertain.saturating_add(1)
+        ));
+        self.eval_respond(response);
+    }
+
     fn cancel_pending_invoke(&mut self, reason: &'static str) {
         let cancelled = self.runtime.as_mut().and_then(|runtime| {
             let invoke = runtime.pending_call.as_ref().and_then(|call| call.invoke)?;
@@ -1837,32 +1856,23 @@ impl Adapter {
     }
 
     fn invoke_callback(&mut self, callback_id: u32, now: Instant) {
-        match self.runtime.as_ref() {
-            None => {
+        let Some(runtime) = self.runtime.as_ref().filter(|runtime| runtime.alive) else {
+            self.logger.log(&format!(
+                "event callback_dropped reason=unavailable id={callback_id}"
+            ));
+            return;
+        };
+        if runtime.pending_call.is_some() || !self.callback_queue.is_empty() {
+            if self.callback_queue.len() >= MAX_CALLBACK_QUEUE {
                 self.logger.log(&format!(
-                    "event callback_dropped reason=unavailable id={callback_id}"
+                    "event callback_dropped reason=busy id={callback_id}"
                 ));
-                return;
+            } else {
+                self.callback_queue.push_back(callback_id);
+                self.logger
+                    .log(&format!("event callback_queued id={callback_id}"));
             }
-            Some(runtime) if !runtime.alive => {
-                self.logger.log(&format!(
-                    "event callback_dropped reason=unavailable id={callback_id}"
-                ));
-                return;
-            }
-            Some(runtime) if runtime.pending_call.is_some() || !self.callback_queue.is_empty() => {
-                if self.callback_queue.len() >= MAX_CALLBACK_QUEUE {
-                    self.logger.log(&format!(
-                        "event callback_dropped reason=busy id={callback_id}"
-                    ));
-                } else {
-                    self.callback_queue.push_back(callback_id);
-                    self.logger
-                        .log(&format!("event callback_queued id={callback_id}"));
-                }
-                return;
-            }
-            _ => {}
+            return;
         }
         let state_line = self.refresh_state();
         let timeout = self.opts.callback_timeout;
@@ -1908,20 +1918,23 @@ impl Adapter {
         true
     }
 
+    fn drop_locked_callback(&mut self, callback_id: u32) {
+        let dropped = 1 + self.event_queue.len();
+        self.event_queue.clear();
+        self.logger.log(&format!(
+            "event callback_dropped reason=locked id={callback_id}"
+        ));
+        self.logger.log(&format!(
+            "event events_dropped count={dropped} reason=locked"
+        ));
+    }
+
     fn deliver_pending_event(&mut self, runtime: &mut LuaRuntime, now: Instant) -> bool {
         let Some(pending) = self.event_queue.pop_front() else {
             return false;
         };
         if self.locked_now() {
-            let dropped = 1 + self.event_queue.len();
-            self.event_queue.clear();
-            self.logger.log(&format!(
-                "event callback_dropped reason=locked id={}",
-                pending.callback_id
-            ));
-            self.logger.log(&format!(
-                "event events_dropped count={dropped} reason=locked"
-            ));
+            self.drop_locked_callback(pending.callback_id);
             return true;
         }
         if !runtime.alive {
@@ -1934,15 +1947,7 @@ impl Adapter {
         let state_line = self.refresh_state();
         let timeout = self.opts.callback_timeout;
         if self.locked_now() {
-            let dropped = 1 + self.event_queue.len();
-            self.event_queue.clear();
-            self.logger.log(&format!(
-                "event callback_dropped reason=locked id={}",
-                pending.callback_id
-            ));
-            self.logger.log(&format!(
-                "event events_dropped count={dropped} reason=locked"
-            ));
+            self.drop_locked_callback(pending.callback_id);
             return true;
         }
         let result = runtime
@@ -2528,22 +2533,7 @@ impl Adapter {
             return;
         };
         if !runtime.alive {
-            if let Some((invoke, counts)) = runtime
-                .pending_call
-                .take()
-                .and_then(|call| call.invoke.map(|invoke| (invoke, call.counts)))
-            {
-                let (response, label) = counts.runtime_uncertain();
-                self.logger.log(&format!(
-                    "event workspace_mode result={label} reason=runtime_ended workspace={} mode={} accepted={} rejected={} uncertain={}",
-                    invoke.workspace,
-                    invoke.mode,
-                    counts.accepted,
-                    counts.rejected,
-                    counts.uncertain.saturating_add(1)
-                ));
-                self.eval_respond(response);
-            }
+            self.finish_runtime_invoke(&mut runtime);
             self.key_token_map.clear();
             self.event_queue.clear();
             self.callback_queue.clear();
@@ -2664,22 +2654,7 @@ impl Adapter {
         if runtime.alive {
             self.runtime = Some(runtime);
         } else {
-            if let Some((invoke, counts)) = runtime
-                .pending_call
-                .take()
-                .and_then(|call| call.invoke.map(|invoke| (invoke, call.counts)))
-            {
-                let (response, label) = counts.runtime_uncertain();
-                self.logger.log(&format!(
-                    "event workspace_mode result={label} reason=runtime_ended workspace={} mode={} accepted={} rejected={} uncertain={}",
-                    invoke.workspace,
-                    invoke.mode,
-                    counts.accepted,
-                    counts.rejected,
-                    counts.uncertain.saturating_add(1)
-                ));
-                self.eval_respond(response);
-            }
+            self.finish_runtime_invoke(&mut runtime);
             self.key_token_map.clear();
             let dropped = self.event_queue.len();
             self.event_queue.clear();

@@ -557,6 +557,13 @@ fn handle_request(
                 "no plugins loaded".to_string()
             }
         }
+        Request::Version { json } => {
+            if json {
+                hypr::version_json()
+            } else {
+                hypr::version_plain()
+            }
+        }
         Request::Locked { json } => {
             if json {
                 format!("{{\"locked\":{}}}", snapshot.locked)
@@ -1355,6 +1362,18 @@ fn apply_snapshot(
     }
 }
 
+fn note_authority_state(logger: &mut Logger, authority_down: &mut bool, down: bool) {
+    if *authority_down == down {
+        return;
+    }
+    logger.log(if down {
+        "event authority_error"
+    } else {
+        "event authority_recovered"
+    });
+    *authority_down = down;
+}
+
 fn poll_authority(
     runtime_dir: &Path,
     snapshot: &mut Snapshot,
@@ -1366,18 +1385,10 @@ fn poll_authority(
 ) {
     match fetch_snapshot(runtime_dir) {
         Ok(next) => {
-            if *authority_down {
-                logger.log("event authority_recovered");
-                *authority_down = false;
-            }
+            note_authority_state(logger, authority_down, false);
             apply_snapshot(next, snapshot, clients, holds, now, logger);
         }
-        Err(_) => {
-            if !*authority_down {
-                logger.log("event authority_error");
-                *authority_down = true;
-            }
-        }
+        Err(_) => note_authority_state(logger, authority_down, true),
     }
 }
 
@@ -1400,28 +1411,19 @@ fn service_watch(
             *watch = None;
             match hypr::parse_state_response(&response) {
                 Ok(next) => {
-                    if *authority_down {
-                        logger.log("event authority_recovered");
-                        *authority_down = false;
-                    }
+                    note_authority_state(logger, authority_down, false);
                     apply_snapshot(next, snapshot, clients, holds, now, logger);
                     Some(true)
                 }
                 Err(_) => {
-                    if !*authority_down {
-                        logger.log("event authority_error");
-                        *authority_down = true;
-                    }
+                    note_authority_state(logger, authority_down, true);
                     Some(false)
                 }
             }
         }
         ctl::WatchEvent::Ready(Err(_)) => {
             *watch = None;
-            if !*authority_down {
-                logger.log("event authority_error");
-                *authority_down = true;
-            }
+            note_authority_state(logger, authority_down, true);
             Some(false)
         }
     }
@@ -1448,10 +1450,7 @@ fn arm_watch(
             *backoff = base;
         }
         Err(_) => {
-            if !*authority_down {
-                logger.log("event authority_error");
-                *authority_down = true;
-            }
+            note_authority_state(logger, authority_down, true);
             *retry_at = now + *backoff;
             *backoff = (*backoff * 2).min(Duration::from_millis(MAX_WATCH_BACKOFF_MS));
         }
@@ -1589,12 +1588,12 @@ fn shim_socket_path(instance: Option<&str>, discover: bool) -> Result<PathBuf, &
     Ok(socket)
 }
 
-fn shim_request_bounded(
+fn shim_exchange(
     path: &Path,
     request: &str,
     timeout: Duration,
-    text: bool,
-) -> Result<String, &'static str> {
+    max_bytes: usize,
+) -> Result<Vec<u8>, &'static str> {
     let mut stream = UnixStream::connect(path).map_err(|_| "socket_unavailable")?;
     stream
         .set_read_timeout(Some(timeout))
@@ -1609,16 +1608,23 @@ fn shim_request_bounded(
         .shutdown(Shutdown::Write)
         .map_err(|_| "socket_shutdown_failed")?;
     let mut out = Vec::new();
-    let mut limited = Read::take(
-        &mut stream,
-        (hyprctl::MAX_RESPONSE_BYTES as u64).saturating_add(1),
-    );
+    let mut limited = Read::take(&mut stream, (max_bytes as u64).saturating_add(1));
     limited
         .read_to_end(&mut out)
         .map_err(|_| "socket_read_failed")?;
-    if out.len() > hyprctl::MAX_RESPONSE_BYTES {
+    if out.len() > max_bytes {
         return Err("response_too_large");
     }
+    Ok(out)
+}
+
+fn shim_request_bounded(
+    path: &Path,
+    request: &str,
+    timeout: Duration,
+    text: bool,
+) -> Result<String, &'static str> {
+    let out = shim_exchange(path, request, timeout, hyprctl::MAX_RESPONSE_BYTES)?;
     if !text {
         if out.is_empty() {
             return Err("response_empty");
@@ -1658,30 +1664,7 @@ fn shim_eval_socket_path() -> Result<PathBuf, &'static str> {
 }
 
 fn shim_eval_request(path: &Path, request: &str) -> Result<String, &'static str> {
-    let mut stream = UnixStream::connect(path).map_err(|_| "socket_unavailable")?;
-    stream
-        .set_read_timeout(Some(EVAL_SHIM_TIMEOUT))
-        .map_err(|_| "socket_timeout_setup_failed")?;
-    stream
-        .set_write_timeout(Some(EVAL_SHIM_TIMEOUT))
-        .map_err(|_| "socket_timeout_setup_failed")?;
-    stream
-        .write_all(request.as_bytes())
-        .map_err(|_| "socket_write_failed")?;
-    stream
-        .shutdown(Shutdown::Write)
-        .map_err(|_| "socket_shutdown_failed")?;
-    let mut out = Vec::new();
-    let mut limited = Read::take(
-        &mut stream,
-        (MAX_EVAL_RESPONSE_BYTES as u64).saturating_add(1),
-    );
-    limited
-        .read_to_end(&mut out)
-        .map_err(|_| "socket_read_failed")?;
-    if out.len() > MAX_EVAL_RESPONSE_BYTES {
-        return Err("response_too_large");
-    }
+    let out = shim_exchange(path, request, EVAL_SHIM_TIMEOUT, MAX_EVAL_RESPONSE_BYTES)?;
     let text = String::from_utf8(out).map_err(|_| "response_invalid")?;
     let trimmed = text.trim_end_matches('\n');
     if trimmed.is_empty() || trimmed.bytes().any(|byte| !(0x20..=0x7e).contains(&byte)) {
@@ -1820,6 +1803,16 @@ fn execute_shim(command: hyprctl::Command, instance: Option<&str>) -> Result<Str
         hyprctl::Command::PluginList => {
             validate_instance()?;
             Ok("[]".to_string())
+        }
+        hyprctl::Command::Version { json } => {
+            let path = resolve(false)?;
+            if json {
+                shim_checked(&path, "j/version", "version", |response| {
+                    response.starts_with('{') && response.ends_with('}')
+                })
+            } else {
+                shim_request_text(&path, "version").map_err(|code| code.to_string())
+            }
         }
         hyprctl::Command::BatchDispatch(expressions) => {
             let path = resolve(false)?;

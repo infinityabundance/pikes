@@ -10,6 +10,8 @@ mod common;
 mod protocol;
 #[path = "../src/compat_adapter/rule_expr.rs"]
 mod rule_expr;
+#[path = "../src/compat_adapter/state.rs"]
+mod state;
 
 use std::collections::BTreeMap;
 use std::fs::File;

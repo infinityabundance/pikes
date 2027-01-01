@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -87,12 +87,16 @@ impl AdapterProc {
         signature: &str,
         interval_ms: Option<u64>,
     ) -> Self {
+        Self::spawn_in(&sess.runtime_dir, xdg, signature, interval_ms)
+    }
+
+    fn spawn_in(runtime_dir: &Path, xdg: &Path, signature: &str, interval_ms: Option<u64>) -> Self {
         let log_path = xdg.join(format!("adapter-{signature}.log"));
         let mut command = Command::new(env!("CARGO_BIN_EXE_pikes-compat-hypr"));
         command
             .env("XDG_RUNTIME_DIR", xdg)
             .arg("--runtime-dir")
-            .arg(&sess.runtime_dir)
+            .arg(runtime_dir)
             .arg("--signature")
             .arg(signature);
         if let Some(interval_ms) = interval_ms {
@@ -661,6 +665,23 @@ fn hypr_ipc_serves_state_dispatch_events_and_refusals() {
     // and a half-closed request client must receive one complete response.
     assert_eq!(adapter.request("j/status", false), STATUS_JSON);
     assert_eq!(adapter.request("j/status", true), STATUS_JSON);
+    let version = adapter.request("j/version", false);
+    assert!(
+        version.starts_with("{\"compositor\":\"pikes\",\"version\":\"") && version.ends_with('}'),
+        "j/version: {version:?}"
+    );
+    assert!(version.contains("\"commit\":\"unknown\""));
+    assert!(version.contains("\"date\":\"unknown\""));
+    assert!(!version.contains("Hyprland") && !version.contains("hyprland"));
+    let plain_version = adapter.request("version", false);
+    assert!(
+        plain_version.starts_with(&format!("pikes {} ", env!("CARGO_PKG_VERSION")))
+            && plain_version.contains("compositor: pikes")
+            && plain_version.contains("commit: unknown"),
+        "version plain: {plain_version:?}"
+    );
+    assert_eq!(adapter.request("j/version extra", false), "unknown request");
+    assert_eq!(adapter.request("version\n", false), "invalid request");
 
     let monitors = adapter.request("j/monitors", false);
     assert!(monitors.starts_with('[') && monitors.ends_with(']'));
@@ -2337,6 +2358,29 @@ fn hyprctl_shim_serves_closed_subset_and_forwards_adapter_requests() {
         assert!(stderr.is_empty());
         assert_eq!(stdout, "[]\n");
     }
+
+    // Truthful version query forwarded to the adapter (json and plain).
+    for args in [["-j", "version"], ["version", "-j"]] {
+        let (ok, stdout, stderr) = run_shim(&link, &work, &args, Some(&xdg), Some(&signature));
+        assert!(ok, "version failed: {stderr}");
+        assert!(stderr.is_empty());
+        assert!(
+            stdout.starts_with("{\"compositor\":\"pikes\"")
+                && stdout.ends_with("}\n")
+                && stdout.contains("\"commit\":\"unknown\"")
+                && stdout.contains("\"date\":\"unknown\""),
+            "version json: {stdout:?}"
+        );
+    }
+    let (ok, stdout, stderr) = run_shim(&link, &work, &["version"], Some(&xdg), Some(&signature));
+    assert!(ok, "plain version failed: {stderr}");
+    assert!(stderr.is_empty());
+    assert!(
+        stdout.starts_with(&format!("pikes {} ", env!("CARGO_PKG_VERSION")))
+            && stdout.contains("commit: unknown")
+            && stdout.ends_with('\n'),
+        "version plain: {stdout:?}"
+    );
 
     // Single seat with authority-backed default US layout (stub-backed seat).
     let (ok, stdout, stderr) = run_shim(
@@ -6018,4 +6062,89 @@ fn hypr_ipc_exact_stock_shell_launcher_dispatch_marks_locker_launcher_role() {
         "hypr marked launcher child reaped",
     )
     .expect("hypr marked launcher child reaped");
+}
+
+fn fake_authority_state(output: &str) -> String {
+    format!(
+        "ok\nv=1\nsession_id=0123456789abcdef\npid=1000\nwl_socket=wayland-0\nsession_time=1700000000\noutput_name={output}\noutput_width=320\noutput_height=240\noutput_scale=1\nwm=1\nworkspace=1\nworkspace_count=1\nworkspace_entry=1,1,0\nfocus_key=-\nfocus_app_hex=\nfocus_title_hex=\npointer_x=-1\npointer_y=-1\nlocked=0\nlock_phase=unlocked\nwm_layout=dwindle\nwm_gaps_in=0\nwm_gaps_out=0\nwm_border_size=0\ndecoration_rounding=0\nanimations_enabled=0\ndecoration_blur=0\ndecoration_shadow=0\nmisc_disable_autoreload=1\ndebug_suppress_errors=0\nkeymap_layout=us\nkeymap_variant=\nusable_area=0,0,320,240\nwindows_total=0\nwindows_emitted=0\ntruncated=0\nend\n"
+    )
+}
+
+fn spawn_fake_authority(
+    runtime_dir: &Path,
+    output: Arc<Mutex<String>>,
+) -> (Arc<AtomicBool>, thread::JoinHandle<()>) {
+    let listener = UnixListener::bind(runtime_dir.join("ctl.sock")).expect("bind fake ctl.sock");
+    listener
+        .set_nonblocking(true)
+        .expect("nonblocking fake ctl listener");
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_thread = stop.clone();
+    let handle = thread::spawn(move || {
+        while !stop_thread.load(Ordering::Relaxed) {
+            let (mut stream, _) = match listener.accept() {
+                Ok(pair) => pair,
+                Err(err) if err.kind() == ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(1));
+                    continue;
+                }
+                Err(_) => break,
+            };
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(1)));
+            let _ = stream.set_write_timeout(Some(Duration::from_secs(1)));
+            let mut request = String::new();
+            let _ = BufReader::new(&stream).read_line(&mut request);
+            let request = request.trim_end();
+            let response =
+                if request.starts_with("omarchy-state") || request.starts_with("omarchy-watch") {
+                    fake_authority_state(&output.lock().expect("fake output state"))
+                } else if request.starts_with("session-identity") {
+                    "ok identity\n".to_string()
+                } else {
+                    "err unknown command\n".to_string()
+                };
+            let _ = stream.write_all(response.as_bytes());
+            let _ = stream.shutdown(Shutdown::Both);
+        }
+    });
+    (stop, handle)
+}
+
+#[test]
+fn hypr_ipc_emits_monitor_removed_and_added_on_output_identity_change() {
+    let runtime =
+        std::env::temp_dir().join(format!("pikes-hypr-monitor-events-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&runtime);
+    fs::create_dir_all(&runtime).expect("create fake authority runtime");
+    let output = Arc::new(Mutex::new("HEADLESS-1".to_string()));
+    let (stop, handle) = spawn_fake_authority(&runtime, output.clone());
+    let xdg = runtime.join("xdg");
+    DirBuilder::new()
+        .mode(0o700)
+        .create(&xdg)
+        .expect("create fake xdg dir");
+    let signature = format!("hypr-monitor-{}", std::process::id());
+    let mut adapter = AdapterProc::spawn_in(&runtime, &xdg, &signature, Some(20));
+    let mut events = EventReader::connect(&adapter.event_socket);
+
+    *output.lock().expect("fake output state") = "HEADLESS-2".to_string();
+    events.wait_exact("monitorremoved>>HEADLESS-1");
+    events.wait_exact("monitorremovedv2>>0,HEADLESS-1,Pikes Software Headless");
+    events.wait_exact("monitoradded>>HEADLESS-2");
+    events.wait_exact("monitoraddedv2>>0,HEADLESS-2,Pikes Software Headless");
+    events.wait_exact("configreloaded>>");
+
+    // A static output emits nothing (the event socket has no initial replay).
+    events.clear();
+    thread::sleep(Duration::from_millis(120));
+    events.pump();
+    assert!(
+        events.lines.is_empty(),
+        "static output replayed events: {:?}",
+        events.lines
+    );
+    adapter.kill();
+    stop.store(true, Ordering::Relaxed);
+    let _ = handle.join();
+    let _ = fs::remove_dir_all(&runtime);
 }

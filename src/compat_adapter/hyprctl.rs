@@ -11,6 +11,8 @@
 //! * `-j monitors|clients|workspaces|status|activewindow|activeworkspace`
 //!   (flag before or after the command) forwarded unchanged over the existing
 //!   `.socket.sock` requests.
+//! * `version` and `-j version` forwarded as the truthful bounded adapter
+//!   `version`/`j/version` queries (Pikes identity, unknown commit/date).
 //! * `cursorpos [-j]` forwarding `cursorpos`/`j/cursorpos` (optional flag
 //!   before or after, exactly one command word) and validating the exact
 //!   bounded plain `"x, y"` or JSON object response before printing it.
@@ -42,6 +44,8 @@
 //!
 //! Arguments are bounded in count/length/total bytes and restricted to
 //! printable ASCII without control characters. Output JSON bytes are stable.
+
+pub use crate::hypr::json_string;
 
 use std::fmt::Write as _;
 
@@ -240,6 +244,7 @@ pub enum Command {
     Devices,
     DevicesPlain,
     PluginList,
+    Version { json: bool },
     Reload,
     ConfigErrors,
 }
@@ -475,6 +480,7 @@ pub fn parse_args(args: &[String]) -> Result<Command, ShmError> {
             }
             Ok(Command::PluginList)
         }
+        "version" if words.len() == 1 => Ok(Command::Version { json }),
         "cursorpos" if words.len() == 1 => Ok(Command::CursorPos { json }),
         "cursorpos" => Err(ShmError::Usage),
         "getoption" => {
@@ -614,26 +620,6 @@ pub fn parse_invocation(args: &[String]) -> Result<(Option<String>, Command), Sh
 /// newline; the binary writes one CLI newline).
 pub fn batch_json(chunks: &[String]) -> String {
     chunks.join("\n\n")
-}
-
-pub fn json_string(value: &str) -> String {
-    let mut out = String::with_capacity(value.len() + 2);
-    out.push('"');
-    for ch in value.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if c.is_control() => {
-                let _ = write!(out, "\\u{:04x}", c as u32);
-            }
-            c => out.push(c),
-        }
-    }
-    out.push('"');
-    out
 }
 
 fn layout_description(layout: &str, variant: &str) -> String {
@@ -823,6 +809,19 @@ mod tests {
             Ok(Command::ConfigErrors)
         );
         assert_eq!(
+            parse_args(&args(&["version"])),
+            Ok(Command::Version { json: false })
+        );
+        assert_eq!(
+            parse_args(&args(&["-j", "version"])),
+            Ok(Command::Version { json: true })
+        );
+        assert_eq!(
+            parse_args(&args(&["version", "-j"])),
+            Ok(Command::Version { json: true })
+        );
+        assert!(parse_args(&args(&["version", "extra"])).is_err());
+        assert_eq!(
             parse_invocation(&args(&["--instance", "0", "reload"])),
             Ok((Some("0".to_string()), Command::Reload))
         );
@@ -852,6 +851,7 @@ mod tests {
             vec!["-j", "plugin"],
             vec!["plugin", "list"],
             vec!["-j", "plugin", "load", "x"],
+            vec!["version", "extra"],
         ] {
             assert!(
                 parse_invocation(&args(&bad)).is_err(),

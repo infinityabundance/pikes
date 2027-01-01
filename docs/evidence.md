@@ -20104,3 +20104,25 @@ no host devices, no Python). Artifacts are fresh under `lab/artifacts/`.
   clippy still reports pre-existing unrelated `unusual_byte_groupings` errors
   in `src/session/adapter_ipc.rs` test literals (changed targets clippy-clean);
   inventory now 63 Implemented / 16 Partial / 28 Missing, 0 Verified parity.
+
+## D271 — Global-shortcut dispatch, monitor wire events and truthful version query
+
+- **Validation actually run.** Subagent change independently reviewed and
+  re-verified: `./lab/run fmt` exit 0; lab shell focused targets
+  `pikes-compat-hypr` 35/0, `hypr_ipc_adapter` 36/0,
+  `hyprland_global_shortcuts` 6/0, `omarchy_commands` 13/0 and
+  `sh /pikes/lab/ipc_consumer_audit.sh`: `rows=107 citations=188
+  content_matches=107 citation_matches=188 evidence_symbols=46
+  uncovered_dynamic=0 uncovered_companion=0 pinned_quickshell=0.3.2
+  verdict=PASS`; full `./lab/run test` PASS (`test-1798809798`, 67 s,
+  peak 538,787,840 B, oom_kill 0) 1,037/0/61; `./lab/run budget` PASS:
+  authority 52,294/52,400, adapter Rust 13,435/13,450, lua shim 2,201/2,250,
+  renderer 2,397/2,400, deployment 72,631/72,800, `budget_verdict=PASS`
+  (`budget-1798809868`); targeted clippy on changed targets clean.
+- **Non-claims.** The Q97 test proves real protocol activation through the real
+  adapter process, not the real Omarchy shell menu; monitor events are proven
+  in the pure diff and adapter stream (real kernel hotplug, multi-output monitor
+  ids, real `omarchy-hyprland-monitor-watch` end-to-end and differential rows
+  remain open); `j/version` `compositor_query_ready` in the rebuilt QEMU
+  comparison workload was not rerun; inventory now 64 Implemented / 16 Partial
+  / 27 Missing, 0 Verified parity.

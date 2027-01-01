@@ -11,8 +11,11 @@
 //! `j/workspaces`, `j/clients`, `j/activewindow`, `activewindow`,
 //! `j/activeworkspace`, `j/layers`, `j/instances`, `j/devices`, `devices`,
 //! `plugin list[-j]`, `j/locked`, `locked`, `j/cursorpos`, `cursorpos`,
-//! `dispatch <expr>`) is served from a live authority `omarchy-state`
-//! snapshot (lock-sensitive monitor/option/device queries fetch live). Plain
+//! `j/version`, `version`, `dispatch <expr>`) is served from a live authority
+//! `omarchy-state` snapshot (lock-sensitive monitor/option/device queries
+//! fetch live). `j/version`/`version` report truthful Pikes identity only
+//! (`compositor=pikes`, Cargo package version, unknown commit/date; no
+//! fabricated Hyprland metadata). Plain
 //! `activewindow` returns the Hyprland window text or `Invalid`, plain
 //! `monitors`/`devices` return bounded field-shaped text, `cursorpos` returns
 //! the `"x, y"` form, `plugin list` truthfully reports no plugins and
@@ -38,6 +41,11 @@
 //!   `hl.dsp.focus({ window = hl.get_window("address:<hex>") })`
 //! * `hl.dsp.focus({ direction = "l"|"r"|"u"|"d" })`
 //! * `hl.dsp.layout("togglesplit")` (other layout actions rejected)
+//! * `hl.dsp.global("<app_id>:<name>")` (bounded `app_id:name` target validated
+//!   with the shared adapter rule set -> authority `omarchy-global-shortcut
+//!   <target>`, which emits a complete press/release activation pair to live
+//!   matching global-shortcut resources; no live match is still an accepted
+//!   dispatch `ok` and never claims the shortcut ran)
 //! * `hl.dsp.window.swap({ direction = "l"|"r"|"u"|"d" })`
 //! * `hl.dsp.window.set_prop({ prop = "no_anim", value = "1"|"unset",
 //!   window = <window ref> })` (Pikes has no animations: ok no-op)
@@ -94,7 +102,7 @@
 //! `maximized` as a
 //! `fullscreen` mode, unknown/extra/duplicate fields, malformed/overflowing
 //! integers, escapes, control characters, multiline Lua functions, other
-//! `hl.dsp.layout` actions, `hl.dsp.global`, `hl.dsp.exec_cmd` option objects,
+//! `hl.dsp.layout` actions, other `hl.dsp.global` spellings, `hl.dsp.exec_cmd` option objects,
 //! `window.tag` missing sign/invalid/oversized name,
 //! `hl.config`, `hl.window_rule`, arbitrary `eval` expressions (the pinned
 //! minimize focus-without-warp template is translated by the external
@@ -105,7 +113,10 @@
 //! Event socket (`<event>>>data\n`, no initial replay)
 //! ------------------------------------------------
 //! `diff_events` emits a deterministic, bounded sequence for changed fields.
-//! Order: `configreloaded` (output/usable area), new workspaces
+//! Order: `monitorremoved`/`monitorremovedv2` then `monitoradded`/
+//! `monitoraddedv2` when the output name changes (id 0, exact names and the
+//! `Pikes Software Headless` description; no fabricated EDID data, no replay
+//! while the output is unchanged), `configreloaded` (output/usable area), new workspaces
 //! (`createworkspacev2`, including a newly occupied named special with its
 //! synthetic negative id and `special:<name>` before moves/active events),
 //! active workspace
@@ -132,6 +143,8 @@ use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
 pub const STATUS_JSON: &str = "{\"configProvider\":\"lua\"}";
+
+pub const MONITOR_DESCRIPTION: &str = "Pikes Software Headless";
 
 #[path = "state.rs"]
 mod state;
@@ -193,6 +206,7 @@ pub enum Request {
     Devices,
     DevicesPlain,
     PluginList { json: bool },
+    Version { json: bool },
     Locked { json: bool },
     GetProp { window: String, prop: GetPropKind },
     Dispatch(String),
@@ -213,6 +227,7 @@ pub enum DispatchAction {
     FocusCycle(bool),
     Group(&'static str),
     GroupActive(u32),
+    GlobalShortcut(String),
     ToggleSplit,
     SwapDirection(Direction),
     MoveWindow {
@@ -301,6 +316,9 @@ impl DispatchAction {
             )),
             DispatchAction::Group(action) => Some(format!("omarchy-group {action}")),
             DispatchAction::GroupActive(index) => Some(format!("omarchy-group active {index}")),
+            DispatchAction::GlobalShortcut(target) => {
+                Some(format!("omarchy-global-shortcut {target}"))
+            }
             DispatchAction::ToggleSplit => Some("omarchy-toggle-split".to_string()),
             DispatchAction::SwapDirection(direction) => {
                 Some(format!("omarchy-swap-direction {}", direction.label()))
@@ -385,25 +403,6 @@ impl DispatchAction {
     }
 }
 
-fn push_json_string(out: &mut String, value: &str) {
-    out.push('"');
-    for ch in value.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if c.is_control() => {
-                use std::fmt::Write as _;
-                let _ = write!(out, "\\u{:04x}", c as u32);
-            }
-            c => out.push(c),
-        }
-    }
-    out.push('"');
-}
-
 fn clamp_reserved(value: i64, max: i64) -> i64 {
     value.clamp(0, max)
 }
@@ -416,6 +415,24 @@ fn synthetic_physical_mm(pixels: u32) -> u64 {
 /// `j/status` response (Quickshell treats `configProvider=lua` as Lua mode).
 pub fn status_json() -> String {
     STATUS_JSON.to_string()
+}
+
+/// Truthful `j/version` object: Pikes identity only. This build embeds no VCS
+/// revision/date, so those fields are explicitly `unknown` rather than
+/// fabricating Hyprland commit data.
+pub fn version_json() -> String {
+    format!(
+        "{{\"compositor\":\"pikes\",\"version\":\"{}\",\"commit\":\"unknown\",\"date\":\"unknown\",\"branch\":\"unknown\",\"dirty\":false,\"tag\":\"\",\"commits\":0,\"flags\":[],\"configProvider\":\"lua\"}}",
+        env!("CARGO_PKG_VERSION")
+    )
+}
+
+/// Truthful plain `version` reply in the same spirit as Hyprland's.
+pub fn version_plain() -> String {
+    format!(
+        "pikes {} (compositor: pikes, commit: unknown, date: unknown)",
+        env!("CARGO_PKG_VERSION")
+    )
 }
 
 /// Parse the bounded authority `omarchy-configerrors` reply (`ok`,
@@ -544,7 +561,9 @@ pub fn monitors_json(snapshot: &Snapshot) -> String {
     let mut out = String::new();
     out.push_str("[{\"id\":0,\"name\":");
     push_json_string(&mut out, &snapshot.output_name);
-    out.push_str(",\"description\":\"Pikes Software Headless\",\"make\":\"Pikes\",\"model\":\"Software Headless\",\"serial\":\"\"");
+    out.push_str(",\"description\":\"");
+    out.push_str(MONITOR_DESCRIPTION);
+    out.push_str("\",\"make\":\"Pikes\",\"model\":\"Software Headless\",\"serial\":\"\"");
     out.push_str(",\"x\":0,\"y\":0");
     let _ = write!(
         out,
@@ -599,7 +618,7 @@ pub fn monitors_plain(snapshot: &Snapshot, _all: bool) -> String {
         .map(|entry| format!("special:{} ({})", entry.name, entry.name))
         .unwrap_or_default();
     format!(
-        "Monitor {} (ID 0):\n\t{}x{}@60.00000 at 0x0\n\tdescription: Pikes Software Headless\n\tmake: Pikes\n\tmodel: Software Headless\n\tphysical size (mm): {physical_width}x{physical_height}\n\tserial: \n\tactive workspace: {} ({})\n\tspecial workspace: {}\n\treserved: {left} {top} {right} {bottom}\n\tscale: {}.0\n\ttransform: 0\n\tfocused: yes\n\tdpmsStatus: 1\n\tvrr: false\n\tdisabled: no\n\tcurrentFormat: XRGB8888\n\tmirrorOf: none\n\n",
+        "Monitor {} (ID 0):\n\t{}x{}@60.00000 at 0x0\n\tdescription: {MONITOR_DESCRIPTION}\n\tmake: Pikes\n\tmodel: Software Headless\n\tphysical size (mm): {physical_width}x{physical_height}\n\tserial: \n\tactive workspace: {} ({})\n\tspecial workspace: {}\n\treserved: {left} {top} {right} {bottom}\n\tscale: {}.0\n\ttransform: 0\n\tfocused: yes\n\tdpmsStatus: 1\n\tvrr: false\n\tdisabled: no\n\tcurrentFormat: XRGB8888\n\tmirrorOf: none\n\n",
         snapshot.output_name,
         snapshot.output_width,
         snapshot.output_height,
@@ -1017,6 +1036,18 @@ pub fn diff_events(previous: &Snapshot, next: &Snapshot) -> Vec<String> {
         return events;
     }
     let mut events = Vec::new();
+    if previous.output_name != next.output_name {
+        events.push(format!("monitorremoved>>{}", previous.output_name));
+        events.push(format!(
+            "monitorremovedv2>>0,{},{}",
+            previous.output_name, MONITOR_DESCRIPTION
+        ));
+        events.push(format!("monitoradded>>{}", next.output_name));
+        events.push(format!(
+            "monitoraddedv2>>0,{},{}",
+            next.output_name, MONITOR_DESCRIPTION
+        ));
+    }
     if previous.output_name != next.output_name
         || previous.output_width != next.output_width
         || previous.output_height != next.output_height
@@ -1175,6 +1206,8 @@ pub fn classify_request(bytes: &[u8]) -> Request {
         "devices" => Request::DevicesPlain,
         "plugin list -j" | "j/plugin list" => Request::PluginList { json: true },
         "plugin list" => Request::PluginList { json: false },
+        "j/version" => Request::Version { json: true },
+        "version" => Request::Version { json: false },
         "j/locked" => Request::Locked { json: true },
         "locked" => Request::Locked { json: false },
         "reload" => Request::Reload,
@@ -1703,6 +1736,11 @@ pub fn parse_dispatch(
     if path.as_slice() == ["layout"] {
         single_string_action(&mut parser, |action| action == "togglesplit")?;
         return Ok(DispatchAction::ToggleSplit);
+    }
+    if path.as_slice() == ["global"] {
+        let target =
+            single_string_action(&mut parser, |target| global_target_parts(target).is_some())?;
+        return Ok(DispatchAction::GlobalShortcut(target));
     }
     let fields = parser.parse_fields()?;
     finish_call(&mut parser)?;
@@ -2738,6 +2776,51 @@ mod tests {
     }
 
     #[test]
+    fn events_monitor_identity_change_emits_removed_and_added_pairs() {
+        let previous = snap("s1", 1, None, Vec::new());
+        assert!(diff_events(&previous, &previous).is_empty());
+        let mut next = previous.clone();
+        next.output_name = "HEADLESS-2".to_string();
+        assert_eq!(
+            diff_events(&previous, &next),
+            vec![
+                "monitorremoved>>HEADLESS-1".to_string(),
+                "monitorremovedv2>>0,HEADLESS-1,Pikes Software Headless".to_string(),
+                "monitoradded>>HEADLESS-2".to_string(),
+                "monitoraddedv2>>0,HEADLESS-2,Pikes Software Headless".to_string(),
+                "configreloaded>>".to_string(),
+            ]
+        );
+        assert_eq!(
+            diff_events(&next, &previous),
+            vec![
+                "monitorremoved>>HEADLESS-2".to_string(),
+                "monitorremovedv2>>0,HEADLESS-2,Pikes Software Headless".to_string(),
+                "monitoradded>>HEADLESS-1".to_string(),
+                "monitoraddedv2>>0,HEADLESS-1,Pikes Software Headless".to_string(),
+                "configreloaded>>".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn version_query_is_truthful_pikes_identity() {
+        let version = env!("CARGO_PKG_VERSION");
+        assert_eq!(
+            version_json(),
+            format!(
+                "{{\"compositor\":\"pikes\",\"version\":\"{version}\",\"commit\":\"unknown\",\"date\":\"unknown\",\"branch\":\"unknown\",\"dirty\":false,\"tag\":\"\",\"commits\":0,\"flags\":[],\"configProvider\":\"lua\"}}"
+            )
+        );
+        assert!(!version_json().contains("Hyprland") && !version_json().contains("hyprland"));
+        assert_eq!(
+            version_plain(),
+            format!("pikes {version} (compositor: pikes, commit: unknown, date: unknown)")
+        );
+        assert!(!version_plain().contains("Hyprland") && !version_plain().contains("hyprland"));
+    }
+
+    #[test]
     fn events_sanitize_control_and_class_commas() {
         let mut bad = win(1, "1:10", 1, "bad,class\nx", "line\nbreak\r", false, false);
         bad.app_id = "bad,class\nx".to_string();
@@ -3065,6 +3148,14 @@ mod tests {
                 Some("omarchy-alter-zorder 26 bottom"),
             ),
             (
+                "hl.dsp.global(\"omarchy:menu.root\")",
+                Some("omarchy-global-shortcut omarchy:menu.root"),
+            ),
+            (
+                "hl.dsp.global(\"omarchy:panelAt.right:1\")",
+                Some("omarchy-global-shortcut omarchy:panelAt.right:1"),
+            ),
+            (
                 "o.universal_paste",
                 Some("omarchy-adapter-action universal_paste"),
             ),
@@ -3350,6 +3441,19 @@ mod tests {
             "hl.dsp.layout({ action = \"togglesplit\" })",
             "hl.dsp.layout()",
             "hl.dsp.global(\"fullscreen\")",
+            "hl.dsp.global(\"\")",
+            "hl.dsp.global(\"omarchy\")",
+            "hl.dsp.global(\":menu.root\")",
+            "hl.dsp.global(\"omarchy:\")",
+            "hl.dsp.global(\"omarchy:bad name\")",
+            "hl.dsp.global(\"omarchy:bad;name\")",
+            "hl.dsp.global(\"omarchy:bad/name\")",
+            "hl.dsp.global(\"omarchy:bad'name\")",
+            "hl.dsp.global(\"omarchy:bad\\\\name\")",
+            "hl.dsp.global(\"omarchy:menu.root\", \"extra\")",
+            "hl.dsp.global({ target = \"omarchy:menu.root\" })",
+            "hl.dsp.global('omarchy:menu.root')",
+            "hl.dsp.global(42)",
             "hl.dsp.window.alter_zorder({ window = \"address:0x1a\" })",
             "hl.dsp.window.pin({ window = \"address:0x1a\", action = \"set\" })",
             "hl.dsp.window.tag({ window = \"address:0x1a\" })",
@@ -3415,7 +3519,7 @@ mod tests {
             "hl.dsp.focus({ workspace = \"HEADLESS-\\x31\" })",
             "hl.dsp.focus({ workspace = \"1\" })\n",
             "hl.dsp.focus({ workspace = '1' })",
-            "hl.dsp.focus({ workspace = \"1\"",
+            "hl.dsp.focus({ workspace = \"1\""
         ];
         for expression in rejected {
             assert!(
@@ -3423,6 +3527,16 @@ mod tests {
                 "expression must be rejected: {expression:?}"
             );
         }
+        let long = format!("hl.dsp.global(\"omarchy:{}\")", "a".repeat(129));
+        assert!(
+            parse_dispatch(&long, &snapshot).is_err(),
+            "overlong global target must be rejected"
+        );
+        let app_long = format!("hl.dsp.global(\"{}:root\")", "a".repeat(129));
+        assert!(
+            parse_dispatch(&app_long, &snapshot).is_err(),
+            "overlong app_id must be rejected"
+        );
         // Only the exact stock shell launcher expression maps to the bounded
         // authority locker-launcher session role; all other exec_cmd forms
         // remain rejected above.
@@ -3765,6 +3879,17 @@ mod tests {
         );
         assert_eq!(classify_request(b"j/layers"), Request::Layers);
         assert_eq!(classify_request(b"j/instances"), Request::Instances);
+        assert_eq!(
+            classify_request(b"j/version"),
+            Request::Version { json: true }
+        );
+        assert_eq!(
+            classify_request(b"version"),
+            Request::Version { json: false }
+        );
+        assert_eq!(classify_request(b"j/version extra"), Request::Unknown);
+        assert_eq!(classify_request(b"version extra"), Request::Unknown);
+        assert_eq!(classify_request(b"j/version\n"), Request::Invalid);
         assert_eq!(classify_request(b"j/cursorpos"), Request::CursorPosJson);
         assert_eq!(classify_request(b"cursorpos"), Request::CursorPosPlain);
         assert_eq!(classify_request(b"j/devices"), Request::Devices);

@@ -3710,7 +3710,7 @@ claim without evidence. Keep classifications honest and the authority razor-thin
   `input:kb_layout` and `input:kb_variant`, both implemented (Q23/Q24);
   unknown input option names remain rejected. **D259 exhaustive dynamic census
   and dispatch closure:** the independent inventory now has **107 consumer
-  contracts** (`Q01`..`Q107`): **63 Implemented / 16 Partial / 28 Missing**
+  contracts** (`Q01`..`Q107`): **64 Implemented / 16 Partial / 27 Missing**
   (3 also Environment blocked), 0 Verified parity. D269 implemented pinned
   `hl.dsp.layout("togglesplit")` (Q87) and
   `hl.dsp.window.swap({ direction = "l|r|u|d" })` (Q88) via bounded
@@ -3746,9 +3746,20 @@ claim without evidence. Keep classifications honest and the authority razor-thin
   (`omarchy-move-window`, new bounded `omarchy-workspace-relative` and
   `omarchy-workspace-previous`); Q99/Q100/Q102 are Partial: the exact pinned
   `l|r|u|d` and monitor `+1|-1` forms map to truthful single-output ok no-ops,
-  while multi-output semantics remain unmodelled. Inventory now
-  **63 Implemented / 16 Partial / 28 Missing**, 0 Verified parity. Q19 `binds`
-  and the remaining 28 Missing / 16 Partial contracts remain open.
+  while multi-output semantics remain unmodelled. **D271
+  global-shortcut replay closure:** Q97 `hl.dsp.global("<app_id>:<name>")` is
+  now Implemented: the adapter accepts exactly the bounded
+  `hl.dsp.global("<app_id>:<name>")` string form using the shared
+  `app_id:name` validator (`A-Za-z0-9_.:-`, each part <=128 bytes, total <=257)
+  and maps it to the authority's bounded `omarchy-global-shortcut <target>`
+  control command, which reuses `validate_global_target` and
+  `trigger_global_shortcut` to emit a press+release pair to matching live
+  `hyprland_global_shortcuts_v1` resources only; accepted replies are
+  `ok global-shortcut` even when no live shortcut matches (never claiming the
+  shortcut ran), while locked/no-WM dispatch is rejected and malformed/extra/
+  object/quote/backslash/control forms are rejected. Inventory now
+  **64 Implemented / 16 Partial / 27 Missing**, 0 Verified parity. Q19 `binds`
+  and the remaining 27 Missing / 16 Partial contracts remain open.
 - [ ] **Full-resolution real applications and capture.** Prove at 1440p, 4K and
   5K with real full-screen GTK, Qt, Chromium, wallpaper layer surfaces and
   multiple tiled/overlapping windows, plus capture, resizing, renderer recovery
@@ -4186,14 +4197,30 @@ claim without evidence. Keep classifications honest and the authority razor-thin
   records `compositor_query_ready=no` for the candidate because the adapter
   does not serve `j/version`/`version`; establish whether any pinned Omarchy
   consumer requires it and add a truthful bounded query if so.
+  **D271:** no pinned `/usr/share/omarchy` consumer uses `hyprctl version`;
+  the adapter now serves exact `j/version` and `version` requests and the
+  `hyprctl` shim forwards `-j version`/`version`. Responses are truthful Pikes
+  identity only (`compositor=pikes`, Cargo package version, commit/date
+  explicitly `unknown`; no fabricated Hyprland commit/build data). Unit and
+  adapter integration tests cover exact classification, response shape and
+  shim forwarding; the QEMU comparison workload has not been rerun, so the
+  differential `compositor_query_ready=yes` observation remains unverified.
 - [ ] **Event-socket and runtime-file companion contracts (D259 research):**
   stock `omarchy-hyprland-monitor-watch` subscribes to `monitoradded*`/
   `monitorremoved*` events which Pikes does not emit yet; establish truthful
   event emission (or document supported alternatives) and add it to the
   differential rows. **D260:** the adapter now writes the private
   `$XDG_RUNTIME_DIR/hypr/<sig>/hyprland.lock` with the authority PID (0600)
-  on startup; tested in `hypr_ipc_adapter`. `monitoradded*`/`monitorremoved*`
-  event emission remains open.
+  on startup; tested in `hypr_ipc_adapter`. **D271:** `hypr_ipc::diff_events`
+  now emits the standard pairs `monitorremoved>>NAME`,
+  `monitorremovedv2>>0,NAME,Pikes Software Headless`, `monitoradded>>NAME`,
+  `monitoraddedv2>>0,NAME,Pikes Software Headless` before `configreloaded>>`
+  when the output name changes between snapshots (id 0, exact name and the
+  monitor description; no replay on static output). Proven scope: pure diff
+  unit test plus adapter-stream integration with a synthetic authority
+  output-name change (and unchanged-output silence); real kernel/output
+  hotplug, multi-output monitor IDs, real `omarchy-hyprland-monitor-watch`
+  end-to-end and differential court rows remain open and unclaimed.
 - [ ] **Workspace JSON special-id parity (D258 remaining):** verify on a live
   oracle special workspace whether Hyprland reports `id: -99` in
   `j/workspaces`/clients and decide whether Pikes should adopt `-99` (all

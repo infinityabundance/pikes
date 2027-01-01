@@ -11,8 +11,7 @@ pub const ADAPTER_PROTOCOL_VERSION: u32 = 5;
 pub const HELLO_LINE: &str = "hello 5\n";
 pub const MAX_BINDINGS: usize = 1024;
 pub const MAX_ALIAS_BYTES: usize = 64;
-pub const MAX_GLOBAL_TARGET_BYTES: usize = MAX_GLOBAL_TARGET_PART_BYTES * 2 + 1;
-pub const MAX_GLOBAL_TARGET_PART_BYTES: usize = 128;
+
 pub const MAX_COMMAND_BYTES: usize = 1024;
 pub const MAX_DESCRIPTION_BYTES: usize = 256;
 pub const MAX_KEYS_BYTES: usize = 256;
@@ -2853,25 +2852,10 @@ fn validate_alias(alias: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
 }
 
-/// Validate and split a bounded global target (`app_id:name`, first colon;
-/// `A-Za-z0-9_.:-` only).
+/// Validate a bounded global target (`app_id:name`, first colon;
+/// `A-Za-z0-9_.:-` only) using the shared adapter state helper.
 fn validate_global_target(target: &str) -> bool {
-    if target.is_empty() || target.len() > MAX_GLOBAL_TARGET_BYTES {
-        return false;
-    }
-    let Some((app_id, name)) = target.split_once(':') else {
-        return false;
-    };
-    if app_id.is_empty()
-        || name.is_empty()
-        || app_id.len() > MAX_GLOBAL_TARGET_PART_BYTES
-        || name.len() > MAX_GLOBAL_TARGET_PART_BYTES
-    {
-        return false;
-    }
-    target
-        .bytes()
-        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'.' | b':' | b'-'))
+    crate::state::global_target_parts(target).is_some()
 }
 
 struct Candidate {

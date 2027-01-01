@@ -1042,6 +1042,52 @@ fn omarchy_workspace_relative_and_previous_commands_are_bounded() {
 }
 
 #[test]
+fn omarchy_global_shortcut_command_is_bounded_and_truthful() {
+    let sess = SessionProc::launch_wm(1000, 3000, None);
+    sess.wait_epoch_running(1, T);
+    let baseline_state = sess.ctl("omarchy-state");
+    for command in [
+        "omarchy-global-shortcut",
+        "omarchy-global-shortcut omarchy:menu.root extra",
+    ] {
+        assert_eq!(
+            sess.ctl(command).trim_end(),
+            "err usage: omarchy-global-shortcut TARGET",
+            "ctl {command:?}"
+        );
+    }
+    let overlong = format!("omarchy-global-shortcut omarchy:{}", "a".repeat(129));
+    for command in [
+        "omarchy-global-shortcut omarchy".to_string(),
+        "omarchy-global-shortcut :menu.root".to_string(),
+        "omarchy-global-shortcut omarchy:".to_string(),
+        "omarchy-global-shortcut omarchy:bad;name".to_string(),
+        "omarchy-global-shortcut omarchy:bad/name".to_string(),
+        "omarchy-global-shortcut omarchy:bad\"name".to_string(),
+        overlong,
+    ] {
+        assert_eq!(
+            sess.ctl(&command).trim_end(),
+            "err invalid global shortcut target",
+            "ctl {command:?}"
+        );
+    }
+    // No live shortcut resource matches, but the dispatch is accepted like
+    // Hyprland's `ok` reply and never claims the shortcut action ran.
+    for command in [
+        "omarchy-global-shortcut omarchy:menu.root",
+        "omarchy-global-shortcut omarchy:panelAt.right:1",
+    ] {
+        assert_eq!(
+            sess.ctl(command).trim_end(),
+            "ok global-shortcut",
+            "ctl {command:?}"
+        );
+    }
+    assert_eq!(sess.ctl("omarchy-state"), baseline_state);
+}
+
+#[test]
 fn omarchy_window_commands_fail_closed_without_wm() {
     let sess = SessionProc::launch(1000, 3000, None);
     sess.wait_epoch_running(1, T);
@@ -1062,6 +1108,7 @@ fn omarchy_window_commands_fail_closed_without_wm() {
         "omarchy-set-window-opaque 1 true",
         "omarchy-resize-window 1 -80 0",
         "omarchy-adapter-action universal_paste",
+        "omarchy-global-shortcut omarchy:menu.root",
     ] {
         let response = sess.ctl(command);
         assert_eq!(response.trim_end(), "err wm disabled", "ctl {command:?}");
@@ -1120,6 +1167,7 @@ fn omarchy_window_commands_reject_while_locked() {
         format!("omarchy-set-window-opaque {id} true"),
         format!("omarchy-resize-window {id} -80 0"),
         "omarchy-adapter-action universal_paste".to_string(),
+        "omarchy-global-shortcut omarchy:menu.root".to_string(),
     ] {
         let response = sess.ctl(&command);
         assert_eq!(response.trim_end(), "err locked", "ctl {command:?}");
