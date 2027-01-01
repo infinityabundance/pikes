@@ -648,6 +648,31 @@ impl SessionState {
                 self.trigger_global_shortcut(target, false);
                 "ok global-shortcut\n".to_string()
             }
+            Some("omarchy-pointer-warp") => {
+                let [x, y] =
+                    required_args::<2>(&mut parts, "err usage: omarchy-pointer-warp X Y\n")?;
+                let (Ok(x), Ok(y)) = (x.parse::<i32>(), y.parse::<i32>()) else {
+                    return Err("err invalid pointer coordinate\n".into());
+                };
+                // The pinned capture-region warp is an in-output position;
+                // reject negatives, overflow and positions outside the
+                // authority output geometry before touching pointer focus.
+                if x < 0
+                    || y < 0
+                    || x >= self.output_width() as i32
+                    || y >= self.output_height() as i32
+                {
+                    return Err("err pointer out of range\n".into());
+                }
+                // Like the other omarchy-* window/focus commands, the warp
+                // mutates authority focus state, so it follows the shared
+                // wm-disabled/locked guard rather than bypassing input routing.
+                self.wm_control_ready()?;
+                if self.synthetic_pointer_move(x, y).is_err() {
+                    return Err("err pointer out of range\n".into());
+                }
+                format!("ok wm-pointer-warp {x} {y}\n")
+            }
             Some("omarchy-close-window") => {
                 let id = self.dispatch_window_command(
                     parts,

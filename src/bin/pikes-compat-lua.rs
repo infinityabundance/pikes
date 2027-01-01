@@ -17,6 +17,8 @@
 
 #[path = "../compat_adapter/ctl.rs"]
 mod ctl;
+#[path = "../compat_adapter/log.rs"]
+mod log;
 #[path = "../compat_adapter/policy.rs"]
 mod policy;
 #[path = "../compat_adapter/protocol.rs"]
@@ -30,10 +32,10 @@ mod state;
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::env;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::Shutdown;
-use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -47,6 +49,7 @@ use rustix::net::sockopt::socket_peercred;
 use rustix::process::geteuid;
 
 use ctl::next_value;
+use log::{log_escape, Logger};
 use protocol::{
     decode_callback_target, encode_install_with_env_reload, encode_policy_result,
     parse_eval_request, parse_hello_response, parse_install_error, parse_install_response,
@@ -196,24 +199,6 @@ fn kill_process_group(pid: u32) {
         .status();
 }
 
-fn log_escape(value: &str) -> String {
-    let mut out = String::new();
-    for ch in value.chars() {
-        match ch {
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if c.is_control() => out.push('?'),
-            c => out.push(c),
-        }
-        if out.len() >= 640 {
-            out.push('…');
-            break;
-        }
-    }
-    out
-}
-
 fn runtime_reason(raw: &str) -> String {
     let value = raw.trim().strip_prefix("reason=").unwrap_or(raw.trim());
     let label: String = value
@@ -257,34 +242,6 @@ fn wire_reload_reason(error: &str) -> String {
         return error.to_string();
     }
     "reload_failed".to_string()
-}
-
-struct Logger {
-    file: Option<File>,
-}
-
-impl Logger {
-    fn new(path: Option<&Path>) -> Self {
-        let file = path.and_then(|path| {
-            OpenOptions::new()
-                .create(true)
-                .append(true)
-                .mode(0o600)
-                .open(path)
-                .ok()
-        });
-        Self { file }
-    }
-
-    fn log(&mut self, line: &str) {
-        let text = format!("{}\n", log_escape(line));
-        if let Some(file) = self.file.as_mut() {
-            let _ = file.write_all(text.as_bytes());
-            let _ = file.flush();
-        } else {
-            let _ = io::stderr().write_all(text.as_bytes());
-        }
-    }
 }
 
 enum ReplyDisposition {
@@ -3446,7 +3403,7 @@ fn run_main() -> i32 {
             usage();
         }
     };
-    let mut logger = Logger::new(opts.log.as_deref());
+    let mut logger = Logger::new(opts.log.as_deref(), usize::MAX, true);
     let socket_path = opts.runtime_dir.join(SOCKET_NAME);
     let sock = match SocketLines::connect(&socket_path) {
         Ok(sock) => sock,

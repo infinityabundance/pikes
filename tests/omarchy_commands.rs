@@ -1109,6 +1109,7 @@ fn omarchy_window_commands_fail_closed_without_wm() {
         "omarchy-resize-window 1 -80 0",
         "omarchy-adapter-action universal_paste",
         "omarchy-global-shortcut omarchy:menu.root",
+        "omarchy-pointer-warp 10 10",
     ] {
         let response = sess.ctl(command);
         assert_eq!(response.trim_end(), "err wm disabled", "ctl {command:?}");
@@ -1168,6 +1169,7 @@ fn omarchy_window_commands_reject_while_locked() {
         format!("omarchy-resize-window {id} -80 0"),
         "omarchy-adapter-action universal_paste".to_string(),
         "omarchy-global-shortcut omarchy:menu.root".to_string(),
+        "omarchy-pointer-warp 10 10".to_string(),
     ] {
         let response = sess.ctl(&command);
         assert_eq!(response.trim_end(), "err locked", "ctl {command:?}");
@@ -1175,6 +1177,171 @@ fn omarchy_window_commands_reject_while_locked() {
     assert_eq!(sess.ctl("omarchy-state"), baseline_state);
     assert_eq!(sess.status()["workspace"], baseline_workspace);
     lock.unlock_and_destroy().expect("unlock");
+}
+
+#[test]
+fn omarchy_pointer_warp_moves_pointer_focus_and_rejects_invalid_input() {
+    let sess = SessionProc::launch_wm(1000, 3000, None);
+    sess.wait_epoch_running(1, T);
+    let mut first = WmFixtureClient::connect(&sess.socket_path, true).expect("connect first");
+    first.set_title("alpha-title");
+    first.set_app_id("pikes.alpha");
+    first
+        .commit_solid(COL_A, 320, 240, T)
+        .expect("first commit");
+    let mut second = WmFixtureClient::connect(&sess.socket_path, true).expect("connect second");
+    second.set_title("beta-title");
+    second.set_app_id("pikes.beta");
+    second
+        .commit_solid(COL_B, 320, 240, T)
+        .expect("second commit");
+    let layout = wait_layout(
+        &sess,
+        |entries| {
+            entries.len() == 2
+                && entries
+                    .iter()
+                    .all(|entry| entry.visible && entry.tile_w == 160 && entry.tile_h == 240)
+                && entries[1].focused
+        },
+        "two tiled windows",
+    );
+    let first_key = layout[0].key();
+    let second_key = layout[1].key();
+    let second_local = ((layout[1].tile_w / 2) as f64, (layout[1].tile_h / 2) as f64);
+    let first_local = ((layout[0].tile_w / 2) as f64, (layout[0].tile_h / 2) as f64);
+    let (second_x, second_y) = (
+        layout[1].x + layout[1].tile_w as i32 / 2,
+        layout[1].y + layout[1].tile_h as i32 / 2,
+    );
+    let (first_x, first_y) = (
+        layout[0].x + layout[0].tile_w as i32 / 2,
+        layout[0].y + layout[0].tile_h as i32 / 2,
+    );
+
+    let baseline = sess.ctl("omarchy-state");
+    let baseline_generation = sess.status()["authority_state_generation"]
+        .parse::<u64>()
+        .expect("authority state generation");
+    for (command, expected) in [
+        (
+            "omarchy-pointer-warp",
+            "err usage: omarchy-pointer-warp X Y",
+        ),
+        (
+            "omarchy-pointer-warp 10",
+            "err usage: omarchy-pointer-warp X Y",
+        ),
+        (
+            "omarchy-pointer-warp 10 20 30",
+            "err usage: omarchy-pointer-warp X Y",
+        ),
+        (
+            "omarchy-pointer-warp x 10",
+            "err invalid pointer coordinate",
+        ),
+        (
+            "omarchy-pointer-warp 10 y",
+            "err invalid pointer coordinate",
+        ),
+        (
+            "omarchy-pointer-warp 999999999999 10",
+            "err invalid pointer coordinate",
+        ),
+        ("omarchy-pointer-warp -1 10", "err pointer out of range"),
+        ("omarchy-pointer-warp 10 -1", "err pointer out of range"),
+        ("omarchy-pointer-warp 320 10", "err pointer out of range"),
+        ("omarchy-pointer-warp 319 240", "err pointer out of range"),
+    ] {
+        assert_eq!(sess.ctl(command).trim_end(), expected, "ctl {command:?}");
+    }
+    assert_eq!(sess.ctl("omarchy-state"), baseline);
+    assert_eq!(sess.status()["pointer_focus"], "-");
+
+    let reply = ctl_ok(
+        &sess,
+        &format!("omarchy-pointer-warp {second_x} {second_y}"),
+    );
+    assert_eq!(
+        reply.trim_end(),
+        format!("ok wm-pointer-warp {second_x} {second_y}")
+    );
+    let sx = second_x.to_string();
+    let sy = second_y.to_string();
+    wait_state(
+        &sess,
+        |state| {
+            state_value(state, "pointer_x") == Some(sx.as_str())
+                && state_value(state, "pointer_y") == Some(sy.as_str())
+                && state_value(state, "focus_key") == Some(second_key.as_str())
+        },
+        "warp into second window",
+    );
+    let status = sess.wait_status(
+        |s| {
+            s["pointer_focus"] == second_key
+                && s["keyboard_focus"] == second_key
+                && s["wm_focus"] == second_key
+                && s["pointer_inside"] == "1"
+        },
+        T,
+        "pointer warp hover focus",
+    );
+    assert!(
+        status["authority_state_generation"]
+            .parse::<u64>()
+            .expect("generation")
+            > baseline_generation
+    );
+    wait_layout(
+        &sess,
+        |entries| entries.len() == 2 && entries[1].focused && !entries[0].focused,
+        "second window focused by pointer warp",
+    );
+    second
+        .wait_pointer_enter_count(1, T)
+        .expect("second pointer enter");
+    let enter = second.pointer_enters().last().cloned().expect("enter");
+    assert_eq!(enter.surface_id, second.surface_id());
+    assert_eq!((enter.x, enter.y), second_local);
+
+    ctl_ok(&sess, &format!("omarchy-pointer-warp {first_x} {first_y}"));
+    let fx = first_x.to_string();
+    let fy = first_y.to_string();
+    wait_state(
+        &sess,
+        |state| {
+            state_value(state, "pointer_x") == Some(fx.as_str())
+                && state_value(state, "pointer_y") == Some(fy.as_str())
+                && state_value(state, "focus_key") == Some(first_key.as_str())
+        },
+        "warp into first window",
+    );
+    sess.wait_status(
+        |s| {
+            s["pointer_focus"] == first_key
+                && s["keyboard_focus"] == first_key
+                && s["wm_focus"] == first_key
+        },
+        T,
+        "pointer warp hover focus back",
+    );
+    first
+        .wait_pointer_enter_count(1, T)
+        .expect("first pointer enter");
+    let enter = first.pointer_enters().last().cloned().expect("enter");
+    assert_eq!(enter.surface_id, first.surface_id());
+    assert_eq!((enter.x, enter.y), first_local);
+
+    ctl_ok(&sess, "omarchy-pointer-warp 0 0");
+    wait_state(
+        &sess,
+        |state| {
+            state_value(state, "pointer_x") == Some("0")
+                && state_value(state, "pointer_y") == Some("0")
+        },
+        "warp origin bounds accepted",
+    );
 }
 
 fn open_watch(sess: &SessionProc, command: &str) -> UnixStream {

@@ -21523,3 +21523,48 @@ Omarchy edit, no diagnose schema change (`field_count=76`), no minification.
 - **Reverse if:** legacy forms accept unverified grammar or bypass authority
   guards; multi-word dispatch joining broadens accepted dispatch semantics
   beyond the closed parser; mixed batch accepts arbitrary or unbounded chunks.
+
+## D275 — Cursor warp eval dispatch and truthful single-layout `switchxkblayout`
+
+- **Decision.** Close the pinned `omarchy-capture-region` cursor warp and the
+  single-layout keyboard-switch consumer forms without new state machines:
+  - Authority `omarchy-pointer-warp X Y` validates non-negative in-output
+    coordinates (`0..width-1`, `0..height-1`), follows the shared
+    wm-disabled/locked guard, and reuses the production `synthetic_pointer_move`
+    path so pointer position, client enter/leave/motion, hover focus,
+    `cursorpos`/state reporting and state generation match real pointer
+    movement. No new pointer state or bypass of input routing.
+  - `hypr_ipc::parse_dispatch` accepts exactly
+    `hl.dsp.cursor.move({ x = <int>, y = <int> })` (bounded in-output) ->
+    `DispatchAction::PointerWarp` -> `omarchy-pointer-warp X Y`, rejecting
+    extra/duplicate/unknown fields, non-integers and out-of-range values.
+  - `hyprctl eval` gains a closed parser for the exact pinned
+    `hl.dispatch(hl.dsp.cursor.move({ x = N, y = N }))` template (non-negative
+    bounded coordinates, no extra tokens/newlines) executed through the
+    existing adapter dispatch chain.
+  - `hyprctl switchxkblayout all <index>` / `switchxkblayout [--] <name>
+    <index>` (pinned consumers: lock reset, splash greeter, bar layout widget,
+    input-method indicator) accepts bounded names (`all` or the synthetic
+    `pikes-seat0` keyboard) and reports truthful `ok` identity only for index 0
+    when the configured keymap is a single layout; non-zero indices, unknown
+    devices, missing/multi-layout keymaps and authority absence fail closed.
+    Pikes still models one configured layout, so Q38/Q39 remain Partial (no
+    fake multi-layout switching).
+  - Shared `compat_adapter/log.rs` (bounded logger/escape) and deduplicated
+    prop-name/name-token/hex/text helpers freed adapter SLOC before features;
+    no ceilings revised.
+- **Alternatives.** General `hyprctl eval`/Lua execution (rejected: closed
+  typed operations only); accepting `hl.dispatch(...)` in `parse_dispatch`
+  (rejected: shim owns the eval-to-dispatch translation); faking multi-layout
+  switching (rejected: hidden state would diverge from the real keymap).
+- **Acceptance.** Authority/control tests in `tests/omarchy_commands.rs`
+  (warp bounds/guards, real client pointer enter/motion at local coordinates,
+  state unchanged on rejection); adapter unit mapping/rejection tables;
+  real shim end-to-end `hyprctl eval` cursor warp and `switchxkblayout`
+  identity/error tests in `tests/hypr_ipc_adapter.rs`; full
+  `./lab/run test` 1,053/0/61; budget PASS: authority 52,285/52,400, adapter
+  Rust 13,449/13,450, deployment 72,636/72,800.
+- **Reverse if:** pointer warp bypasses input routing/focus/guards or accepts
+  out-of-output positions; cursor eval accepts non-pinned templates; layout
+  switching reports success for indices/devices or multi-layout keymaps Pikes
+  cannot actually switch.

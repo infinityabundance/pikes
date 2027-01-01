@@ -3710,7 +3710,7 @@ claim without evidence. Keep classifications honest and the authority razor-thin
   `input:kb_layout` and `input:kb_variant`, both implemented (Q23/Q24);
   unknown input option names remain rejected. **D259 exhaustive dynamic census
   and dispatch closure:** the independent inventory now has **107 consumer
-  contracts** (`Q01`..`Q107`): **70 Implemented / 16 Partial / 21 Missing**
+  contracts** (`Q01`..`Q107`): **71 Implemented / 18 Partial / 18 Missing**
   (3 also Environment blocked), 0 Verified parity. D269 implemented pinned
   `hl.dsp.layout("togglesplit")` (Q87) and
   `hl.dsp.window.swap({ direction = "l|r|u|d" })` (Q88) via bounded
@@ -3758,7 +3758,7 @@ claim without evidence. Keep classifications honest and the authority razor-thin
   `ok global-shortcut` even when no live shortcut matches (never claiming the
   shortcut ran), while locked/no-WM dispatch is rejected and malformed/extra/
   object/quote/backslash/control forms are rejected. Inventory now
-  **70 Implemented / 16 Partial / 21 Missing**, 0 Verified parity. **D273
+  **71 Implemented / 18 Partial / 18 Missing**, 0 Verified parity. **D273
   binds-consumer closure:** Q19 `binds` is now Implemented. The Lua adapter
   derives the pinned non-modifier key token (trimmed last non-modifier token,
   case preserved) and control-free description into the 8-token `rec` metadata
@@ -3771,8 +3771,8 @@ claim without evidence. Keep classifications honest and the authority razor-thin
   `binds`/`j/binds` in pinned plain/JSON shape (`dispatcher: __lua`, empty
   `arg`, truthful option booleans, xkb evdev+8 keycodes, pointer pseudo-key
   fallback labels) and the `hyprctl` shim forwards both (response cap 256 KiB,
-  empty plain table accepted honestly). Inventory now **70 Implemented / 16
-  Partial / 21 Missing**, 0 Verified parity. **D274 legacy pixel resize/move
+  empty plain table accepted honestly). Inventory now **71 Implemented / 18
+  Partial / 18 Missing**, 0 Verified parity. **D274 legacy pixel resize/move
   fallback and mixed query batch closure:** Q67 `resizewindowpixel exact` and
   Q68 `movewindowpixel exact` comma forms map to existing
   `DispatchAction::ResizeFloat`/`MoveFloat` (`omarchy-float-resize`/
@@ -3805,7 +3805,38 @@ claim without evidence. Keep classifications honest and the authority razor-thin
   `./lab/run fmt` PASS, focused clippy `-D warnings` PASS,
   `ipc_consumer_audit.sh` PASS (107 rows), manifest rows Q67/Q68/Q70/Q71/Q83
   Implemented; Q83 batch queries previously listed here are closed, and no
-  Verified parity is claimed.
+  Verified parity is claimed. **D275 pointer warp and bounded switchxkblayout
+  closure:** Q80 is Implemented end-to-end: authority `omarchy-pointer-warp X Y`
+  validates exact arguments, integer parse, non-negative in-output geometry
+  (0..width-1/0..height-1) and the shared wm-disabled/locked guard, then reuses
+  `synthetic_pointer_move` so pointer coordinates/`cursorpos`/state generation,
+  pointer enter/leave/motion, hover focus and keyboard focus behave exactly
+  like a real pointer move; adapter dispatch accepts only
+  `hl.dsp.cursor.move({ x = N, y = N })` (closed fields, bounded in-output
+  coordinates -> `omarchy-pointer-warp`); the `hyprctl` shim parses only the
+  exact pinned `hl.dispatch(hl.dsp.cursor.move({ x = N, y = N }))` template
+  (bounded decimal, no negatives/overflow/extra tokens/newlines) and forwards
+  the dispatch chain with empty stdout and bounded errors. Q38/Q39 are Partial:
+  `switchxkblayout all <index>` and `-- <name> <index>` (optional `--`,
+  bounded <=64-byte device token and 0..=99 index) report truthful `ok` only
+  for index 0 of the single configured layout on `all`/`pikes-seat0`; non-zero
+  index, unknown device, missing/comma-multi-layout keymap and absent authority
+  fail closed with bounded errors; no authority state change is made and no
+  multi-layout switching is faked. Open: genuine multi-layout active
+  state/switching and physical devices/IME; Q80 general eval/Lua, cursor
+  visibility or other cursor actions; all Verified-parity claims. Evidence:
+  `tests/omarchy_commands.rs`
+  `omarchy_pointer_warp_moves_pointer_focus_and_rejects_invalid_input`,
+  `tests/hypr_ipc_adapter.rs`
+  `hyprctl_eval_cursor_move_and_switchxkblayout_are_bounded_and_truthful`,
+  `ipc_consumer_audit.sh` PASS (107 rows). Measured fresh bounded lab
+  (`budget-1798814703` PASS): authority 52,285/52,400 SLOC, renderer
+  2,397/2,400, nested 1,339/1,365, adapter Rust 13,449/13,450 (behavior-preserving
+  consolidation first: shared adapter log writer and deduplicated prop/clean
+  text/decimal/hex helpers; no ceiling revised), Lua shim 2,201/2,250, client
+  presentation 3,166/3,300, deployment 72,636/72,800; Hypr adapter stripped
+  695,520/695,800 B; full `./lab/run test` PASS and focused clippy `-D warnings`
+  PASS.
 - [ ] **Full-resolution real applications and capture.** Prove at 1440p, 4K and
   5K with real full-screen GTK, Qt, Chromium, wallpaper layer surfaces and
   multiple tiled/overlapping windows, plus capture, resizing, renderer recovery

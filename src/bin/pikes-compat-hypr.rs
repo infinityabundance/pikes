@@ -27,19 +27,22 @@ mod ctl;
 mod hypr;
 #[path = "../compat_adapter/hyprctl.rs"]
 mod hyprctl;
+#[path = "../compat_adapter/log.rs"]
+mod log;
 
 use std::collections::BTreeMap;
 use std::env;
-use std::fs::{self, File, OpenOptions};
+use std::fs;
 use std::io::{ErrorKind, Read, Write};
 use std::net::Shutdown;
-use std::os::unix::fs::{DirBuilderExt, FileTypeExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, FileTypeExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use ctl::next_value;
 use hypr::{classify_request, Request, Snapshot};
+use log::Logger;
 use rustix::event::{poll, PollFd, PollFlags, Timespec};
 use rustix::net::listen;
 use rustix::net::sockopt::{set_socket_send_buffer_size, socket_peercred};
@@ -86,8 +89,8 @@ const EVENT_WRITE_STALL_TIMEOUT: Duration = Duration::from_millis(2000);
 // slow reader's backpressure reaches the explicit bounded queues promptly.
 const SOCKET_SEND_BUFFER_BYTES: usize = 4096;
 const MAX_ACCEPTS_PER_ITERATION: usize = 8;
-const MAX_LOG_BYTES: usize = 64 * 1024;
 const MAX_WATCH_BACKOFF_MS: u64 = 1000;
+const MAX_LOG_BYTES: usize = 64 * 1024;
 
 struct Options {
     runtime_dir: PathBuf,
@@ -104,14 +107,7 @@ fn usage() -> ! {
 }
 
 fn validate_signature(signature: &str) -> Result<(), String> {
-    if signature.is_empty()
-        || signature.len() > 64
-        || signature == "."
-        || signature == ".."
-        || !signature
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
-    {
+    if !hyprctl::valid_name_token(signature) {
         return Err("invalid --signature".to_string());
     }
     Ok(())
@@ -156,60 +152,6 @@ fn parse_options(args: &[String]) -> Result<Options, String> {
         interval_ms,
         log,
     })
-}
-
-struct Logger {
-    file: Option<File>,
-    written: usize,
-}
-
-impl Logger {
-    fn new(path: Option<&Path>) -> Self {
-        let file = path.and_then(|path| {
-            OpenOptions::new()
-                .create(true)
-                .append(true)
-                .mode(0o600)
-                .open(path)
-                .ok()
-        });
-        let written = file
-            .as_ref()
-            .and_then(|file| file.metadata().ok())
-            .map(|meta| meta.len() as usize)
-            .unwrap_or(0)
-            .min(MAX_LOG_BYTES);
-        Self { file, written }
-    }
-
-    fn log(&mut self, line: &str) {
-        if self.written >= MAX_LOG_BYTES {
-            return;
-        }
-        let clean: String = line
-            .chars()
-            .filter(|ch| !ch.is_control())
-            .take(240)
-            .collect();
-        let mut text = clean;
-        text.push('\n');
-        let allowed = (MAX_LOG_BYTES - self.written).min(text.len());
-        let mut cut = allowed;
-        while cut > 0 && !text.is_char_boundary(cut) {
-            cut -= 1;
-        }
-        if cut == 0 {
-            return;
-        }
-        if let Some(file) = self.file.as_mut() {
-            if file.write_all(&text.as_bytes()[..cut]).is_ok() {
-                let _ = file.flush();
-                self.written += cut;
-            }
-        } else {
-            let _ = std::io::stderr().write_all(&text.as_bytes()[..cut]);
-        }
-    }
 }
 
 fn fetch_snapshot(runtime_dir: &Path) -> Result<Snapshot, &'static str> {
@@ -1897,6 +1839,23 @@ fn execute_shim(command: hyprctl::Command, instance: Option<&str>) -> Result<Str
             let request = format!("{}\n", hyprctl::env_eval_request(&name, &value));
             shim_eval_ok(&path, &request)
         }
+        hyprctl::Command::EvalCursorMove { x, y } => {
+            let path = resolve(false)?;
+            let request = format!("dispatch hl.dsp.cursor.move({{ x = {x}, y = {y} }})");
+            shim_checked(&path, &request, "dispatch", |response| response == "ok")?;
+            Ok(String::new())
+        }
+        hyprctl::Command::SwitchXkbLayout { device, index } => {
+            let snapshot = shim_authority_snapshot()?;
+            let layout = snapshot.keymap_layout.as_deref().unwrap_or("");
+            let device_ok = matches!(device.as_deref(), None | Some("pikes-seat0"));
+            let layout_ok = !layout.is_empty() && !layout.contains(',');
+            if device_ok && layout_ok && index == 0 {
+                Ok("ok".to_string())
+            } else {
+                Err("switchxkblayout rejected".to_string())
+            }
+        }
         hyprctl::Command::Reload => {
             let path = resolve(false)?;
             let response = shim_request_bounded(&path, "reload", RELOAD_SHIM_TIMEOUT, false)
@@ -1969,7 +1928,7 @@ fn run_main() -> i32 {
             usage();
         }
     };
-    let mut logger = Logger::new(opts.log.as_deref());
+    let mut logger = Logger::new(opts.log.as_deref(), MAX_LOG_BYTES, false);
     let mut snapshot = match initial_snapshot(&opts.runtime_dir) {
         Ok(snapshot) => snapshot,
         Err(code) => {

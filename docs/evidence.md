@@ -20192,3 +20192,26 @@ no host devices, no Python). Artifacts are fresh under `lab/artifacts/`.
   `resizewindowpixel`/`movewindowpixel` forms and arbitrary batch query names
   remain rejected. Inventory 70 Implemented / 16 Partial / 21 Missing, 0
   Verified parity. Working-day `window_pop_legacy_fallback` remains SKIP.
+
+## D275 — Cursor warp eval dispatch and truthful single-layout `switchxkblayout`
+
+- **Validation actually run.** Subagent change independently reviewed and
+  re-verified: `./lab/run fmt` exit 0; lab shell focused targets
+  `pikes-compat-hypr` 43/0, `pikes-compat-lua` 4/0, `hypr_ipc_adapter` 40/0,
+  `omarchy_commands` 14/0, `compat_lua_adapter` 93/0, `working_day_court`
+  6/0/1 ignored and `sh /pikes/lab/ipc_consumer_audit.sh`: `rows=107
+  citations=188 content_matches=107 citation_matches=188 evidence_symbols=48
+  uncovered_dynamic=0 uncovered_companion=0 pinned_quickshell=0.3.2
+  verdict=PASS`; full `./lab/run test` PASS (`test-1798815031`, 67 s,
+  peak 539,045,888 B, oom_kill 0) 1,053/0/61; `./lab/run budget` PASS:
+  authority 52,285/52,400, adapter Rust 13,449/13,450, lua shim 2,201/2,250,
+  renderer 2,397/2,400, deployment 72,636/72,800, `budget_verdict=PASS`
+  (`budget-1798815102`); targeted clippy clean.
+- **Non-claims.** No differential/oracle or comparison run; Q80 is
+  Implemented, Q38/Q39 are Partial (single configured layout only; no genuine
+  multi-layout switching or physical device/IME support). Pointer warp follows
+  existing locked/no-WM rejection semantics. No general `hyprctl eval`, Lua
+  execution or cursor visibility is claimed. Inventory 71 Implemented / 18
+  Partial / 18 Missing, 0 Verified parity. Adapter Rust SLOC is 13,449/13,450
+  (1 line headroom); further adapter growth requires measured consolidation
+  first.

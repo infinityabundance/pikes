@@ -84,6 +84,12 @@
 //!   `action = "toggle"|"on"|"off"`, default toggle; floating only)
 //! * `hl.dsp.window.alter_zorder({ mode = "top"|"bottom",
 //!   window = <window ref> })` (`window` optional; floating only)
+//! * `hl.dsp.cursor.move({ x = <int>, y = <int> })` (non-negative
+//!   coordinates inside the live output geometry -> authority
+//!   `omarchy-pointer-warp X Y`, reusing the production pointer-move path and
+//!   its focus/hover/state-generation semantics; the pinned `hyprctl eval`
+//!   `hl.dispatch(hl.dsp.cursor.move({...}))` wrapper is translated by the
+//!   external shim)
 //! * `o.universal_paste` (closed script-dispatch symbol -> authority
 //!   `omarchy-adapter-action universal_paste` queued to the installed Lua
 //!   callback alias; no arbitrary symbol/name accepted)
@@ -184,6 +190,13 @@ impl GetPropKind {
             "opacity" => Some(Self::Opacity),
             "opacity_inactive" => Some(Self::OpacityInactive),
             _ => None,
+        }
+    }
+
+    pub fn token(self) -> &'static str {
+        match self {
+            Self::Opacity => "opacity",
+            Self::OpacityInactive => "opacity_inactive",
         }
     }
 }
@@ -287,6 +300,10 @@ pub enum DispatchAction {
         window: u64,
         top: bool,
     },
+    PointerWarp {
+        x: i32,
+        y: i32,
+    },
     UniversalPaste,
     LaunchShellLauncher,
     ExecCommand(String),
@@ -386,6 +403,7 @@ impl DispatchAction {
                 "omarchy-alter-zorder {window} {}",
                 if *top { "top" } else { "bottom" }
             )),
+            DispatchAction::PointerWarp { x, y } => Some(format!("omarchy-pointer-warp {x} {y}")),
             DispatchAction::UniversalPaste => {
                 Some("omarchy-adapter-action universal_paste".to_string())
             }
@@ -1092,21 +1110,7 @@ pub fn getoption_json(snapshot: &Snapshot, name: &str) -> Result<String, &'stati
 }
 
 fn sanitize_event_text(value: &str, for_class: bool) -> String {
-    let mut out = String::new();
-    for ch in value.chars() {
-        let mapped = if ch.is_control() || (for_class && ch == ',') {
-            ' '
-        } else {
-            ch
-        };
-        let mut buf = [0u8; 4];
-        let encoded = mapped.encode_utf8(&mut buf);
-        if out.len() + encoded.len() > MAX_LABEL_BYTES {
-            break;
-        }
-        out.push(mapped);
-    }
-    out
+    bounded_clean_text(value, MAX_LABEL_BYTES, for_class)
 }
 
 fn active_workspace_fullscreen(snapshot: &Snapshot) -> bool {
@@ -2223,6 +2227,16 @@ pub fn parse_dispatch(
             };
             let window = resolve_window_field(&fields, snapshot)?;
             Ok(DispatchAction::AlterZorder { window, top })
+        }
+        ["cursor", "move"] => {
+            require_fields(&fields, &["x", "y"], &["x", "y"])?;
+            let (x, y) = (expect_int(&fields["x"])?, expect_int(&fields["y"])?);
+            if !(0..snapshot.output_width as i32).contains(&x)
+                || !(0..snapshot.output_height as i32).contains(&y)
+            {
+                return Err(ERR_UNSUPPORTED);
+            }
+            Ok(DispatchAction::PointerWarp { x, y })
         }
         _ => Err(ERR_UNSUPPORTED),
     }
@@ -3681,6 +3695,48 @@ mod tests {
         assert!(parse_dispatch("resizeactive exact 10 10", &no_focus).is_err());
         assert!(parse_dispatch("moveactive 10 20", &no_focus).is_err());
         assert!(parse_dispatch("moveactive 10 20 address:0x1a", &no_focus).is_ok());
+    }
+
+    #[test]
+    fn dispatch_cursor_move_maps_bounded_warp_and_rejects_invalid() {
+        let snapshot = snap("s1", 1, None, vec![]);
+        for (expression, expected) in [
+            (
+                "hl.dsp.cursor.move({ x = 160, y = 120 })",
+                "omarchy-pointer-warp 160 120",
+            ),
+            ("hl.dsp.cursor.move({x=0,y=0})", "omarchy-pointer-warp 0 0"),
+            (
+                "hl.dsp.cursor.move( { x = 319 , y = 239 } )",
+                "omarchy-pointer-warp 319 239",
+            ),
+        ] {
+            assert_eq!(
+                parse_dispatch(expression, &snapshot).map(|action| action.authority_line()),
+                Ok(Some(expected.to_string())),
+                "expression {expression:?}"
+            );
+        }
+        for bad in [
+            "hl.dsp.cursor.move({ x = -1, y = 10 })",
+            "hl.dsp.cursor.move({ x = 10, y = -1 })",
+            "hl.dsp.cursor.move({ x = 320, y = 10 })",
+            "hl.dsp.cursor.move({ x = 10, y = 240 })",
+            "hl.dsp.cursor.move({ x = 10 })",
+            "hl.dsp.cursor.move({ y = 10 })",
+            "hl.dsp.cursor.move({ x = 1.5, y = 2 })",
+            "hl.dsp.cursor.move({ x = \"10\", y = 2 })",
+            "hl.dsp.cursor.move({ x = true, y = 2 })",
+            "hl.dsp.cursor.move({ x = 10, y = 2, extra = 1 })",
+            "hl.dsp.cursor.move({ x = 10, x = 11, y = 2 })",
+            "hl.dsp.cursor.move({ x = 999999999999, y = 2 })",
+            "hl.dsp.cursor.move({ x = 10, y = 2 }) extra",
+            "hl.dispatch(hl.dsp.cursor.move({ x = 10, y = 2 }))",
+            "hl.dsp.cursor.warp({ x = 10, y = 2 })",
+            "hl.dsp.cursor.move({ x = 10, y = 2 }) \n",
+        ] {
+            assert!(parse_dispatch(bad, &snapshot).is_err(), "accepted {bad:?}");
+        }
     }
 
     #[test]

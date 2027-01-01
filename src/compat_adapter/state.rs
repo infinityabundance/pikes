@@ -119,6 +119,26 @@ pub fn push_json_string(out: &mut String, value: &str) {
     out.push('"');
 }
 
+/// Replace control characters (and optionally commas) with spaces and bound
+/// the result to `max` UTF-8 bytes without splitting a character.
+pub fn bounded_clean_text(value: &str, max: usize, comma_to_space: bool) -> String {
+    let mut out = String::new();
+    for ch in value.chars() {
+        let mapped = if ch.is_control() || (comma_to_space && ch == ',') {
+            ' '
+        } else {
+            ch
+        };
+        let mut buf = [0u8; 4];
+        let encoded = mapped.encode_utf8(&mut buf);
+        if out.len().saturating_add(encoded.len()) > max {
+            break;
+        }
+        out.push(mapped);
+    }
+    out
+}
+
 pub fn json_string(value: &str) -> String {
     let mut out = String::with_capacity(value.len() + 2);
     push_json_string(&mut out, value);

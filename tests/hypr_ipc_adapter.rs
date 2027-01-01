@@ -2648,6 +2648,219 @@ fn hyprctl_shim_serves_closed_subset_and_forwards_adapter_requests() {
 }
 
 #[test]
+fn hyprctl_eval_cursor_move_and_switchxkblayout_are_bounded_and_truthful() {
+    let mut sess = SessionProc::launch_wm(1000, 3000, None);
+    sess.wait_epoch_running(1, T);
+    let xdg = sess.runtime_dir.clone();
+    let signature = format!("hypr-warp-{}", std::process::id());
+    let mut adapter = AdapterProc::spawn(&sess, &xdg, &signature);
+    let link = create_hyprctl_symlink(&xdg);
+    let work = create_shim_workdir(&xdg);
+
+    let mut first = WmFixtureClient::connect(&sess.socket_path, true).expect("connect first");
+    first.set_title("alpha-warp");
+    first.set_app_id("pikes.alpha");
+    first
+        .commit_solid(COL_A, 320, 240, T)
+        .expect("commit first");
+    let mut second = WmFixtureClient::connect(&sess.socket_path, true).expect("connect second");
+    second.set_title("beta-warp");
+    second.set_app_id("pikes.beta");
+    second
+        .commit_solid(COL_B, 320, 240, T)
+        .expect("commit second");
+    let (map, wins) = wait_authority(
+        &sess,
+        |_, windows| windows.len() == 2 && windows.iter().all(|window| window.visible),
+        "two mapped windows",
+    );
+    assert!(focused_id(&map, &wins).is_some());
+    let layout = parse_wm_layout(&sess.status()).expect("two window layout");
+    assert_eq!(layout.len(), 2);
+    assert!(layout
+        .iter()
+        .all(|entry| entry.visible && entry.tile_w == 160 && entry.tile_h == 240));
+    let first_key = layout[0].key();
+    let second_key = layout[1].key();
+    let second_local = ((layout[1].tile_w / 2) as f64, (layout[1].tile_h / 2) as f64);
+    let first_local = ((layout[0].tile_w / 2) as f64, (layout[0].tile_h / 2) as f64);
+    let (second_x, second_y) = (
+        layout[1].x + layout[1].tile_w as i32 / 2,
+        layout[1].y + layout[1].tile_h as i32 / 2,
+    );
+    let (first_x, first_y) = (
+        layout[0].x + layout[0].tile_w as i32 / 2,
+        layout[0].y + layout[0].tile_h as i32 / 2,
+    );
+
+    // The pinned omarchy-capture-region eval template warps through the real
+    // shim -> adapter dispatch -> authority pointer-move path.
+    let template = format!("hl.dispatch(hl.dsp.cursor.move({{ x = {second_x}, y = {second_y} }}))");
+    let (ok, stdout, stderr) = run_shim(
+        &link,
+        &work,
+        &["eval", template.as_str()],
+        Some(&xdg),
+        Some(&signature),
+    );
+    assert!(
+        ok && stdout.is_empty() && stderr.is_empty(),
+        "eval cursor move failed: stdout={stdout:?} stderr={stderr:?}"
+    );
+    let sx = second_x.to_string();
+    let sy = second_y.to_string();
+    wait_authority(
+        &sess,
+        |map, _| {
+            map.get("pointer_x") == Some(&sx)
+                && map.get("pointer_y") == Some(&sy)
+                && map.get("focus_key") == Some(&second_key)
+        },
+        "warp into second window",
+    );
+    sess.wait_status(
+        |status| {
+            status["pointer_focus"] == second_key
+                && status["keyboard_focus"] == second_key
+                && status["wm_focus"] == second_key
+        },
+        T,
+        "warp hover focus second",
+    );
+    second
+        .wait_pointer_enter_count(1, T)
+        .expect("second pointer enter");
+    let enter = second.pointer_enters().last().cloned().expect("enter");
+    assert_eq!(enter.surface_id, second.surface_id());
+    assert_eq!((enter.x, enter.y), second_local);
+
+    assert_eq!(
+        adapter.dispatch(&format!("hl.dsp.cursor.move({{x={first_x},y={first_y}}})")),
+        "ok"
+    );
+    let fx = first_x.to_string();
+    let fy = first_y.to_string();
+    wait_authority(
+        &sess,
+        |map, _| {
+            map.get("pointer_x") == Some(&fx)
+                && map.get("pointer_y") == Some(&fy)
+                && map.get("focus_key") == Some(&first_key)
+        },
+        "warp back into first window",
+    );
+    sess.wait_status(
+        |status| {
+            status["pointer_focus"] == first_key
+                && status["keyboard_focus"] == first_key
+                && status["wm_focus"] == first_key
+        },
+        T,
+        "warp hover focus first",
+    );
+    first
+        .wait_pointer_enter_count(1, T)
+        .expect("first pointer enter");
+    let enter = first.pointer_enters().last().cloned().expect("enter");
+    assert_eq!(enter.surface_id, first.surface_id());
+    assert_eq!((enter.x, enter.y), first_local);
+
+    let baseline_state = sess.ctl("omarchy-state");
+    for bad in [
+        "hl.dispatch(hl.dsp.cursor.move({ x = -1, y = 10 }))".to_string(),
+        "hl.dispatch(hl.dsp.cursor.move({ x = 320, y = 10 }))".to_string(),
+        "hl.dispatch(hl.dsp.cursor.move({ x = 10, y = 240 }))".to_string(),
+        "hl.dispatch(hl.dsp.cursor.move({ x = 1.5, y = 10 }))".to_string(),
+        "hl.dispatch(hl.dsp.cursor.move({ x = 10, y = 10 })) extra".to_string(),
+        "hl.dispatch(hl.dsp.cursor.move({ x = 10, y = 10 }))\nhl.config({})".to_string(),
+        "hl.dsp.cursor.move({ x = 10, y = 10 })".to_string(),
+    ] {
+        let stderr = assert_shim_rejected(
+            &link,
+            &work,
+            &["eval", bad.as_str()],
+            Some(&xdg),
+            Some(&signature),
+            "invalid cursor eval",
+        );
+        assert!(stderr.len() <= 300);
+    }
+    for expression in [
+        "hl.dsp.cursor.move({ x = -1, y = 10 })",
+        "hl.dsp.cursor.move({ x = 320, y = 10 })",
+        "hl.dsp.cursor.move({ x = 10, y = 10, extra = 1 })",
+        "hl.dispatch(hl.dsp.cursor.move({ x = 10, y = 10 }))",
+    ] {
+        let response = adapter.dispatch(expression);
+        assert!(
+            response != "ok",
+            "dispatch {expression:?} must be rejected, got {response:?}"
+        );
+    }
+    assert_eq!(sess.ctl("omarchy-state"), baseline_state);
+
+    // Truthful single-layout switchxkblayout identity and honest refusals.
+    let baseline_status = sess.status();
+    for args in [
+        vec!["switchxkblayout", "all", "0"],
+        vec!["switchxkblayout", "--", "pikes-seat0", "0"],
+        vec!["switchxkblayout", "pikes-seat0", "0"],
+    ] {
+        let (ok, stdout, stderr) = run_shim(&link, &work, &args, Some(&xdg), Some(&signature));
+        assert!(ok, "switchxkblayout {args:?} failed: {stderr}");
+        assert!(stderr.is_empty());
+        assert_eq!(stdout, "ok\n");
+    }
+    for args in [
+        vec!["switchxkblayout", "all", "1"],
+        vec!["switchxkblayout", "--", "pikes-seat0", "1"],
+        vec!["switchxkblayout", "--", "unknown-device", "0"],
+        vec!["switchxkblayout", "all", "01"],
+        vec!["switchxkblayout", "all", "100"],
+        vec!["switchxkblayout", "all", "0", "extra"],
+        vec!["-j", "switchxkblayout", "all", "0"],
+    ] {
+        let stderr = assert_shim_rejected(
+            &link,
+            &work,
+            &args,
+            Some(&xdg),
+            Some(&signature),
+            "invalid switchxkblayout",
+        );
+        assert!(stderr.len() <= 300);
+    }
+    assert_eq!(sess.ctl("omarchy-state"), baseline_state);
+    let status = sess.status();
+    for key in [
+        "workspace",
+        "wm_focus",
+        "keyboard_focus",
+        "pointer_focus",
+        "authority_state_generation",
+        "lock_phase",
+        "wm_layout",
+    ] {
+        assert_eq!(status[key], baseline_status[key], "status {key} changed");
+    }
+
+    sess.quit();
+    let stderr = assert_shim_rejected(
+        &link,
+        &work,
+        &["switchxkblayout", "all", "0"],
+        Some(&xdg),
+        Some(&signature),
+        "switchxkblayout authority unavailable",
+    );
+    assert!(
+        stderr.contains("authority unavailable"),
+        "stderr={stderr:?}"
+    );
+    adapter.kill();
+}
+
+#[test]
 fn hypr_ipc_answers_reads_and_rejects_dispatch_while_locked() {
     let sess = SessionProc::launch_wm(1000, 3000, None);
     sess.wait_epoch_running(1, T);

@@ -38,24 +38,33 @@
 //!   `omarchy-hyprland-window-minimize` focus-without-warp Lua template with
 //!   one digits-only workspace id, translated to the existing closed
 //!   `hl.dsp.focus({ workspace = "N" })` dispatch (Pikes never warps the
-//!   pointer, so `cursor.no_warps` semantics hold inherently), or the exact
-//!   pinned `o.workspace_mode({ workspace = "N", mode = "M" })` toggle
-//!   template (N 1..=10, M dwindle|floating|scrolling) or the pinned
+//!   pointer, so `cursor.no_warps` semantics hold inherently), the exact
+//!   pinned `omarchy-capture-region` `hl.dispatch(hl.dsp.cursor.move({ x = N,
+//!   y = N }))` template (non-negative bounded in-output coordinates -> closed
+//!   `hl.dsp.cursor.move({ x = N, y = N })` dispatch through the existing
+//!   adapter/authority pointer-move path), the exact pinned
+//!   `o.workspace_mode({ workspace = "N", mode = "M" })` toggle template
+//!   (N 1..=10, M dwindle|floating|scrolling) or the pinned
 //!   `hl.env("NAME", "VALUE", true)` locale template (bounded name/value
 //!   hex) forwarded to the Lua adapter's bounded private eval socket. No Lua
 //!   is evaluated in the shim, adapter or authority.
+//! * `switchxkblayout [--] all|pikes-seat0 <index>` accepts the pinned
+//!   `all <index>` and `-- <name> <index>` forms (optional `--`, bounded
+//!   single-token device name <=64 bytes, decimal index 0..=99 without a
+//!   leading zero) and reports truthful single-layout identity success `ok`
+//!   only for index 0 of a configured single layout; other indices, unknown
+//!   devices, missing/multi-layout keymaps and authority absence fail closed
+//!   with a bounded error.
 //! * `hyprctl hyprsunset ...`, `keyword`, `reload`, all other `eval` strings,
-//!   `instances`, `switchxkblayout`, plain `activeworkspace`/
-//!   `activewindow`, `layers`, `monitors all`, arbitrary option names and
-//!   malformed/oversized arguments are rejected explicitly (nonzero exit,
-//!   bounded stderr, no stdout, no fabricated success).
+//!   `instances`, plain `activeworkspace`/`activewindow`, `layers`,
+//!   `monitors all`, arbitrary option names and malformed/oversized arguments
+//!   are rejected explicitly (nonzero exit, bounded stderr, no stdout, no
+//!   fabricated success).
 //!
 //! Arguments are bounded in count/length/total bytes and restricted to
 //! printable ASCII without control characters. Output JSON bytes are stable.
 
-pub use crate::hypr::{json_string, valid_window_ref_token};
-
-use std::fmt::Write as _;
+pub use crate::hypr::{json_string, valid_window_ref_token, GetPropKind as PropName};
 
 pub const MAX_ARGS: usize = 16;
 pub const MAX_ARG_BYTES: usize = 2048;
@@ -181,29 +190,6 @@ impl Query {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PropName {
-    Opacity,
-    OpacityInactive,
-}
-
-impl PropName {
-    pub fn parse(value: &str) -> Option<Self> {
-        match value {
-            "opacity" => Some(Self::Opacity),
-            "opacity_inactive" => Some(Self::OpacityInactive),
-            _ => None,
-        }
-    }
-
-    pub fn token(self) -> &'static str {
-        match self {
-            Self::Opacity => "opacity",
-            Self::OpacityInactive => "opacity_inactive",
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WorkspaceMode {
     Dwindle,
     Floating,
@@ -229,6 +215,8 @@ pub enum Command {
     Dispatch(String),
     WorkspaceMode { workspace: u8, mode: WorkspaceMode },
     EvalEnv { name: String, value: String },
+    EvalCursorMove { x: i32, y: i32 },
+    SwitchXkbLayout { device: Option<String>, index: u8 },
     GetOption(OptionName),
     Batch(Vec<OptionName>),
     BatchDispatch(Vec<String>),
@@ -243,13 +231,17 @@ pub enum Command {
     ConfigErrors,
 }
 
+fn batch_chunk(raw: &str) -> Result<&str, ShmError> {
+    let chunk = raw.trim_matches(' ');
+    (!chunk.is_empty())
+        .then_some(chunk)
+        .ok_or(ShmError::InvalidBatch)
+}
+
 fn parse_batch(spec: &str) -> Result<Vec<OptionName>, ShmError> {
     let mut options = Vec::new();
     for raw in spec.split(';') {
-        let chunk = raw.trim_matches(' ');
-        if chunk.is_empty() {
-            return Err(ShmError::InvalidBatch);
-        }
+        let chunk = batch_chunk(raw)?;
         let name = chunk
             .strip_prefix("getoption ")
             .ok_or(ShmError::InvalidBatch)?;
@@ -273,10 +265,7 @@ fn parse_batch_mixed(spec: &str) -> Result<Command, ShmError> {
     let mut chunks = Vec::new();
     let mut all_dispatch = true;
     for raw in spec.split(';') {
-        let chunk = raw.trim_matches(' ');
-        if chunk.is_empty() {
-            return Err(ShmError::InvalidBatch);
-        }
+        let chunk = batch_chunk(raw)?;
         let next = if let Some(expression) = chunk.strip_prefix("dispatch ") {
             let expression = expression.trim_matches(' ');
             if expression.is_empty() {
@@ -370,18 +359,42 @@ pub fn parse_eval_env(text: &str) -> Option<(String, String)> {
     Some((name.to_string(), value.to_string()))
 }
 
+/// Closed pinned `omarchy-capture-region` cursor warp template:
+/// `hl.dispatch(hl.dsp.cursor.move({ x = N, y = N }))` with bounded
+/// non-negative in-output coordinates and no extra tokens/newlines.
+pub fn parse_eval_cursor_move(text: &str) -> Option<(i32, i32)> {
+    let trimmed = text.trim_matches(' ');
+    if trimmed.len() > 128 {
+        return None;
+    }
+    let rest = trimmed.strip_prefix("hl.dispatch(hl.dsp.cursor.move({ x = ")?;
+    let (x, rest) = rest.split_once(", y = ")?;
+    let (y, tail) = rest.split_once(" }))")?;
+    if !tail.is_empty() {
+        return None;
+    }
+    // Authority output geometry is bounded to 8192 px per axis.
+    let x = bounded_decimal(x, 4, 8191)? as i32;
+    let y = bounded_decimal(y, 4, 8191)? as i32;
+    Some((x, y))
+}
+
+fn bounded_decimal(raw: &str, max_digits: usize, max: u32) -> Option<u32> {
+    if raw.len() > max_digits || (raw.len() > 1 && raw.starts_with('0')) {
+        return None;
+    }
+    crate::hypr::parse_u32_digits(raw, max, "value").ok()
+}
+
 /// Bounded hex-encoded env eval request for the private Lua adapter socket.
 pub fn env_eval_request(name: &str, value: &str) -> String {
-    fn hex(text: &str) -> String {
+    let hex = |text: &str| {
         if text.is_empty() {
-            return "-".to_string();
+            "-".to_string()
+        } else {
+            crate::hypr::hex_bytes(text.as_bytes())
         }
-        let mut out = String::with_capacity(text.len() * 2);
-        for byte in text.bytes() {
-            let _ = write!(out, "{byte:02x}");
-        }
-        out
-    }
+    };
     format!("env {} {}", hex(name), hex(value))
 }
 
@@ -399,18 +412,14 @@ pub fn parse_eval_workspace_mode(text: &str) -> Option<(u8, WorkspaceMode)> {
     let rest = trimmed.strip_prefix("o.workspace_mode({ workspace = \"")?;
     let (workspace, rest) = rest.split_once("\", mode = \"")?;
     let (mode, tail) = rest.split_once("\" })")?;
-    if !tail.is_empty()
-        || workspace.is_empty()
-        || workspace.len() > 2
-        || workspace.starts_with('0')
-        || !workspace.bytes().all(|byte| byte.is_ascii_digit())
-    {
+    if !tail.is_empty() {
         return None;
     }
-    let workspace: u8 = workspace.parse().ok()?;
-    if !(1..=10).contains(&workspace) {
+    let workspace = bounded_decimal(workspace, 2, 10)?;
+    if workspace == 0 {
         return None;
     }
+    let workspace = workspace as u8;
     let mode = match mode {
         "dwindle" => WorkspaceMode::Dwindle,
         "floating" => WorkspaceMode::Floating,
@@ -568,12 +577,31 @@ pub fn parse_args(args: &[String]) -> Result<Command, ShmError> {
             }
             Ok(Command::Dispatch(words[1..].join(" ")))
         }
+        "switchxkblayout" => {
+            if json {
+                return Err(ShmError::UnexpectedJson);
+            }
+            let tokens = words[1..].strip_prefix(&["--"][..]).unwrap_or(&words[1..]);
+            let [device, index] = tokens else {
+                return Err(ShmError::Usage);
+            };
+            let device = match *device {
+                "all" => None,
+                name if valid_name_token(name) => Some(name.to_string()),
+                _ => return Err(ShmError::Unsupported),
+            };
+            let index = bounded_decimal(index, 2, 99).ok_or(ShmError::Usage)? as u8;
+            Ok(Command::SwitchXkbLayout { device, index })
+        }
         "eval" => {
             if json {
                 return Err(ShmError::UnexpectedJson);
             }
             if words.len() != 2 {
                 return Err(ShmError::Usage);
+            }
+            if let Some((x, y)) = parse_eval_cursor_move(words[1]) {
+                return Ok(Command::EvalCursorMove { x, y });
             }
             if let Some(workspace) = parse_eval_focus_workspace(words[1]) {
                 return Ok(Command::Dispatch(format!(
@@ -591,7 +619,8 @@ pub fn parse_args(args: &[String]) -> Result<Command, ShmError> {
     }
 }
 
-fn valid_instance_name(name: &str) -> bool {
+/// Bounded single-token instance or synthetic keyboard device name.
+pub fn valid_name_token(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 64
         && name != "."
@@ -619,7 +648,7 @@ pub fn parse_invocation(args: &[String]) -> Result<(Option<String>, Command), Sh
             let Some(name) = args.get(i + 1) else {
                 return Err(ShmError::Usage);
             };
-            if !valid_instance_name(name) {
+            if !valid_name_token(name) {
                 return Err(ShmError::InvalidFlag);
             }
             instance = Some(name.clone());
@@ -727,17 +756,7 @@ pub fn cursorpos_response_ok(response: &str, json: bool) -> bool {
 
 /// Replace control characters with spaces and truncate on a char boundary.
 pub fn bounded_text(value: &str, max: usize) -> String {
-    let mut out = String::new();
-    for ch in value.chars() {
-        let mapped = if ch.is_control() { ' ' } else { ch };
-        let mut buf = [0u8; 4];
-        let encoded = mapped.encode_utf8(&mut buf);
-        if out.len().saturating_add(encoded.len()) > max {
-            break;
-        }
-        out.push(mapped);
-    }
-    out
+    crate::hypr::bounded_clean_text(value, max, false)
 }
 
 #[cfg(test)]
@@ -1174,6 +1193,118 @@ mod tests {
                 "hl.dsp.focus({ workspace = \"2\" })".to_string()
             ))
         );
+    }
+
+    #[test]
+    fn parses_only_exact_pinned_eval_cursor_move_template() {
+        let template =
+            |x: &str, y: &str| format!("hl.dispatch(hl.dsp.cursor.move({{ x = {x}, y = {y} }}))");
+        for (x, y, expected) in [
+            ("0", "0", (0, 0)),
+            ("160", "120", (160, 120)),
+            ("8191", "8191", (8191, 8191)),
+        ] {
+            let text = template(x, y);
+            assert_eq!(parse_eval_cursor_move(&text), Some(expected));
+            assert_eq!(
+                parse_args(&args(&["eval", text.as_str()])),
+                Ok(Command::EvalCursorMove {
+                    x: expected.0,
+                    y: expected.1,
+                })
+            );
+        }
+        let padded = format!("  {}  ", template("10", "20"));
+        assert_eq!(
+            parse_args(&args(&["eval", padded.as_str()])),
+            Ok(Command::EvalCursorMove { x: 10, y: 20 })
+        );
+        let valid = template("10", "20");
+        for bad in [
+            template("-1", "20"),
+            template("10", "-1"),
+            template("8192", "20"),
+            template("10", "8192"),
+            template("01", "20"),
+            template("10", "020"),
+            template("1.5", "20"),
+            template("\"10\"", "20"),
+            template("true", "20"),
+            template("999999999999", "20"),
+            template("+1", "20"),
+            valid.replace(" = ", "="),
+            valid.replace(", y", ",  y"),
+            format!("{valid} extra"),
+            format!("{valid}\n"),
+            format!("\n{valid}"),
+            valid.replace(" }))", " })))"),
+            valid.replace("hl.dispatch(", "hl.eval("),
+            "hl.dsp.cursor.move({ x = 10, y = 20 })".to_string(),
+            format!("{valid}\nhl.config({{}})"),
+            "hl.dispatch(hl.dsp.cursor.move({x=1,y=2}))".to_string(),
+            "x".repeat(129),
+        ] {
+            assert!(parse_eval_cursor_move(&bad).is_none(), "accepted {bad:?}");
+            assert!(
+                parse_args(&args(&["eval", bad.as_str()])).is_err(),
+                "parse_args accepted invalid cursor eval {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn parses_switchxkblayout_forms_and_rejects_malformed_forms() {
+        assert_eq!(
+            parse_args(&args(&["switchxkblayout", "all", "0"])),
+            Ok(Command::SwitchXkbLayout {
+                device: None,
+                index: 0,
+            })
+        );
+        assert_eq!(
+            parse_args(&args(&["switchxkblayout", "--", "pikes-seat0", "0"])),
+            Ok(Command::SwitchXkbLayout {
+                device: Some("pikes-seat0".to_string()),
+                index: 0,
+            })
+        );
+        assert_eq!(
+            parse_args(&args(&["switchxkblayout", "pikes-seat0", "1"])),
+            Ok(Command::SwitchXkbLayout {
+                device: Some("pikes-seat0".to_string()),
+                index: 1,
+            })
+        );
+        assert_eq!(
+            parse_args(&args(&["switchxkblayout", "--", "all", "99"])),
+            Ok(Command::SwitchXkbLayout {
+                device: None,
+                index: 99,
+            })
+        );
+        let long = "a".repeat(65);
+        for raw in [
+            vec!["-j", "switchxkblayout", "all", "0"],
+            vec!["switchxkblayout"],
+            vec!["switchxkblayout", "all"],
+            vec!["switchxkblayout", "all", "0", "extra"],
+            vec!["switchxkblayout", "--", "--", "all", "0"],
+            vec!["switchxkblayout", "--", "all"],
+            vec!["switchxkblayout", "all", "100"],
+            vec!["switchxkblayout", "all", "01"],
+            vec!["switchxkblayout", "all", "-1"],
+            vec!["switchxkblayout", "all", "1a"],
+            vec!["switchxkblayout", "all", ""],
+            vec!["switchxkblayout", "--", "bad/name", "0"],
+            vec!["switchxkblayout", "--", "..", "0"],
+            vec!["switchxkblayout", "--", long.as_str(), "0"],
+            vec!["switchxkblayout", "all", "0", "--"],
+        ] {
+            assert!(
+                parse_args(&args(&raw)).is_err(),
+                "must reject malformed switchxkblayout {raw:?}"
+            );
+        }
     }
 
     #[test]
