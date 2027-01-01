@@ -28,47 +28,30 @@ pub const DEGRADED_AFTER_MISSES: u32 = 3;
 pub const FALLBACK_MAX_ATTEMPTS: u32 = 1;
 pub const RECEIPT_CAPACITY: usize = 64;
 
-/// Deterministic startup admission state tracked from the private gate and
-/// authoritative status observations. Only `PreAdmission` can ever permit a
-/// startup fallback; `Unknown`, `Releasing`, `Admitted` and `Ambiguous` all
-/// fail closed to `auth_required`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum AdmissionState {
-    Unknown,
-    PreAdmission,
-    Releasing,
-    Admitted,
-    Ambiguous,
-    /// The authority executable could not be spawned (no process created),
-    /// distinct from `Unknown` uncertainty about an authority that did start.
-    SpawnFailed,
-}
-
-impl AdmissionState {
-    pub fn label(self) -> &'static str {
-        [
-            "unknown",
-            "pre_admission",
-            "releasing",
-            "admitted",
-            "ambiguous",
-            "spawn_failed",
-        ][self as usize]
+label_enum! {
+    /// Deterministic startup admission state tracked from the private gate and
+    /// authoritative status observations. Only `PreAdmission` can ever permit a
+    /// startup fallback; `Unknown`, `Releasing`, `Admitted` and `Ambiguous` all
+    /// fail closed to `auth_required`.
+    pub enum AdmissionState {
+        Unknown => "unknown",
+        PreAdmission => "pre_admission",
+        Releasing => "releasing",
+        Admitted => "admitted",
+        Ambiguous => "ambiguous",
+        /// The authority executable could not be spawned (no process created),
+        /// distinct from `Unknown` uncertainty about an authority that did start.
+        SpawnFailed => "spawn_failed",
     }
 }
 
-/// Positive proof basis recorded when a startup fallback is authorized. No
-/// fallback may proceed without one; `None` fails closed.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum StartupFallbackProof {
-    None,
-    SpawnFailed,
-    PreAdmissionUnreleased,
-}
-
-impl StartupFallbackProof {
-    pub fn label(self) -> &'static str {
-        ["none", "spawn_failed", "pre_admission_unreleased"][self as usize]
+label_enum! {
+    /// Positive proof basis recorded when a startup fallback is authorized. No
+    /// fallback may proceed without one; `None` fails closed.
+    pub enum StartupFallbackProof {
+        None => "none",
+        SpawnFailed => "spawn_failed",
+        PreAdmissionUnreleased => "pre_admission_unreleased",
     }
 }
 
@@ -79,14 +62,15 @@ pub enum ObservedAdmission {
     Admitted,
 }
 
-/// Diagnostic lock state observed from status. Never used for decisions.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum AuthoritativeLockState {
-    Unknown,
-    Unlocked,
-    Engaging,
-    Locked,
-    Lost,
+label_enum! {
+    /// Diagnostic lock state observed from status. Never used for decisions.
+    pub enum AuthoritativeLockState {
+        Unknown => "unknown",
+        Unlocked => "unlocked",
+        Engaging => "engaging",
+        Locked => "locked",
+        Lost => "lost",
+    }
 }
 
 impl AuthoritativeLockState {
@@ -99,95 +83,48 @@ impl AuthoritativeLockState {
             _ => Self::Unknown,
         }
     }
-    pub fn label(self) -> &'static str {
-        ["unknown", "unlocked", "engaging", "locked", "lost"][self as usize]
+}
+
+label_enum! {
+    pub enum HealthState {
+        Starting => "starting",
+        Healthy => "healthy",
+        TemporarilyUnresponsive => "temporarily_unresponsive",
+        Degraded => "degraded",
+        ConfirmedTerminated => "confirmed_terminated",
+        PendingRetirement => "pending_retirement",
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum HealthState {
-    Starting,
-    Healthy,
-    TemporarilyUnresponsive,
-    Degraded,
-    ConfirmedTerminated,
-    PendingRetirement,
-}
-
-impl HealthState {
-    pub fn label(self) -> &'static str {
-        [
-            "starting",
-            "healthy",
-            "temporarily_unresponsive",
-            "degraded",
-            "confirmed_terminated",
-            "pending_retirement",
-        ][self as usize]
+label_enum! {
+    pub enum SupervisorPhase {
+        Idle => "idle",
+        AuthorityStarting => "authority_starting",
+        AuthorityRunning => "authority_running",
+        PendingRetirement => "pending_retirement",
+        FallbackStarting => "fallback_starting",
+        FallbackRunning => "fallback_running",
+        AuthRequired => "auth_required",
+        Completed => "completed",
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum SupervisorPhase {
-    Idle,
-    AuthorityStarting,
-    AuthorityRunning,
-    PendingRetirement,
-    FallbackStarting,
-    FallbackRunning,
-    AuthRequired,
-    Completed,
-}
-
-impl SupervisorPhase {
-    pub fn label(self) -> &'static str {
-        [
-            "idle",
-            "authority_starting",
-            "authority_running",
-            "pending_retirement",
-            "fallback_starting",
-            "fallback_running",
-            "auth_required",
-            "completed",
-        ][self as usize]
+label_enum! {
+    pub enum AuthReason {
+        StartupUnproven => "startup_unproven",
+        AdmissionAmbiguous => "admission_ambiguous",
+        ReauthenticationRequired => "reauthentication_required",
+        FallbackNotConfigured => "fallback_not_configured",
+        FallbackFailed => "fallback_failed",
+        RetirementUnproven => "retirement_unproven",
+        AuthorizedTermination => "authorized_termination",
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum AuthReason {
-    StartupUnproven,
-    AdmissionAmbiguous,
-    ReauthenticationRequired,
-    FallbackNotConfigured,
-    FallbackFailed,
-    RetirementUnproven,
-    AuthorizedTermination,
-}
-
-impl AuthReason {
-    pub fn label(self) -> &'static str {
-        [
-            "startup_unproven",
-            "admission_ambiguous",
-            "reauthentication_required",
-            "fallback_not_configured",
-            "fallback_failed",
-            "retirement_unproven",
-            "authorized_termination",
-        ][self as usize]
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum CompletionReason {
-    AuthorityExited,
-    FallbackExited,
-}
-
-impl CompletionReason {
-    pub fn label(self) -> &'static str {
-        ["authority_exited_clean", "fallback_exited_clean"][self as usize]
+label_enum! {
+    pub enum CompletionReason {
+        AuthorityExited => "authority_exited_clean",
+        FallbackExited => "fallback_exited_clean",
     }
 }
 
@@ -202,54 +139,28 @@ pub enum SupervisorDecision {
     Complete { reason: CompletionReason },
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum TransitionKind {
-    SupervisorStart,
-    AuthorityStart,
-    AdmissionPreAdmission,
-    AdmissionReleased,
-    AdmissionAdmitted,
-    AdmissionAmbiguous,
-    AuthorityReady,
-    HealthUnresponsive,
-    HealthDegraded,
-    HealthRecovered,
-    AuthorityTerminated,
-    AuthorityCleanExit,
-    RetirementProven,
-    RetirementUnproven,
-    FallbackStart,
-    FallbackHealthy,
-    FallbackFailed,
-    FallbackCleanExit,
-    AuthRequired,
-    Completed,
-}
-
-impl TransitionKind {
-    pub fn label(self) -> &'static str {
-        [
-            "supervisor_start",
-            "authority_start",
-            "admission_pre_admission",
-            "admission_released",
-            "admission_admitted",
-            "admission_ambiguous",
-            "authority_ready",
-            "health_unresponsive",
-            "health_degraded",
-            "health_recovered",
-            "authority_terminated",
-            "authority_clean_exit",
-            "retirement_proven",
-            "retirement_unproven",
-            "fallback_start",
-            "fallback_healthy",
-            "fallback_failed",
-            "fallback_clean_exit",
-            "auth_required",
-            "completed",
-        ][self as usize]
+label_enum! {
+    pub enum TransitionKind {
+        SupervisorStart => "supervisor_start",
+        AuthorityStart => "authority_start",
+        AdmissionPreAdmission => "admission_pre_admission",
+        AdmissionReleased => "admission_released",
+        AdmissionAdmitted => "admission_admitted",
+        AdmissionAmbiguous => "admission_ambiguous",
+        AuthorityReady => "authority_ready",
+        HealthUnresponsive => "health_unresponsive",
+        HealthDegraded => "health_degraded",
+        HealthRecovered => "health_recovered",
+        AuthorityTerminated => "authority_terminated",
+        AuthorityCleanExit => "authority_clean_exit",
+        RetirementProven => "retirement_proven",
+        RetirementUnproven => "retirement_unproven",
+        FallbackStart => "fallback_start",
+        FallbackHealthy => "fallback_healthy",
+        FallbackFailed => "fallback_failed",
+        FallbackCleanExit => "fallback_clean_exit",
+        AuthRequired => "auth_required",
+        Completed => "completed",
     }
 }
 

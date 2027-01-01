@@ -810,25 +810,17 @@ pub fn floating_rect(area: TileRect, index: usize) -> TileRect {
     TileRect::new(x, y, fw, fh)
 }
 
-/// Directional focus/move axis.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Direction {
-    Left,
-    Right,
-    Up,
-    Down,
+label_enum! {
+    /// Directional focus/move axis.
+    pub enum Direction {
+        Left => "left",
+        Right => "right",
+        Up => "up",
+        Down => "down",
+    }
 }
 
 impl Direction {
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Left => "left",
-            Self::Right => "right",
-            Self::Up => "up",
-            Self::Down => "down",
-        }
-    }
-
     pub fn from_label(label: &str) -> Option<Self> {
         match label {
             "left" => Some(Self::Left),
@@ -838,8 +830,6 @@ impl Direction {
             _ => None,
         }
     }
-
-    pub const ALL: &'static [Direction] = &[Self::Left, Self::Right, Self::Up, Self::Down];
 }
 
 /// Closed shared native command vocabulary. Physical bindings use `None`/focused
@@ -2752,11 +2742,7 @@ impl Wm {
         area: TileRect,
     ) -> Option<TileRect> {
         let workspace = self.windows.get(&surface)?.workspace;
-        self.with_layout(workspace, output, area, |layout| {
-            layout
-                .iter()
-                .find_map(|(key, rect)| (*key == surface).then_some(*rect))
-        })
+        self.layout_rect_in(surface, workspace, output, area)
     }
 
     /// Outer window rectangle of any tracked window (the effective content

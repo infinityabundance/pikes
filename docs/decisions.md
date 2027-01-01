@@ -22242,3 +22242,65 @@ Omarchy edit, no diagnose schema change (`field_count=76`), no minification.
   run (D282 measured 22 interfaces; current code advertises 24 by
   construction); no Verified parity claim; `requirements-v3.tsv`, budgets and
   adapter untouched.
+
+## D285 — Bounded `zwlr_virtual_pointer_manager_v1` (v1..=v2) authority global
+
+- **Decision.** Implement the standard wlr virtual pointer protocol in the
+  authority (`src/session/virtual_pointer.rs`) and route every pointer request
+  through the existing synthetic pointer pipeline rather than a parallel input
+  model. This closes the pinned Omasnap scroll-capture consumer requirement
+  with one authority implementation.
+- **Semantics.** Global advertised at version 2 in both display constructors.
+  Manager `destroy` is a valid no-op; `create_virtual_pointer` (v1/v2) and
+  `create_virtual_pointer_with_output` (v2) validate an optional live
+  same-connection `wl_seat` and (v2) an optional live same-connection bound
+  `wl_output` (Pikes has one output); dead/foreign/unbound leaves the new
+  object inert because the protocol defines no mismatch error. Bounds: 32
+  session-wide, 8 per connection; over-limit creation is inert. Requests apply
+  immediately: `motion` adds the truncated fixed delta to the current pointer
+  position clamped into the valid output range; `motion_absolute` maps
+  floor(value * dimension / extent) with exact integer arithmetic and ignores
+  zero extents; `button` accepts released/pressed (other states ignored) and
+  reuses the synthetic button path (implicit grabs, click focus, popup
+  dismissal); `axis` accepts vertical/horizontal only and raises
+  `invalid_axis` (0) otherwise; `axis_source` accepts 0..=3 and raises
+  `invalid_axis_source` (1) otherwise; `axis_stop`/`axis_discrete` validate the
+  axis enum and otherwise accept; `frame` accepts. Lock fail-closed: while
+  `input_or_session_locked()` motion/absolute/button/axis change nothing and
+  deliver nothing; creation succeeds inert; enum errors still post. Destroy
+  and disconnect cleanup; authority-owned state survives worker replacement.
+- **Alternatives.** Implementing input synthesis in the compatibility adapter
+  (rejected: input routing is authority state and the protocol is a standard
+  Wayland interface, not a Hyprland adapter concern); a separate virtual
+  pointer event model (rejected: duplicates synthetic input, WM interaction
+  and pointer constraints); buffering requests until `frame` (rejected: adds
+  unbounded state for no behavioural requirement; each request applies
+  immediately and the synthetic path emits its own wl_pointer frame);
+  fabricating `wl_pointer.axis_source`/`axis_stop`/`axis_discrete` events
+  (rejected: the existing wl_pointer path emits only axis+frame; inventing
+  ordering/source events would misrepresent input the seat does not have);
+  failing closed on invalid seat/output with a protocol error (rejected: no
+  such error exists in the protocol); revising ceilings (rejected: measured
+  consolidation keeps the authority under its cap).
+- **Acceptance.** New `tests/virtual_pointer.rs` (9 tests): global v2 bind and
+  manager destroy no-op, seat/output validation and inert creation,
+  absolute scaling/clamping/zero-extent, relative accumulation/clamping,
+  button delivery and click focus across two real WM windows, axis events
+  with metadata acceptance and enum protocol errors, destroy/disconnect/
+  bounds, lock fail-closed, and worker replacement survival. Fresh
+  orchestrator gates: fmt PASS (`fmt-1798834853`); focused suites 126 passed /
+  1 ignored (`shell-1798834861`); full `./lab/run test` 1,123 passed / 0 failed
+  / 61 ignored (`test-1798834872`); budget PASS (`budget-1798834948`):
+  authority 52,288/52,400, max module 5,555/6,000, `session/mod.rs` raw
+  6,987/7,130, renderer 2,367/2,400, adapter Rust 13,364/13,450 unchanged,
+  deployment 72,524/72,800, authority stripped 4,661,728/4,700,000 B,
+  deployment stripped 6,499,360/6,650,000 B, ready RSS 5,908/6,656 KiB, idle
+  CPU 0 ns / 0 context switches; consumer audit PASS (`shell-1798834962`,
+  manifest unchanged).
+- **Non-claims.** No real Omasnap/grim consumer run; no fabricated
+  axis_source/stop/discrete wl_pointer events; no frame batching; single
+  output; no cross-connection/dead seat or output wire test (transport rejects
+  invalid object ids; the inert branch is covered by contract); no
+  differential/oracle or live `wayland-info` run (D282 measured 22 interfaces;
+  current code advertises 25 by construction); no Verified parity claim;
+  `requirements-v3.tsv`, budgets and adapter untouched.

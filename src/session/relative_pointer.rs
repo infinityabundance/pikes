@@ -47,7 +47,7 @@
 //! existing relative pointers remain valid. Relative-pointer state is
 //! authority-owned and survives presentation-worker replacement.
 
-use smithay::reexports::wayland_server::backend::{ClientId, ObjectId};
+use smithay::reexports::wayland_server::backend::ObjectId;
 use smithay::reexports::wayland_server::protocol::wl_pointer::WlPointer;
 use smithay::reexports::wayland_server::{
     Client, DataInit, Dispatch, DisplayHandle, GlobalDispatch, New, Resource,
@@ -59,7 +59,7 @@ use wayland_protocols::wp::relative_pointer::zv1::server::zwp_relative_pointer_v
     self, ZwpRelativePointerV1,
 };
 
-use super::SessionState;
+use super::{connection_capacity_allowed, retain_other_connections, SessionState};
 use crate::core::ConnectionId;
 
 pub(super) const RELATIVE_POINTER_MANAGER_VERSION: u32 = 1;
@@ -77,6 +77,8 @@ struct RelativePointerRecord {
     pointer_id: ObjectId,
 }
 
+connection_owned!(RelativePointerRecord);
+
 impl RelativePointerState {
     pub(super) fn count(&self) -> usize {
         self.records.len()
@@ -93,12 +95,10 @@ pub struct RelativePointerData {
 
 debug_data!(RelativePointerManagerData => "RelativePointerManagerData", RelativePointerData => "RelativePointerData");
 
-pub(super) fn create_global(dh: &DisplayHandle) {
-    let _ = dh.create_global::<SessionState, ZwpRelativePointerManagerV1, ()>(
-        RELATIVE_POINTER_MANAGER_VERSION,
-        (),
-    );
-}
+authority_global!(
+    ZwpRelativePointerManagerV1,
+    RELATIVE_POINTER_MANAGER_VERSION
+);
 
 connection_global_dispatch!(ZwpRelativePointerManagerV1, RelativePointerManagerData);
 
@@ -130,30 +130,12 @@ impl Dispatch<ZwpRelativePointerManagerV1, RelativePointerManagerData, SessionSt
     }
 }
 
-impl Dispatch<ZwpRelativePointerV1, RelativePointerData, SessionState> for SessionState {
-    fn request(
-        state: &mut SessionState,
-        _client: &Client,
-        relative: &ZwpRelativePointerV1,
-        request: zwp_relative_pointer_v1::Request,
-        data: &RelativePointerData,
-        _dh: &DisplayHandle,
-        _data_init: &mut DataInit<'_, SessionState>,
-    ) {
-        if let zwp_relative_pointer_v1::Request::Destroy = request {
-            state.relative_pointer_removed(&relative.id(), data.connection);
-        }
-    }
-
-    fn destroyed(
-        state: &mut SessionState,
-        _client_id: ClientId,
-        resource: &ZwpRelativePointerV1,
-        data: &RelativePointerData,
-    ) {
-        state.relative_pointer_removed(&resource.id(), data.connection);
-    }
-}
+destroy_dispatch!(
+    ZwpRelativePointerV1,
+    zwp_relative_pointer_v1,
+    RelativePointerData,
+    relative_pointer_removed
+);
 
 impl SessionState {
     fn relative_pointer_removed(&mut self, relative_id: &ObjectId, connection: ConnectionId) {
@@ -163,12 +145,7 @@ impl SessionState {
     }
 
     pub(super) fn forget_relative_pointer_connection(&mut self, connection: ConnectionId) {
-        if self.relative_pointer.records.is_empty() {
-            return;
-        }
-        self.relative_pointer
-            .records
-            .retain(|record| record.connection != connection);
+        retain_other_connections(&mut self.relative_pointer.records, connection);
     }
 
     fn relative_pointer_request(
@@ -194,15 +171,12 @@ impl SessionState {
         {
             return;
         }
-        let total = self.relative_pointer.records.len();
-        let per_connection = self
-            .relative_pointer
-            .records
-            .iter()
-            .filter(|record| record.connection == connection)
-            .count();
-        if total >= MAX_RELATIVE_POINTERS || per_connection >= MAX_RELATIVE_POINTERS_PER_CONNECTION
-        {
+        if !connection_capacity_allowed(
+            self.relative_pointer.records.iter(),
+            connection,
+            MAX_RELATIVE_POINTERS,
+            MAX_RELATIVE_POINTERS_PER_CONNECTION,
+        ) {
             return;
         }
         self.relative_pointer.records.push(RelativePointerRecord {

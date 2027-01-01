@@ -20756,3 +20756,76 @@ no host devices, no Python). Artifacts are fresh under `lab/artifacts/`.
   construction), no Verified parity claim, `requirements-v3.tsv`/budgets/
   adapter untouched, full clippy not run (pre-existing unrelated
   `unusual_byte_groupings` in `src/session/adapter_ipc.rs` tests).
+
+## D285 — Bounded `zwlr_virtual_pointer_manager_v1` (v1..=v2) authority global
+
+- **Commands run (orchestrator, bounded lab).** `./lab/run fmt`
+  (`fmt-1798834853`, exit 0); focused suites (virtual_pointer 12, input 12,
+  keyboard_shortcuts_inhibit 6, pointer_constraints 14, relative_pointer 9,
+  screencopy 14, session_lock 22/1 ignored, wm 31, architecture_budget 6;
+  `shell-1798834861`, 126 passed / 0 failed / 1 ignored); full `./lab/run
+  test` (`test-1798834872`, exit 0, 1,123 passed / 0 failed / 61 ignored);
+  `./lab/run budget` (`budget-1798834948`, `budget_verdict=PASS`); `./lab/run
+  shell -- sh -c 'cd /pikes && sh lab/ipc_consumer_audit.sh'`
+  (`shell-1798834962`, `verdict=PASS`, unchanged manifest); no real Omasnap,
+  oracle or comparison run in this increment.
+- **Budget evidence (`budget-1798834948`).** Authority SLOC 52,288/52,400
+  (112 headroom); max module 5,555/6,000; `session/mod.rs` raw 6,987/7,130;
+  `control.rs` 2,878/3,400; `control_presentation.rs` 493/500; renderer
+  2,367/2,400; nested presenter 1,339/1,365; adapter Rust 13,364/13,450; Lua
+  shim 2,201/2,250; client presentation 3,166/3,300; deployment
+  72,524/72,800; lock packages 125/130; authority stripped
+  4,661,728/4,700,000 B; hypr adapter stripped 695,256/695,800 B; deployment
+  stripped 6,499,360/6,650,000 B; authority ready RSS 5,908/6,656 KiB; idle
+  CPU 0 ns and 0 context switches; steady-state allocation budget 5,200/5,200
+  arena allocations and 384,000,000 B snapshot bytes expected; perf court 25
+  trials across 5 patterns all pass.
+- **Behavior-preservation evidence.** Consolidation replaced structurally
+  identical code only: `authority_global!` expands to the same
+  `create_global::<SessionState, Interface, ()>(VERSION, ())` call per
+  protocol; `destroy_dispatch!` reproduces the same `Destroy` request and
+  `destroyed` callback calling the same removal helper; `connection_owned!`
+  only exposes each record's existing `connection` field;
+  `connection_capacity_allowed` counts total and per-connection records in one
+  pass producing the same strict-less-than predicates as the two-pass counts
+  it replaces; `retain_other_connections` is the same `retain(|r| r.connection
+  != connection)` (including removal of redundant is-empty early returns,
+  which are no-ops); `lock_scene_effects` reproduces the exact LockScene
+  reduce/fallback-Empty-LockScene error formatting; `send_visible_scene`,
+  `queue_recovering_scene`, `visible_order_and_change` and
+  `take_override_callbacks` reproduce the same sequence allocation,
+  uncompleted/callback/effect push order and comparison logic;
+  `wm::rect_for` delegates to the existing `layout_rect_in`; closed-vocabulary
+  enum macros reproduce every variant, discriminant/`repr(u8)` where present,
+  label string and `ALL` order; `screencopy_output_valid` renamed
+  `output_valid` with identical body for reuse by virtual pointer. All
+  existing tests pass unchanged; wire formats, error literals, validation
+  order, event order and journal formats are unchanged.
+- **Protocol semantics/bounds.** Global v2 in both display constructors;
+  manager `destroy` no-op; `create_virtual_pointer`/`_with_output` validate
+  optional live same-connection seat (via `seat_valid_for_connection`) and v2
+  optional live same-connection bound output (via `output_valid`); invalid
+  leaves the new object inert; 32 session-wide / 8 per connection; `motion`
+  adds truncated fixed delta clamped to `[0, min(output_dim-1,
+  MAX_POINTER_COORD)]`; `motion_absolute` floor(value*dimension/extent),
+  zero extent ignored, clamped; `button` released/pressed (other states
+  ignored); `axis` vertical/horizontal only else protocol error
+  `invalid_axis`(0); `axis_source` 0..=3 else `invalid_axis_source`(1);
+  `axis_stop`/`axis_discrete` validate axis else `invalid_axis`; `frame`
+  accepted; requests apply immediately through `synthetic_pointer_move`,
+  `synthetic_pointer_button`, `synthetic_pointer_axis` (same WM interaction,
+  grabs, click focus, popup dismissal, constraints, relative motion and focus
+  reconciliation); lock fail-closed for motion/absolute/button/axis (creation
+  succeeds inert; enum errors still posted); destroy and disconnect cleanup;
+  manager destroy preserves pointers; authority-owned state survives worker
+  replacement.
+- **Non-claims.** No real Omasnap/grim consumer run; no fabricated
+  `wl_pointer.axis_source`/`axis_stop`/`axis_discrete` events and no frame
+  batching; single output; no cross-connection or dead seat/output wire test
+  (transport rejects invalid object ids; inert branch covered by contract);
+  no new status counters; no differential/oracle or live `wayland-info`
+  measurement (D282 measured 22 interfaces; current code advertises 25 by
+  construction); no Verified parity claim; `requirements-v3.tsv`, budgets and
+  adapter untouched; full clippy not run (pre-existing unrelated
+  `unusual_byte_groupings` in `src/session/adapter_ipc.rs` and `manual_map`
+  in `src/session/pointer_constraints.rs` at unchanged code).

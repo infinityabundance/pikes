@@ -53,9 +53,9 @@ use wayland_protocols::xdg::shell::server::xdg_toplevel::XdgToplevel;
 use wayland_protocols::xdg::shell::server::xdg_wm_base::{self, XdgWmBase};
 
 use super::{
-    bounded_label, selection, DecorationRecord, LayerSurfaceRecord, LockRequestDecision,
-    PikesClientData, SessionState, XdgRoleKind, XdgSurfaceRecord, MAX_APP_ID_BYTES,
-    MAX_TITLE_BYTES,
+    bounded_label, retain_other_connections, selection, DecorationRecord, LayerSurfaceRecord,
+    LockRequestDecision, PikesClientData, SessionState, XdgRoleKind, XdgSurfaceRecord,
+    MAX_APP_ID_BYTES, MAX_TITLE_BYTES,
 };
 use crate::core::input::{
     InputDelta, InputResult, InputState, Modifiers, SerialProvenance, MAX_INPUT_REGION_RECTS,
@@ -120,6 +120,8 @@ pub(crate) struct PointerRecord {
     pub pointer: wl_pointer::WlPointer,
     pub enter_serial: u32,
 }
+
+connection_owned!(PointerRecord, KeyboardRecord);
 
 pub struct SeatBinding {
     connection: ConnectionId,
@@ -953,10 +955,8 @@ impl SessionState {
     /// Drop all seat resources and mapped focusables owned by a disconnected
     /// connection, then reconcile focus for the remaining clients.
     pub(super) fn forget_client_input(&mut self, connection: ConnectionId) {
-        self.keyboards
-            .retain(|record| record.connection != connection);
-        self.pointers
-            .retain(|record| record.connection != connection);
+        retain_other_connections(&mut self.keyboards, connection);
+        retain_other_connections(&mut self.pointers, connection);
         self.input.clear_serial_grants_for_connection(connection);
         self.seat_bindings
             .retain(|(_, owner, _)| *owner != connection);

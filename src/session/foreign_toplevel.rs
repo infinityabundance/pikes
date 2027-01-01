@@ -32,7 +32,7 @@ use smithay::reexports::wayland_server::{
 };
 
 use super::window_identity::client_connection;
-use super::SessionState;
+use super::{connection_capacity_allowed, retain_other_connections, SessionState};
 use crate::core::wm::WmCommand;
 use crate::core::{ConnectionId, SurfaceKey, MAX_LAYERS, MAX_SURFACE_DIM};
 
@@ -66,6 +66,8 @@ struct ManagerRecord {
     dismissed: Vec<SurfaceKey>,
 }
 
+connection_owned!(ManagerRecord);
+
 struct HandleRecord {
     id: ObjectId,
     key: SurfaceKey,
@@ -89,12 +91,10 @@ pub struct ForeignToplevelHandleData {
     closed: AtomicBool,
 }
 
-pub(super) fn create_global(dh: &DisplayHandle) {
-    let _ = dh.create_global::<SessionState, ZwlrForeignToplevelManagerV1, ()>(
-        FOREIGN_TOPLEVEL_MANAGER_VERSION,
-        (),
-    );
-}
+authority_global!(
+    ZwlrForeignToplevelManagerV1,
+    FOREIGN_TOPLEVEL_MANAGER_VERSION
+);
 
 fn push_state(states: &mut Vec<u8>, state: u32) {
     states.extend_from_slice(&state.to_ne_bytes());
@@ -172,9 +172,7 @@ impl SessionState {
                 }
             }
         }
-        self.foreign_toplevel
-            .managers
-            .retain(|manager| manager.connection != connection);
+        retain_other_connections(&mut self.foreign_toplevel.managers, connection);
     }
 
     fn foreign_toplevel_remove_manager(
@@ -412,16 +410,13 @@ impl GlobalDispatch<ZwlrForeignToplevelManagerV1, (), SessionState> for SessionS
                 stopped: AtomicBool::new(false),
             },
         );
-        let total = state.foreign_toplevel.managers.len();
-        let per_connection = state
-            .foreign_toplevel
-            .managers
-            .iter()
-            .filter(|record| record.connection == connection)
-            .count();
         if !manager.is_alive()
-            || total >= MAX_FOREIGN_TOPLEVEL_MANAGERS
-            || per_connection >= MAX_FOREIGN_TOPLEVEL_MANAGERS_PER_CONNECTION
+            || !connection_capacity_allowed(
+                state.foreign_toplevel.managers.iter(),
+                connection,
+                MAX_FOREIGN_TOPLEVEL_MANAGERS,
+                MAX_FOREIGN_TOPLEVEL_MANAGERS_PER_CONNECTION,
+            )
         {
             if let Some(data) = manager.data::<ForeignToplevelManagerData>() {
                 data.stopped.store(true, Ordering::Release);

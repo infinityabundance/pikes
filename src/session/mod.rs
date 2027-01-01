@@ -52,6 +52,92 @@ macro_rules! debug_data {
     };
 }
 
+/// Dispatch a resource whose only request is `destroy` and whose removal is
+/// keyed by `(object id, connection)`.
+macro_rules! destroy_dispatch {
+    ($interface:ty, $module:ident, $data:ty, $removed:ident) => {
+        impl Dispatch<$interface, $data, SessionState> for SessionState {
+            fn request(
+                state: &mut SessionState,
+                _client: &Client,
+                resource: &$interface,
+                request: $module::Request,
+                data: &$data,
+                _dh: &DisplayHandle,
+                _data_init: &mut DataInit<'_, SessionState>,
+            ) {
+                #[allow(unreachable_patterns)]
+                match request {
+                    $module::Request::Destroy => {
+                        state.$removed(&resource.id(), data.connection);
+                    }
+                    _ => {}
+                }
+            }
+
+            fn destroyed(
+                state: &mut SessionState,
+                _client_id: smithay::reexports::wayland_server::backend::ClientId,
+                resource: &$interface,
+                data: &$data,
+            ) {
+                state.$removed(&resource.id(), data.connection);
+            }
+        }
+    };
+}
+
+/// Register one versioned authority global.
+macro_rules! authority_global {
+    ($interface:ty, $version:expr) => {
+        pub(super) fn create_global(dh: &DisplayHandle) {
+            let _ = dh.create_global::<SessionState, $interface, ()>($version, ());
+        }
+    };
+}
+
+/// Protocol record owned by one accepted client connection.
+pub(super) trait ConnectionOwned {
+    fn connection(&self) -> ConnectionId;
+}
+
+macro_rules! connection_owned {
+    ($($ty:ty),* $(,)?) => {
+        $(impl $crate::session::ConnectionOwned for $ty {
+            fn connection(&self) -> $crate::core::ConnectionId {
+                self.connection
+            }
+        })*
+    };
+}
+
+/// True when `records` is below both the session-wide and per-connection
+/// protocol object bounds.
+pub(super) fn connection_capacity_allowed<'a, T: ConnectionOwned + 'a>(
+    records: impl Iterator<Item = &'a T>,
+    connection: ConnectionId,
+    max_total: usize,
+    max_per_connection: usize,
+) -> bool {
+    let mut total = 0usize;
+    let mut per_connection = 0usize;
+    for record in records {
+        total += 1;
+        if record.connection() == connection {
+            per_connection += 1;
+        }
+    }
+    total < max_total && per_connection < max_per_connection
+}
+
+/// Drop every record owned by `connection` (no-op when none match).
+pub(super) fn retain_other_connections<T: ConnectionOwned>(
+    records: &mut Vec<T>,
+    connection: ConnectionId,
+) {
+    records.retain(|record| record.connection() != connection);
+}
+
 mod activation;
 mod adapter_ipc;
 mod admission;
@@ -82,6 +168,7 @@ mod snapshot;
 mod status;
 mod surface;
 mod trust;
+mod virtual_pointer;
 mod wayland;
 mod window_identity;
 mod wm;
@@ -1208,6 +1295,7 @@ pub struct SessionState {
     pub(crate) relative_pointer: relative_pointer::RelativePointerState,
     pub(crate) pointer_constraints: pointer_constraints::PointerConstraintsState,
     pub(crate) screencopy: screencopy::ScreencopyState,
+    pub(crate) virtual_pointer: virtual_pointer::VirtualPointerState,
     pub(crate) idle: idle::IdleAuthority,
     pub(crate) focus_grab: focus_grab::FocusGrabState,
     pub(crate) foreign_toplevel: foreign_toplevel::ForeignToplevelState,
@@ -3465,6 +3553,7 @@ impl SessionState {
             self.forget_shortcuts_inhibit_connection(connection);
             self.forget_relative_pointer_connection(connection);
             self.forget_pointer_constraints_connection(connection);
+            self.forget_virtual_pointer_connection(connection);
             self.forget_global_shortcuts_connection(connection);
             self.forget_idle_connection(connection);
             self.forget_screencopy_connection(connection);
@@ -3817,6 +3906,37 @@ impl SessionState {
         self.dispatch_event(Event::WorkerFence { epoch }, 0);
     }
 
+    /// Apply a lock scene, failing closed to an empty secure scene on rejection.
+    fn lock_scene_effects(
+        &mut self,
+        commit: Option<Layer>,
+        visible: Vec<Layer>,
+        what: &str,
+        empty_what: &str,
+    ) -> Vec<Effect> {
+        match self.core.reduce(Event::LockScene {
+            commit,
+            visible,
+            callback_pending: false,
+        }) {
+            Ok(effects) => effects,
+            Err(err) => {
+                self.set_last_error(format!("{what} rejected: {err:?}"));
+                match self.core.reduce(Event::LockScene {
+                    commit: None,
+                    visible: Vec::new(),
+                    callback_pending: false,
+                }) {
+                    Ok(effects) => effects,
+                    Err(err) => {
+                        self.set_last_error(format!("{empty_what} rejected: {err:?}"));
+                        Vec::new()
+                    }
+                }
+            }
+        }
+    }
+
     pub(super) fn begin_session_lock(&mut self, lock: &ExtSessionLockV1, connection: ConnectionId) {
         if self.lock_phase != SessionLockPhase::Unlocked {
             return;
@@ -3849,30 +3969,7 @@ impl SessionState {
             self.fence_worker_for_lock();
         }
         let visible = self.lock_visible_layers(None);
-        let effects = match self.core.reduce(Event::LockScene {
-            commit: blank,
-            visible,
-            callback_pending: false,
-        }) {
-            Ok(effects) => effects,
-            Err(err) => {
-                self.set_last_error(format!("lock scene rejected: {err:?}"));
-                // Fail closed: at minimum switch the presented scene to an
-                // empty secure frame (the worker background, never ordinary
-                // client content).
-                match self.core.reduce(Event::LockScene {
-                    commit: None,
-                    visible: Vec::new(),
-                    callback_pending: false,
-                }) {
-                    Ok(effects) => effects,
-                    Err(err) => {
-                        self.set_last_error(format!("empty lock scene rejected: {err:?}"));
-                        Vec::new()
-                    }
-                }
-            }
-        };
+        let effects = self.lock_scene_effects(blank, visible, "lock scene", "empty lock scene");
         self.lock_required_generation = self.core.scene_generation;
         self.bump_state_generation();
         self.bump_layout_generation();
@@ -4217,27 +4314,12 @@ impl SessionState {
             self.fence_worker_for_lock();
         }
         let visible: Vec<Layer> = blank.into_iter().collect();
-        let effects = match self.core.reduce(Event::LockScene {
-            commit: blank,
+        let effects = self.lock_scene_effects(
+            blank,
             visible,
-            callback_pending: false,
-        }) {
-            Ok(effects) => effects,
-            Err(err) => {
-                self.set_last_error(format!("takeover lock scene rejected: {err:?}"));
-                match self.core.reduce(Event::LockScene {
-                    commit: None,
-                    visible: Vec::new(),
-                    callback_pending: false,
-                }) {
-                    Ok(effects) => effects,
-                    Err(err) => {
-                        self.set_last_error(format!("takeover empty scene rejected: {err:?}"));
-                        Vec::new()
-                    }
-                }
-            }
-        };
+            "takeover lock scene",
+            "takeover empty scene",
+        );
         self.lock_required_generation = self.core.scene_generation;
         self.lock_takeovers = self.lock_takeovers.saturating_add(1);
         self.bump_state_generation();
@@ -5809,6 +5891,7 @@ pub fn run_session(mut config: SessionConfig) -> Result<(), String> {
     relative_pointer::create_global(&dh);
     pointer_constraints::create_global(&dh);
     screencopy::create_global(&dh);
+    virtual_pointer::create_global(&dh);
     idle::create_global(&dh);
     let output_manager_state = OutputManagerState::new_with_xdg_output::<SessionState>(&dh);
 
@@ -5877,6 +5960,7 @@ pub fn run_session(mut config: SessionConfig) -> Result<(), String> {
         relative_pointer: relative_pointer::RelativePointerState::default(),
         pointer_constraints: pointer_constraints::PointerConstraintsState::default(),
         screencopy: screencopy::ScreencopyState::default(),
+        virtual_pointer: virtual_pointer::VirtualPointerState::default(),
         idle: idle::IdleAuthority::default(),
         focus_grab: focus_grab::FocusGrabState::default(),
         foreign_toplevel: foreign_toplevel::ForeignToplevelState::default(),
@@ -6409,6 +6493,7 @@ mod tests {
         relative_pointer::create_global(&dh);
         pointer_constraints::create_global(&dh);
         screencopy::create_global(&dh);
+        virtual_pointer::create_global(&dh);
         let output_manager_state = OutputManagerState::new_with_xdg_output::<SessionState>(&dh);
         let output = Output::new(
             "HEADLESS-1".to_string(),
@@ -6462,6 +6547,7 @@ mod tests {
             relative_pointer: relative_pointer::RelativePointerState::default(),
             pointer_constraints: pointer_constraints::PointerConstraintsState::default(),
             screencopy: screencopy::ScreencopyState::default(),
+            virtual_pointer: virtual_pointer::VirtualPointerState::default(),
             idle: idle::IdleAuthority::default(),
             focus_grab: focus_grab::FocusGrabState::default(),
             foreign_toplevel: foreign_toplevel::ForeignToplevelState::default(),

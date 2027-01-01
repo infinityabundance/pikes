@@ -26,21 +26,13 @@ pub const DIAGNOSE_FRAMING_BYTES: usize = 8;
 /// The field whose value must equal [`DIAGNOSE_VERSION`].
 pub const DIAGNOSE_VERSION_FIELD: &str = "diagnose_version";
 
-/// Value kind of a closed diagnose field.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum DiagnoseFieldKind {
-    /// Unsigned decimal counters/identifiers.
-    Numeric,
-    /// Closed static label or opaque bounded alphanumeric token.
-    Label,
-}
-
-impl DiagnoseFieldKind {
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Numeric => "numeric",
-            Self::Label => "label",
-        }
+label_enum! {
+    /// Value kind of a closed diagnose field.
+    pub enum DiagnoseFieldKind {
+        /// Unsigned decimal counters/identifiers.
+        Numeric => "numeric",
+        /// Closed static label or opaque bounded alphanumeric token.
+        Label => "label",
     }
 }
 

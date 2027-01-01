@@ -358,67 +358,25 @@ pub fn fallback_reason_label(code: u64) -> &'static str {
     }
 }
 
-/// Closed capture outcome vocabulary recorded in the bounded journal (no
-/// pixels, hashes or target paths are ever recorded).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[repr(u8)]
-pub enum CaptureOutcome {
-    Requested = 1,
-    FreshWorker = 2,
-    Unavailable = 3,
-    Rejected = 4,
-}
-
-impl CaptureOutcome {
-    pub fn from_code(code: u64) -> Option<Self> {
-        match code {
-            1 => Some(Self::Requested),
-            2 => Some(Self::FreshWorker),
-            3 => Some(Self::Unavailable),
-            4 => Some(Self::Rejected),
-            _ => None,
-        }
-    }
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Requested => "requested",
-            Self::FreshWorker => "fresh_worker",
-            Self::Unavailable => "unavailable",
-            Self::Rejected => "rejected",
-        }
+coded_label_enum! {
+    /// Closed capture outcome vocabulary recorded in the bounded journal (no
+    /// pixels, hashes or target paths are ever recorded).
+    pub enum CaptureOutcome {
+        Requested = 1 => "requested",
+        FreshWorker = 2 => "fresh_worker",
+        Unavailable = 3 => "unavailable",
+        Rejected = 4 => "rejected",
     }
 }
 
-/// Closed outcome vocabulary for authorized target-bound agent input (no raw
-/// keycodes, coordinates, buttons, modifiers or text are ever recorded).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[repr(u8)]
-pub enum AgentInputOutcome {
-    Dispatched = 1,
-    Accepted = 2,
-    Consumed = 3,
-    Rejected = 4,
-}
-
-impl AgentInputOutcome {
-    pub fn from_code(code: u64) -> Option<Self> {
-        match code {
-            1 => Some(Self::Dispatched),
-            2 => Some(Self::Accepted),
-            3 => Some(Self::Consumed),
-            4 => Some(Self::Rejected),
-            _ => None,
-        }
-    }
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Dispatched => "dispatched",
-            Self::Accepted => "accepted",
-            Self::Consumed => "consumed",
-            Self::Rejected => "rejected",
-        }
+coded_label_enum! {
+    /// Closed outcome vocabulary for authorized target-bound agent input (no raw
+    /// keycodes, coordinates, buttons, modifiers or text are ever recorded).
+    pub enum AgentInputOutcome {
+        Dispatched = 1 => "dispatched",
+        Accepted = 2 => "accepted",
+        Consumed = 3 => "consumed",
+        Rejected = 4 => "rejected",
     }
 }
 

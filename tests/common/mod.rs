@@ -4,7 +4,7 @@
 
 use std::collections::BTreeMap;
 use std::fs::{self, DirBuilder, File};
-use std::io::Read;
+use std::io::{Read, Write};
 use std::os::fd::AsFd;
 use std::os::unix::fs::{symlink, DirBuilderExt, FileExt, PermissionsExt};
 
@@ -53,6 +53,9 @@ use wayland_protocols::xdg::shell::client::{
     xdg_popup, xdg_positioner, xdg_surface, xdg_toplevel, xdg_wm_base,
 };
 use wayland_protocols_wlr::layer_shell::v1::client::{zwlr_layer_shell_v1, zwlr_layer_surface_v1};
+use wayland_protocols_wlr::virtual_pointer::v1::client::{
+    zwlr_virtual_pointer_manager_v1, zwlr_virtual_pointer_v1,
+};
 
 pub mod capture;
 pub mod data_control;
@@ -2345,6 +2348,8 @@ impl Dispatch<ZwpConfinedPointerV1, ()> for ClientState {
 
 delegate_noop!(ClientState: ignore zwp_pointer_constraints_v1::ZwpPointerConstraintsV1);
 delegate_noop!(ClientState: ignore xdg_activation_v1::XdgActivationV1);
+delegate_noop!(ClientState: ignore zwlr_virtual_pointer_manager_v1::ZwlrVirtualPointerManagerV1);
+delegate_noop!(ClientState: ignore zwlr_virtual_pointer_v1::ZwlrVirtualPointerV1);
 delegate_noop!(ClientState: ignore xdg_popup::XdgPopup);
 delegate_noop!(ClientState: ignore xdg_positioner::XdgPositioner);
 delegate_noop!(ClientState: ignore wl_region::WlRegion);
@@ -3238,6 +3243,10 @@ pub struct WmFixtureClient {
     locked_pointer_ids: BTreeMap<usize, u32>,
     confined_pointers: BTreeMap<usize, ZwpConfinedPointerV1>,
     confined_pointer_ids: BTreeMap<usize, u32>,
+    virtual_pointer_managers: Vec<zwlr_virtual_pointer_manager_v1::ZwlrVirtualPointerManagerV1>,
+    virtual_pointers: BTreeMap<usize, zwlr_virtual_pointer_v1::ZwlrVirtualPointerV1>,
+    output: Option<wl_output::WlOutput>,
+    raw_socket: std::os::unix::net::UnixStream,
 }
 
 impl WmFixtureClient {
@@ -3257,6 +3266,7 @@ impl WmFixtureClient {
     ) -> Result<Self, String> {
         let stream = std::os::unix::net::UnixStream::connect(socket_path)
             .map_err(|e| format!("connect: {e}"))?;
+        let raw_socket = stream.try_clone().map_err(|e| format!("clone: {e}"))?;
         let conn = Connection::from_socket(stream).map_err(|e| format!("from_socket: {e:?}"))?;
         let (globals, mut event_queue) =
             registry_queue_init::<ClientState>(&conn).map_err(|e| format!("globals: {e:?}"))?;
@@ -3337,6 +3347,10 @@ impl WmFixtureClient {
             locked_pointer_ids: BTreeMap::new(),
             confined_pointers: BTreeMap::new(),
             confined_pointer_ids: BTreeMap::new(),
+            virtual_pointer_managers: Vec::new(),
+            virtual_pointers: BTreeMap::new(),
+            output: None,
+            raw_socket,
         })
     }
 
@@ -3985,6 +3999,10 @@ impl WmFixtureClient {
         &self.state.pointer_axes
     }
 
+    pub fn pointer_frames(&self) -> u32 {
+        self.state.pointer_frames
+    }
+
     pub fn wait_pointer_axis_count(
         &mut self,
         count: usize,
@@ -3997,6 +4015,21 @@ impl WmFixtureClient {
             |s| s.pointer_axes.len() >= count,
             timeout,
             &format!("pointer axis count {count}"),
+        )
+    }
+
+    pub fn wait_pointer_frame_count(
+        &mut self,
+        count: u32,
+        timeout: Duration,
+    ) -> Result<(), String> {
+        pump_until(
+            &self.conn,
+            &mut self.event_queue,
+            &mut self.state,
+            |s| s.pointer_frames >= count,
+            timeout,
+            &format!("pointer frame count {count}"),
         )
     }
 
@@ -4488,6 +4521,289 @@ impl WmFixtureClient {
             timeout,
             &format!("pointer button count {count}"),
         )
+    }
+
+    pub fn bind_output(&mut self) -> Result<(), String> {
+        if self.output.is_none() {
+            let output: wl_output::WlOutput = self
+                .globals
+                .bind(&self.qh, 1..=4, ())
+                .map_err(|e| format!("bind wl_output: {e:?}"))?;
+            self.output = Some(output);
+        }
+        self.conn.flush().map_err(|e| format!("flush: {e:?}"))
+    }
+
+    pub fn seat_id(&self) -> Option<u32> {
+        self.seat.as_ref().map(|seat| seat.id().protocol_id())
+    }
+
+    pub fn output_id(&self) -> Option<u32> {
+        self.output.as_ref().map(|output| output.id().protocol_id())
+    }
+
+    pub fn bind_virtual_pointer_manager(&mut self, version: u32) -> Result<usize, String> {
+        let manager: zwlr_virtual_pointer_manager_v1::ZwlrVirtualPointerManagerV1 = self
+            .globals
+            .bind(&self.qh, 1..=version, ())
+            .map_err(|e| format!("bind virtual pointer manager v{version}: {e:?}"))?;
+        self.virtual_pointer_managers.push(manager);
+        self.conn.flush().map_err(|e| format!("flush: {e:?}"))?;
+        Ok(self.virtual_pointer_managers.len() - 1)
+    }
+
+    pub fn destroy_virtual_pointer_manager(&mut self, manager: usize) -> Result<(), String> {
+        let manager = self
+            .virtual_pointer_managers
+            .get(manager)
+            .cloned()
+            .ok_or_else(|| format!("virtual pointer manager {manager} missing"))?;
+        manager.destroy();
+        self.conn.flush().map_err(|e| format!("flush: {e:?}"))
+    }
+
+    pub fn manager_id(&self, manager: usize) -> Option<u32> {
+        self.virtual_pointer_managers
+            .get(manager)
+            .map(|manager| manager.id().protocol_id())
+    }
+
+    pub fn create_virtual_pointer(
+        &mut self,
+        manager: usize,
+        label: usize,
+        with_seat: bool,
+    ) -> Result<(), String> {
+        let manager = self
+            .virtual_pointer_managers
+            .get(manager)
+            .cloned()
+            .ok_or_else(|| format!("virtual pointer manager {manager} missing"))?;
+        let seat = if with_seat {
+            Some(
+                self.seat
+                    .clone()
+                    .ok_or_else(|| "client has no seat".to_string())?,
+            )
+        } else {
+            None
+        };
+        let pointer = manager.create_virtual_pointer(seat.as_ref(), &self.qh, ());
+        self.virtual_pointers.insert(label, pointer);
+        self.conn.flush().map_err(|e| format!("flush: {e:?}"))
+    }
+
+    pub fn create_virtual_pointer_with_output(
+        &mut self,
+        manager: usize,
+        label: usize,
+        with_seat: bool,
+        with_output: bool,
+    ) -> Result<(), String> {
+        let manager = self
+            .virtual_pointer_managers
+            .get(manager)
+            .cloned()
+            .ok_or_else(|| format!("virtual pointer manager {manager} missing"))?;
+        let seat = if with_seat {
+            Some(
+                self.seat
+                    .clone()
+                    .ok_or_else(|| "client has no seat".to_string())?,
+            )
+        } else {
+            None
+        };
+        let output = if with_output {
+            Some(
+                self.output
+                    .clone()
+                    .ok_or_else(|| "client has no output".to_string())?,
+            )
+        } else {
+            None
+        };
+        let pointer = manager.create_virtual_pointer_with_output(
+            seat.as_ref(),
+            output.as_ref(),
+            &self.qh,
+            (),
+        );
+        self.virtual_pointers.insert(label, pointer);
+        self.conn.flush().map_err(|e| format!("flush: {e:?}"))
+    }
+
+    fn virtual_pointer(
+        &self,
+        label: usize,
+    ) -> Result<zwlr_virtual_pointer_v1::ZwlrVirtualPointerV1, String> {
+        self.virtual_pointers
+            .get(&label)
+            .cloned()
+            .ok_or_else(|| format!("virtual pointer {label} missing"))
+    }
+
+    pub fn virtual_pointer_proxy(
+        &self,
+        label: usize,
+    ) -> Result<zwlr_virtual_pointer_v1::ZwlrVirtualPointerV1, String> {
+        self.virtual_pointer(label)
+    }
+
+    pub fn connection(&self) -> &Connection {
+        &self.conn
+    }
+
+    pub fn virtual_pointer_motion(
+        &mut self,
+        label: usize,
+        time: u32,
+        dx: f64,
+        dy: f64,
+    ) -> Result<(), String> {
+        let pointer = self.virtual_pointer(label)?;
+        pointer.motion(time, dx, dy);
+        self.conn.flush().map_err(|e| format!("flush: {e:?}"))
+    }
+
+    pub fn virtual_pointer_motion_absolute(
+        &mut self,
+        label: usize,
+        time: u32,
+        x: u32,
+        y: u32,
+        x_extent: u32,
+        y_extent: u32,
+    ) -> Result<(), String> {
+        let pointer = self.virtual_pointer(label)?;
+        pointer.motion_absolute(time, x, y, x_extent, y_extent);
+        self.conn.flush().map_err(|e| format!("flush: {e:?}"))
+    }
+
+    pub fn virtual_pointer_button(
+        &mut self,
+        label: usize,
+        time: u32,
+        button: u32,
+        state: wl_pointer::ButtonState,
+    ) -> Result<(), String> {
+        let pointer = self.virtual_pointer(label)?;
+        pointer.button(time, button, state);
+        self.conn.flush().map_err(|e| format!("flush: {e:?}"))
+    }
+
+    pub fn virtual_pointer_axis(
+        &mut self,
+        label: usize,
+        time: u32,
+        axis: wl_pointer::Axis,
+        value: f64,
+    ) -> Result<(), String> {
+        let pointer = self.virtual_pointer(label)?;
+        pointer.axis(time, axis, value);
+        self.conn.flush().map_err(|e| format!("flush: {e:?}"))
+    }
+
+    pub fn virtual_pointer_frame(&mut self, label: usize) -> Result<(), String> {
+        let pointer = self.virtual_pointer(label)?;
+        pointer.frame();
+        self.conn.flush().map_err(|e| format!("flush: {e:?}"))
+    }
+
+    pub fn virtual_pointer_axis_source(
+        &mut self,
+        label: usize,
+        source: wl_pointer::AxisSource,
+    ) -> Result<(), String> {
+        let pointer = self.virtual_pointer(label)?;
+        pointer.axis_source(source);
+        self.conn.flush().map_err(|e| format!("flush: {e:?}"))
+    }
+
+    pub fn virtual_pointer_axis_stop(
+        &mut self,
+        label: usize,
+        time: u32,
+        axis: wl_pointer::Axis,
+    ) -> Result<(), String> {
+        let pointer = self.virtual_pointer(label)?;
+        pointer.axis_stop(time, axis);
+        self.conn.flush().map_err(|e| format!("flush: {e:?}"))
+    }
+
+    pub fn virtual_pointer_axis_discrete(
+        &mut self,
+        label: usize,
+        time: u32,
+        axis: wl_pointer::Axis,
+        value: f64,
+        discrete: i32,
+    ) -> Result<(), String> {
+        let pointer = self.virtual_pointer(label)?;
+        pointer.axis_discrete(time, axis, value, discrete);
+        self.conn.flush().map_err(|e| format!("flush: {e:?}"))
+    }
+
+    pub fn destroy_virtual_pointer(&mut self, label: usize) -> Result<(), String> {
+        let pointer = self
+            .virtual_pointers
+            .remove(&label)
+            .ok_or_else(|| format!("virtual pointer {label} missing"))?;
+        pointer.destroy();
+        self.conn.flush().map_err(|e| format!("flush: {e:?}"))
+    }
+
+    /// Send a raw `create_virtual_pointer` naming an arbitrary protocol id so
+    /// tests can inject a foreign/unbound seat object the typed client API
+    /// cannot express on this connection.
+    pub fn send_raw_create_virtual_pointer(
+        &mut self,
+        manager: usize,
+        seat_id: u32,
+        new_id: u32,
+    ) -> Result<(), String> {
+        let manager_id = self
+            .manager_id(manager)
+            .ok_or_else(|| format!("virtual pointer manager {manager} missing"))?;
+        self.conn.flush().map_err(|e| format!("flush: {e:?}"))?;
+        let mut message = Vec::with_capacity(16);
+        message.extend_from_slice(&manager_id.to_ne_bytes());
+        message.extend_from_slice(&(16u32 << 16).to_ne_bytes());
+        message.extend_from_slice(&seat_id.to_ne_bytes());
+        message.extend_from_slice(&new_id.to_ne_bytes());
+        (&self.raw_socket)
+            .write_all(&message)
+            .map_err(|e| format!("write raw create_virtual_pointer: {e}"))
+    }
+
+    /// Send a raw `create_virtual_pointer_with_output` naming arbitrary
+    /// seat/output protocol ids.
+    pub fn send_raw_create_virtual_pointer_with_output(
+        &mut self,
+        manager: usize,
+        seat_id: u32,
+        output_id: u32,
+        new_id: u32,
+    ) -> Result<(), String> {
+        let manager_id = self
+            .manager_id(manager)
+            .ok_or_else(|| format!("virtual pointer manager {manager} missing"))?;
+        self.conn.flush().map_err(|e| format!("flush: {e:?}"))?;
+        let mut message = Vec::with_capacity(20);
+        message.extend_from_slice(&manager_id.to_ne_bytes());
+        message.extend_from_slice(&((20u32 << 16) | 2u32).to_ne_bytes());
+        message.extend_from_slice(&seat_id.to_ne_bytes());
+        message.extend_from_slice(&output_id.to_ne_bytes());
+        message.extend_from_slice(&new_id.to_ne_bytes());
+        (&self.raw_socket)
+            .write_all(&message)
+            .map_err(|e| format!("write raw create_virtual_pointer_with_output: {e}"))
+    }
+
+    pub fn protocol_error_full(&self) -> Option<(u32, String, String)> {
+        self.conn
+            .protocol_error()
+            .map(|error| (error.code, error.object_interface, error.message))
     }
 
     pub fn destroy_surface(&mut self) -> Result<(), String> {
@@ -5810,6 +6126,10 @@ impl LockFixtureClient {
             }
         }
         Ok(())
+    }
+
+    pub fn protocol_error_detail(&self) -> Option<(u32, String)> {
+        self.conn.protocol_error().map(|e| (e.code, e.message))
     }
 
     pub fn wait_protocol_error(&mut self, timeout: Duration) -> Option<(u32, String)> {

@@ -4087,6 +4087,60 @@ claim without evidence. Keep classifications honest and the authority razor-thin
   (D282 measured 22 interfaces; current code advertises two more, 24 by
   construction); no Verified parity claim; `requirements-v3.tsv`, budgets and
   adapter untouched.
+  **D285 `zwlr_virtual_pointer_manager_v1` (v1..=v2):** the authority now
+  advertises the wlr virtual pointer manager at v2 and serves
+  `create_virtual_pointer`/`create_virtual_pointer_with_output` from
+  `src/session/virtual_pointer.rs` (the pinned Omasnap scroll-capture consumer
+  requirement). Pointer requests apply immediately through the existing
+  authority synthetic pointer pipeline (`synthetic_pointer_move`/`_button`/
+  `_axis`: full WM pointer interaction, implicit grabs, click focus, popup
+  dismissal, pointer constraints, relative-pointer emission and focus come
+  from that one implementation; no parallel input model or event buffer).
+  `motion` adds the fixed delta (truncated toward zero) to the current pointer
+  position clamped to the valid output range; `motion_absolute` maps
+  `floor(value * dimension / extent)` with exact integer arithmetic (zero
+  extent ignored); `button` accepts released/pressed and ignores other
+  states; `axis` accepts only vertical/horizontal and raises protocol error
+  `invalid_axis` (0) otherwise; `axis_source` 0..=3 raises
+  `invalid_axis_source` (1) otherwise; `axis_stop`/`axis_discrete` validate
+  the axis enum and otherwise accept; `frame` is accepted (each request is
+  applied immediately and the synthetic path emits its own wl_pointer frame).
+  Pikes' wl_pointer path emits only `axis`+`frame`, so no axis_source/stop/
+  discrete wl_pointer events are fabricated. Seat `None` or a live
+  same-connection seat is valid; v2 output `None` or a live same-connection
+  bound output is valid; dead/foreign/unbound leaves the pointer inert (no
+  protocol error, single output). Bounds 32 session-wide / 8 per connection;
+  over-limit creation is inert. Lock fail-closed: while
+  `input_or_session_locked()` motion/absolute/button/axis change nothing and
+  deliver nothing (creation still succeeds inert); enum protocol errors still
+  apply. Destroy/disconnect cleanup, manager destroy no-op with pointers
+  valid, authority-owned state survives worker replacement. Tests:
+  `tests/virtual_pointer.rs` (9 tests, 12 with shared harness tests: global
+  v2 bind and manager destroy, seat/output validation and inert creation,
+  absolute scaling/clamping/zero-extent, relative accumulation/clamping,
+  button delivery and click focus across two real WM windows, axis events and
+  enum protocol errors, destroy/disconnect/bounds, lock fail-closed, worker
+  replacement). Measured consolidation freed ~450 authority SLOC so the new
+  module fits the ceiling (shared `authority_global!`, `destroy_dispatch!`,
+  `ConnectionOwned`/`connection_owned!`, `connection_capacity_allowed`,
+  `retain_other_connections`, `lock_scene_effects`, closed-vocabulary enum
+  macros, scene-send helpers; every literal, code, label order, validation
+  and event order preserved). Fresh orchestrator verification: fmt PASS
+  (`fmt-1798834853`), focused suites 126 passed / 1 ignored
+  (`shell-1798834861`), full `./lab/run test` 1,123/0/61
+  (`test-1798834872`), budget
+  PASS (`budget-1798834948`): authority 52,288/52,400, max module 5,555/6,000,
+  `session/mod.rs` raw 6,987/7,130, renderer 2,367/2,400, adapter
+  13,364/13,450 unchanged, deployment 72,524/72,800, stripped authority
+  4,661,728/4,700,000 B, deployment stripped 6,499,360/6,650,000 B, RSS
+  5,908/6,656 KiB, idle CPU 0 ns / 0 context switches; consumer audit PASS
+  (`shell-1798834962`, unchanged manifest). No real Omasnap/grim consumer run,
+  no fabricated axis_source/stop/discrete wl_pointer events, no frame batching,
+  single output, no cross-connection/dead seat/output wire test (transport
+  rejects invalid object ids; inert branch covered by contract), no
+  differential/live `wayland-info` run (D282 measured 22 interfaces; current
+  code advertises 25 by construction); no Verified parity claim;
+  `requirements-v3.tsv`, budgets and adapter untouched.
 - [ ] **Full-resolution real applications and capture.** Prove at 1440p, 4K and
   5K with real full-screen GTK, Qt, Chromium, wallpaper layer surfaces and
   multiple tiled/overlapping windows, plus capture, resizing, renderer recovery
@@ -4504,12 +4558,14 @@ claim without evidence. Keep classifications honest and the authority razor-thin
   authority relative-motion semantics, so the current missing list is also
   minus `zwp_relative_pointer_manager_v1`; the 18/71 counts remain the
   historical pre-D276..D279 measurement (no new oracle `wayland-info` run).
-  **D283/D284 note:** `zwp_pointer_constraints_v1` (D283) and
+  **D283/D284/D285 note:** `zwp_pointer_constraints_v1` (D283),
   `zwlr_screencopy_manager_v1` v3 (D284, wl_shm Xrgb8888 only, no cursor
-  overlay/dmabuf) are now advertised, so the current missing list is also
-  minus those two; the 18/71 counts remain the historical pre-D276..D284
-  measurement (D282 live `wayland-info` measured 22 interfaces; current code
-  advertises 24 by construction, not live-measured). Still
+  overlay/dmabuf) and `zwlr_virtual_pointer_manager_v1` v2 (D285, immediate
+  synthetic pointer application, no fabricated axis metadata events) are now
+  advertised, so the current missing list is also minus those three; the
+  18/71 counts remain the historical pre-D276..D285 measurement (D282 live
+  `wayland-info` measured 22 interfaces; current code advertises 25 by
+  construction, not live-measured). Still
   open: comparison/harness image builds and live comparison run, the named
   workflow rows, protocol closure, and differential parity claims (none
   claimed).
@@ -4544,9 +4600,9 @@ claim without evidence. Keep classifications honest and the authority razor-thin
   visual/pixel comparison NOT_RUN (`visual_parity_claim=NO`,
   `performance_claim=NO`); single TCG timing observation reference 2242 ms /
   candidate 149 ms is not a certification. D283 subsequently added
-  `zwp_pointer_constraints_v1` and D284 added `zwlr_screencopy_manager_v1` v3
-  in code (24 interfaces by construction; not live-measured in the
-  comparison).
+  `zwp_pointer_constraints_v1`, D284 added `zwlr_screencopy_manager_v1` v3 and
+  D285 added `zwlr_virtual_pointer_manager_v1` v2 in code (25 interfaces by
+  construction; not live-measured in the comparison).
 - [ ] **Fair timing comparison in the same emulator.** Time menu open, workspace
   switch and wallpaper change on Hyprland and Pikes under identical emulated
   hardware, reporting medians and tail observations honestly (emulator/TCG

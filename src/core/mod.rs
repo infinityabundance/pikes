@@ -5,6 +5,96 @@
 //! produces a bounded set of effects; the session authority executes them.
 #![deny(unsafe_code)]
 
+/// Closed numeric vocabulary with stable labels and reverse code parsing.
+macro_rules! coded_label_enum {
+    (
+        $(#[$meta:meta])*
+        pub enum $name:ident {
+            $($variant:ident = $code:expr => $label:literal,)*
+        }
+    ) => {
+        $(#[$meta])*
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        #[repr(u8)]
+        pub enum $name {
+            $($variant = $code,)*
+        }
+
+        impl $name {
+            pub fn label(self) -> &'static str {
+                match self {
+                    $(Self::$variant => $label,)*
+                }
+            }
+
+            pub fn from_code(code: u64) -> Option<Self> {
+                match code {
+                    $($code => Some(Self::$variant),)*
+                    _ => None,
+                }
+            }
+        }
+    };
+}
+
+/// Closed string-code vocabulary with stable labels and a complete ordered list.
+macro_rules! string_code_enum {
+    (
+        $(#[$meta:meta])*
+        pub enum $name:ident {
+            $($variant:ident => $label:literal,)*
+        }
+    ) => {
+        $(#[$meta])*
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        pub enum $name {
+            $($variant,)*
+        }
+
+        impl $name {
+            pub fn code(self) -> &'static str {
+                match self {
+                    $(Self::$variant => $label,)*
+                }
+            }
+
+            pub const ALL: &'static [Self] = &[$(Self::$variant,)*];
+        }
+    };
+}
+
+/// Closed label vocabulary with a complete ordered variant list.
+macro_rules! label_enum {
+    (
+        $(#[$meta:meta])*
+        pub enum $name:ident {
+            $(
+                $(#[$vmeta:meta])*
+                $variant:ident => $label:literal,
+            )*
+        }
+    ) => {
+        $(#[$meta])*
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        pub enum $name {
+            $(
+                $(#[$vmeta])*
+                $variant,
+            )*
+        }
+
+        impl $name {
+            pub fn label(self) -> &'static str {
+                match self {
+                    $(Self::$variant => $label,)*
+                }
+            }
+
+            pub const ALL: &'static [Self] = &[$(Self::$variant,)*];
+        }
+    };
+}
+
 pub mod bindings;
 pub mod control;
 pub mod control_presentation;
@@ -1040,6 +1130,73 @@ impl SessionCore {
         Ok(())
     }
 
+    fn send_visible_scene(
+        &mut self,
+        effects: &mut Vec<Effect>,
+        visible: &[Layer],
+        generation: u64,
+        callback_pending: bool,
+        callbacks: &mut Vec<u64>,
+    ) -> Result<(), StateError> {
+        let seq = self.alloc_seq()?;
+        if callback_pending {
+            self.uncompleted.insert(seq);
+            effects.push(Effect::Committed { seq });
+            callbacks.push(seq);
+        }
+        let snapshots = unique_snapshots(visible);
+        let callbacks = std::mem::take(callbacks);
+        self.scene_in_flight.insert(
+            seq,
+            SceneInFlight {
+                generation,
+                snapshots,
+                callbacks,
+            },
+        );
+        effects.push(Effect::SendScene {
+            seq,
+            layers: visible.to_vec(),
+        });
+        Ok(())
+    }
+
+    fn queue_recovering_scene(
+        &mut self,
+        effects: &mut Vec<Effect>,
+        visible: &[Layer],
+        generation: u64,
+        callback_pending: bool,
+        callbacks: &mut Vec<u64>,
+    ) -> Result<(), StateError> {
+        if callback_pending {
+            self.record_committed_callback(effects, callbacks)?;
+        }
+        self.queue_pending_scene(false, visible, generation, std::mem::take(callbacks));
+        Ok(())
+    }
+
+    fn visible_order_and_change(&self, visible: &[Layer]) -> (Vec<SurfaceKey>, bool) {
+        let desired: Vec<SurfaceKey> = visible.iter().map(|layer| layer.surface).collect();
+        let mut changed = self.visible_order != desired;
+        if !changed {
+            changed = visible
+                .iter()
+                .any(|layer| self.scene.get(&layer.surface) != Some(layer));
+        }
+        (desired, changed)
+    }
+
+    fn take_override_callbacks(&mut self, visible_changed: bool) -> Vec<u64> {
+        if !visible_changed {
+            return Vec::new();
+        }
+        self.pending_override_scene
+            .take()
+            .map(|pending| pending.callbacks)
+            .unwrap_or_default()
+    }
+
     fn queue_pending_scene(
         &mut self,
         override_scene: bool,
@@ -1721,8 +1878,8 @@ impl SessionCore {
         match self.phase {
             WorkerPhase::Running => {
                 if visible_changed {
-                    let seq = self.alloc_seq()?;
                     if let Some(layer) = present_only {
+                        let seq = self.alloc_seq()?;
                         if callback_pending {
                             self.uncompleted.insert(seq);
                             effects.push(Effect::Committed { seq });
@@ -1738,35 +1895,25 @@ impl SessionCore {
                         );
                         effects.push(Effect::SendPresent { seq, layer });
                     } else {
-                        let mut callbacks = Vec::new();
-                        if callback_pending {
-                            self.uncompleted.insert(seq);
-                            effects.push(Effect::Committed { seq });
-                            callbacks.push(seq);
-                        }
-                        let snapshots = unique_snapshots(&visible);
-                        self.scene_in_flight.insert(
-                            seq,
-                            SceneInFlight {
-                                generation,
-                                snapshots,
-                                callbacks,
-                            },
-                        );
-                        effects.push(Effect::SendScene {
-                            seq,
-                            layers: visible.clone(),
-                        });
+                        self.send_visible_scene(
+                            &mut effects,
+                            &visible,
+                            generation,
+                            callback_pending,
+                            &mut Vec::new(),
+                        )?;
                     }
                 }
             }
             WorkerPhase::Recovering if restoring => {
                 if visible_changed {
-                    let mut callbacks = Vec::new();
-                    if callback_pending {
-                        self.record_committed_callback(&mut effects, &mut callbacks)?;
-                    }
-                    self.queue_pending_scene(false, &visible, generation, callbacks);
+                    self.queue_recovering_scene(
+                        &mut effects,
+                        &visible,
+                        generation,
+                        callback_pending,
+                        &mut Vec::new(),
+                    )?;
                 }
             }
             _ => {
@@ -1837,17 +1984,7 @@ impl SessionCore {
         if callback_pending && self.uncompleted.len() >= MAX_PENDING_CALLBACKS {
             return Err(StateError::PendingCallbacksFull);
         }
-        let old_order: Vec<SurfaceKey> = self.visible_order.clone();
-        let desired_order: Vec<SurfaceKey> = visible.iter().map(|l| l.surface).collect();
-        let mut visible_changed = old_order != desired_order;
-        if !visible_changed {
-            for layer in &visible {
-                if self.scene.get(&layer.surface) != Some(layer) {
-                    visible_changed = true;
-                    break;
-                }
-            }
-        }
+        let (desired_order, mut visible_changed) = self.visible_order_and_change(&visible);
         if callback_pending {
             visible_changed = true;
         }
@@ -1864,14 +2001,7 @@ impl SessionCore {
         if alloc_count > 0 && self.next_seq.checked_add(alloc_count as u64).is_none() {
             return Err(StateError::SequenceExhausted);
         }
-        let mut carried_callbacks = if visible_changed {
-            self.pending_override_scene
-                .take()
-                .map(|pending| pending.callbacks)
-                .unwrap_or_default()
-        } else {
-            Vec::new()
-        };
+        let mut carried_callbacks = self.take_override_callbacks(visible_changed);
 
         let mut candidate_snapshots = BTreeSet::new();
         let old_lock_keys = self.lock_keys.clone();
@@ -1914,36 +2044,25 @@ impl SessionCore {
                         }
                         self.queue_pending_scene(true, &visible, generation, callbacks);
                     } else {
-                        let seq = self.alloc_seq()?;
-                        let mut callbacks = std::mem::take(&mut carried_callbacks);
-                        if callback_pending {
-                            self.uncompleted.insert(seq);
-                            effects.push(Effect::Committed { seq });
-                            callbacks.push(seq);
-                        }
-                        let snapshots = unique_snapshots(&visible);
-                        self.scene_in_flight.insert(
-                            seq,
-                            SceneInFlight {
-                                generation,
-                                snapshots,
-                                callbacks,
-                            },
-                        );
-                        effects.push(Effect::SendScene {
-                            seq,
-                            layers: visible.clone(),
-                        });
+                        self.send_visible_scene(
+                            &mut effects,
+                            &visible,
+                            generation,
+                            callback_pending,
+                            &mut carried_callbacks,
+                        )?;
                     }
                 }
             }
             WorkerPhase::Recovering if restoring => {
                 if visible_changed {
-                    let mut callbacks = std::mem::take(&mut carried_callbacks);
-                    if callback_pending {
-                        self.record_committed_callback(&mut effects, &mut callbacks)?;
-                    }
-                    self.queue_pending_scene(false, &visible, generation, callbacks);
+                    self.queue_recovering_scene(
+                        &mut effects,
+                        &visible,
+                        generation,
+                        callback_pending,
+                        &mut carried_callbacks,
+                    )?;
                 }
             }
             _ => {
@@ -1979,17 +2098,7 @@ impl SessionCore {
                 return Err(StateError::InvalidGeometry);
             }
         }
-        let old_order: Vec<SurfaceKey> = self.visible_order.clone();
-        let desired_order: Vec<SurfaceKey> = visible.iter().map(|l| l.surface).collect();
-        let mut visible_changed = old_order != desired_order;
-        if !visible_changed {
-            for layer in &visible {
-                if self.scene.get(&layer.surface) != Some(layer) {
-                    visible_changed = true;
-                    break;
-                }
-            }
-        }
+        let (desired_order, visible_changed) = self.visible_order_and_change(&visible);
         let restoring = self.phase == WorkerPhase::Recovering && self.restore.is_some();
         let alloc_count = if self.phase == WorkerPhase::Running && visible_changed {
             usize::from(self.in_flight_len() < MAX_IN_FLIGHT)
@@ -1999,14 +2108,7 @@ impl SessionCore {
         if alloc_count > 0 && self.next_seq.checked_add(alloc_count as u64).is_none() {
             return Err(StateError::SequenceExhausted);
         }
-        let mut carried_callbacks = if visible_changed {
-            self.pending_override_scene
-                .take()
-                .map(|pending| pending.callbacks)
-                .unwrap_or_default()
-        } else {
-            Vec::new()
-        };
+        let mut carried_callbacks = self.take_override_callbacks(visible_changed);
         let mut candidate_snapshots = BTreeSet::new();
         let old_lock_keys = std::mem::take(&mut self.lock_keys);
         for key in old_lock_keys {
@@ -2039,30 +2141,24 @@ impl SessionCore {
                             std::mem::take(&mut carried_callbacks),
                         );
                     } else {
-                        let seq = self.alloc_seq()?;
-                        let snapshots = unique_snapshots(&visible);
-                        self.scene_in_flight.insert(
-                            seq,
-                            SceneInFlight {
-                                generation,
-                                snapshots,
-                                callbacks: std::mem::take(&mut carried_callbacks),
-                            },
-                        );
-                        effects.push(Effect::SendScene {
-                            seq,
-                            layers: visible.clone(),
-                        });
+                        self.send_visible_scene(
+                            &mut effects,
+                            &visible,
+                            generation,
+                            false,
+                            &mut carried_callbacks,
+                        )?;
                     }
                 }
             }
             WorkerPhase::Recovering if restoring && visible_changed => {
-                self.queue_pending_scene(
-                    false,
+                self.queue_recovering_scene(
+                    &mut effects,
                     &visible,
                     generation,
-                    std::mem::take(&mut carried_callbacks),
-                );
+                    false,
+                    &mut carried_callbacks,
+                )?;
             }
             _ => {}
         }

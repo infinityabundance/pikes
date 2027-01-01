@@ -189,38 +189,15 @@ pub const OPERATIONS: &[OperationDef] = &[
     },
 ];
 
-/// Closed authorized target-bound input action vocabulary. Events and journal
-/// records carry only these stable labels/codes, never raw input content.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[repr(u8)]
-pub enum InputActionKind {
-    PointerMove = 1,
-    PointerClick = 2,
-    PointerAxis = 3,
-    Key = 4,
-    Text = 5,
-}
-
-impl InputActionKind {
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::PointerMove => "pointer_move",
-            Self::PointerClick => "pointer_click",
-            Self::PointerAxis => "pointer_axis",
-            Self::Key => "key",
-            Self::Text => "text",
-        }
-    }
-
-    pub fn from_code(code: u64) -> Option<Self> {
-        match code {
-            1 => Some(Self::PointerMove),
-            2 => Some(Self::PointerClick),
-            3 => Some(Self::PointerAxis),
-            4 => Some(Self::Key),
-            5 => Some(Self::Text),
-            _ => None,
-        }
+coded_label_enum! {
+    /// Closed authorized target-bound input action vocabulary. Events and journal
+    /// records carry only these stable labels/codes, never raw input content.
+    pub enum InputActionKind {
+        PointerMove = 1 => "pointer_move",
+        PointerClick = 2 => "pointer_click",
+        PointerAxis = 3 => "pointer_axis",
+        Key = 4 => "key",
+        Text = 5 => "text",
     }
 }
 
@@ -467,35 +444,16 @@ pub const ACTIONS: &[ActionDef] = &[
     action_def("window.close", false, false, true, "none_irreversible"),
 ];
 
-/// Closed confirmation vocabulary. A producer must never claim a stronger
-/// level than the evidence it actually holds.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ConfirmationLevel {
-    Accepted,
-    WorkerConfirmed,
-    ParentAcknowledged,
-    ParentPresentationConfirmed,
-    PhysicalPresentationConfirmed,
-}
-
-impl ConfirmationLevel {
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Accepted => "accepted",
-            Self::WorkerConfirmed => "worker_confirmed",
-            Self::ParentAcknowledged => "parent_acknowledged",
-            Self::ParentPresentationConfirmed => "parent_presentation_confirmed",
-            Self::PhysicalPresentationConfirmed => "physical_presentation_confirmed",
-        }
+label_enum! {
+    /// Closed confirmation vocabulary. A producer must never claim a stronger
+    /// level than the evidence it actually holds.
+    pub enum ConfirmationLevel {
+        Accepted => "accepted",
+        WorkerConfirmed => "worker_confirmed",
+        ParentAcknowledged => "parent_acknowledged",
+        ParentPresentationConfirmed => "parent_presentation_confirmed",
+        PhysicalPresentationConfirmed => "physical_presentation_confirmed",
     }
-
-    pub const ALL: &'static [ConfirmationLevel] = &[
-        Self::Accepted,
-        Self::WorkerConfirmed,
-        Self::ParentAcknowledged,
-        Self::ParentPresentationConfirmed,
-        Self::PhysicalPresentationConfirmed,
-    ];
 }
 
 /// True only if this checkout has real hardware-backed physical presentation
@@ -507,229 +465,84 @@ pub const PHYSICAL_PRESENTATION_EVIDENCE_AVAILABLE: bool = false;
 /// `parent_acknowledged`, never `parent_presentation_confirmed`.
 pub const PARENT_PRESENTATION_EVIDENCE_AVAILABLE: bool = false;
 
-/// Closed error codes. Adding a code is a schema change.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ControlErrorCode {
-    InvalidRequest,
-    UnsupportedVersion,
-    Unauthorized,
-    InvalidTarget,
-    InvalidAction,
-    UnsupportedAction,
-    WmDisabled,
-    Locked,
-    Busy,
-    Deferred,
-    StaleLayoutGeneration,
-    StaleHierarchyGeneration,
-    StaleSession,
-    UnknownWindow,
-    SameWorkspace,
-    NotFocused,
-    NoTarget,
-    NoChange,
-    TransactionNotFound,
-    AlreadyRolledBack,
-    IrreversibleTransaction,
-    WindowGone,
-    TransactionSuperseded,
-    StateRejected,
-    ResponseTooLarge,
-    CaptureTooLarge,
-    CaptureUnavailable,
-    InternalError,
-}
-
-impl ControlErrorCode {
-    pub fn code(self) -> &'static str {
-        match self {
-            Self::InvalidRequest => "invalid_request",
-            Self::UnsupportedVersion => "unsupported_version",
-            Self::Unauthorized => "unauthorized",
-            Self::InvalidTarget => "invalid_target",
-            Self::InvalidAction => "invalid_action",
-            Self::UnsupportedAction => "unsupported_action",
-            Self::WmDisabled => "wm_disabled",
-            Self::Locked => "locked",
-            Self::Busy => "busy",
-            Self::Deferred => "deferred",
-            Self::StaleLayoutGeneration => "stale_layout_generation",
-            Self::StaleHierarchyGeneration => "stale_hierarchy_generation",
-            Self::StaleSession => "stale_session",
-            Self::UnknownWindow => "unknown_window",
-            Self::SameWorkspace => "same_workspace",
-            Self::NotFocused => "not_focused",
-            Self::NoTarget => "no_target",
-            Self::NoChange => "no_change",
-            Self::TransactionNotFound => "transaction_not_found",
-            Self::AlreadyRolledBack => "already_rolled_back",
-            Self::IrreversibleTransaction => "irreversible_transaction",
-            Self::WindowGone => "window_gone",
-            Self::TransactionSuperseded => "transaction_superseded",
-            Self::StateRejected => "state_rejected",
-            Self::ResponseTooLarge => "response_too_large",
-            Self::CaptureTooLarge => "capture_too_large",
-            Self::CaptureUnavailable => "capture_unavailable",
-            Self::InternalError => "internal_error",
-        }
-    }
-
-    pub const ALL: &'static [ControlErrorCode] = &[
-        Self::InvalidRequest,
-        Self::UnsupportedVersion,
-        Self::Unauthorized,
-        Self::InvalidTarget,
-        Self::InvalidAction,
-        Self::UnsupportedAction,
-        Self::WmDisabled,
-        Self::Locked,
-        Self::Busy,
-        Self::Deferred,
-        Self::StaleLayoutGeneration,
-        Self::StaleHierarchyGeneration,
-        Self::StaleSession,
-        Self::UnknownWindow,
-        Self::SameWorkspace,
-        Self::NotFocused,
-        Self::NoTarget,
-        Self::NoChange,
-        Self::TransactionNotFound,
-        Self::AlreadyRolledBack,
-        Self::IrreversibleTransaction,
-        Self::WindowGone,
-        Self::TransactionSuperseded,
-        Self::StateRejected,
-        Self::ResponseTooLarge,
-        Self::CaptureTooLarge,
-        Self::CaptureUnavailable,
-        Self::InternalError,
-    ];
-}
-
-/// Stable closed action codes stored in bounded journal records.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[repr(u8)]
-pub enum ControlActionCode {
-    MoveWindow = 1,
-    Rollback = 2,
-    SwapWindow = 3,
-    FocusWindow = 4,
-    FocusDirection = 5,
-    SwitchWorkspace = 6,
-    ToggleFloat = 7,
-    ToggleFullscreen = 8,
-    CloseWindow = 9,
-}
-
-impl ControlActionCode {
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::MoveWindow => "layout.move_window",
-            Self::Rollback => "rollback",
-            Self::SwapWindow => "layout.swap_window",
-            Self::FocusWindow => "focus.window",
-            Self::FocusDirection => "focus.direction",
-            Self::SwitchWorkspace => "workspace.switch",
-            Self::ToggleFloat => "window.toggle_float",
-            Self::ToggleFullscreen => "window.toggle_fullscreen",
-            Self::CloseWindow => "window.close",
-        }
-    }
-
-    pub fn from_code(code: u64) -> Option<Self> {
-        match code {
-            1 => Some(Self::MoveWindow),
-            2 => Some(Self::Rollback),
-            3 => Some(Self::SwapWindow),
-            4 => Some(Self::FocusWindow),
-            5 => Some(Self::FocusDirection),
-            6 => Some(Self::SwitchWorkspace),
-            7 => Some(Self::ToggleFloat),
-            8 => Some(Self::ToggleFullscreen),
-            9 => Some(Self::CloseWindow),
-            _ => None,
-        }
+string_code_enum! {
+    /// Closed error codes. Adding a code is a schema change.
+    pub enum ControlErrorCode {
+        InvalidRequest => "invalid_request",
+        UnsupportedVersion => "unsupported_version",
+        Unauthorized => "unauthorized",
+        InvalidTarget => "invalid_target",
+        InvalidAction => "invalid_action",
+        UnsupportedAction => "unsupported_action",
+        WmDisabled => "wm_disabled",
+        Locked => "locked",
+        Busy => "busy",
+        Deferred => "deferred",
+        StaleLayoutGeneration => "stale_layout_generation",
+        StaleHierarchyGeneration => "stale_hierarchy_generation",
+        StaleSession => "stale_session",
+        UnknownWindow => "unknown_window",
+        SameWorkspace => "same_workspace",
+        NotFocused => "not_focused",
+        NoTarget => "no_target",
+        NoChange => "no_change",
+        TransactionNotFound => "transaction_not_found",
+        AlreadyRolledBack => "already_rolled_back",
+        IrreversibleTransaction => "irreversible_transaction",
+        WindowGone => "window_gone",
+        TransactionSuperseded => "transaction_superseded",
+        StateRejected => "state_rejected",
+        ResponseTooLarge => "response_too_large",
+        CaptureTooLarge => "capture_too_large",
+        CaptureUnavailable => "capture_unavailable",
+        InternalError => "internal_error",
     }
 }
 
-/// Closed presentation outcome vocabulary recorded for control transactions.
-/// `presentation_superseded` is distinct from `accepted` and
-/// `worker_confirmed`: it records that a pending transaction can
-/// never be promoted because its committed layout generation/session intent
-/// was superseded.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[repr(u8)]
-pub enum ControlPresentationOutcome {
-    Presented = 1,
-    PresentationSuperseded = 2,
+coded_label_enum! {
+    /// Stable closed action codes stored in bounded journal records.
+    pub enum ControlActionCode {
+        MoveWindow = 1 => "layout.move_window",
+        Rollback = 2 => "rollback",
+        SwapWindow = 3 => "layout.swap_window",
+        FocusWindow = 4 => "focus.window",
+        FocusDirection = 5 => "focus.direction",
+        SwitchWorkspace = 6 => "workspace.switch",
+        ToggleFloat = 7 => "window.toggle_float",
+        ToggleFullscreen = 8 => "window.toggle_fullscreen",
+        CloseWindow = 9 => "window.close",
+    }
+}
+
+coded_label_enum! {
+    /// Closed presentation outcome vocabulary recorded for control transactions.
+    /// `presentation_superseded` is distinct from `accepted` and
+    /// `worker_confirmed`: it records that a pending transaction can
+    /// never be promoted because its committed layout generation/session intent
+    /// was superseded.
+    pub enum ControlPresentationOutcome {
+        Presented = 1 => "presented",
+        PresentationSuperseded = 2 => "presentation_superseded",
+    }
 }
 
 impl ControlPresentationOutcome {
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Presented => "presented",
-            Self::PresentationSuperseded => "presentation_superseded",
-        }
-    }
-
-    pub fn from_code(code: u64) -> Option<Self> {
-        match code {
-            1 => Some(Self::Presented),
-            2 => Some(Self::PresentationSuperseded),
-            _ => None,
-        }
-    }
-
     pub const ALL: &'static [Self] = &[Self::Presented, Self::PresentationSuperseded];
 }
 
-/// Closed apply outcome codes stored in bounded journal records.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[repr(u8)]
-pub enum ControlTransactionOutcome {
-    Applied = 1,
-    Rejected = 2,
-}
-
-impl ControlTransactionOutcome {
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Applied => "applied",
-            Self::Rejected => "rejected",
-        }
-    }
-
-    pub fn from_code(code: u64) -> Option<Self> {
-        match code {
-            1 => Some(Self::Applied),
-            2 => Some(Self::Rejected),
-            _ => None,
-        }
+coded_label_enum! {
+    /// Closed apply outcome codes stored in bounded journal records.
+    pub enum ControlTransactionOutcome {
+        Applied = 1 => "applied",
+        Rejected = 2 => "rejected",
     }
 }
 
-/// Closed rollback outcome codes stored in bounded journal records.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[repr(u8)]
-pub enum ControlRollbackOutcome {
-    RolledBack = 1,
-    Rejected = 2,
-}
-
-impl ControlRollbackOutcome {
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::RolledBack => "rolled_back",
-            Self::Rejected => "rejected",
-        }
-    }
-
-    pub fn from_code(code: u64) -> Option<Self> {
-        match code {
-            1 => Some(Self::RolledBack),
-            2 => Some(Self::Rejected),
-            _ => None,
-        }
+coded_label_enum! {
+    /// Closed rollback outcome codes stored in bounded journal records.
+    pub enum ControlRollbackOutcome {
+        RolledBack = 1 => "rolled_back",
+        Rejected = 2 => "rejected",
     }
 }
 

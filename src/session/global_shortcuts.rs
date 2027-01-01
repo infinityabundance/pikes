@@ -76,7 +76,9 @@ use self::generated::server::hyprland_global_shortcuts_manager_v1::{
     self, HyprlandGlobalShortcutsManagerV1,
 };
 use super::window_identity::client_connection;
-use super::{SessionLockPhase, SessionState};
+use super::{
+    connection_capacity_allowed, retain_other_connections, SessionLockPhase, SessionState,
+};
 use crate::core::bindings::global_target_parts;
 use crate::core::ConnectionId;
 
@@ -120,6 +122,8 @@ struct GlobalShortcutRecord {
     shortcut_id: String,
 }
 
+connection_owned!(GlobalManagerRecord, GlobalShortcutRecord);
+
 impl GlobalShortcutState {
     pub(super) fn manager_count(&self) -> usize {
         self.managers.len()
@@ -156,14 +160,12 @@ fn realtime_timestamp() -> (u32, u32, u32) {
 
 impl SessionState {
     fn global_shortcut_manager_allowed(&self, connection: ConnectionId) -> bool {
-        self.global_shortcuts.managers.len() < MAX_HYPRLAND_GLOBAL_SHORTCUT_MANAGERS
-            && self
-                .global_shortcuts
-                .managers
-                .iter()
-                .filter(|manager| manager.connection == connection)
-                .count()
-                < MAX_HYPRLAND_GLOBAL_SHORTCUT_MANAGERS_PER_CONNECTION
+        connection_capacity_allowed(
+            self.global_shortcuts.managers.iter(),
+            connection,
+            MAX_HYPRLAND_GLOBAL_SHORTCUT_MANAGERS,
+            MAX_HYPRLAND_GLOBAL_SHORTCUT_MANAGERS_PER_CONNECTION,
+        )
     }
 
     fn global_shortcut_capacity_allowed(
@@ -171,24 +173,21 @@ impl SessionState {
         manager_id: &ObjectId,
         connection: ConnectionId,
     ) -> bool {
-        self.global_shortcuts.shortcuts.len() < MAX_HYPRLAND_GLOBAL_SHORTCUTS
-            && self
-                .global_shortcuts
-                .shortcuts
-                .iter()
-                .filter(|shortcut| shortcut.connection == connection)
-                .count()
-                < MAX_HYPRLAND_GLOBAL_SHORTCUTS_PER_CONNECTION
-            && self
-                .global_shortcuts
-                .shortcuts
-                .iter()
-                .filter(|shortcut| {
-                    shortcut.connection == connection
-                        && shortcut.manager_id.as_ref() == Some(manager_id)
-                })
-                .count()
-                < MAX_HYPRLAND_GLOBAL_SHORTCUTS_PER_MANAGER
+        connection_capacity_allowed(
+            self.global_shortcuts.shortcuts.iter(),
+            connection,
+            MAX_HYPRLAND_GLOBAL_SHORTCUTS,
+            MAX_HYPRLAND_GLOBAL_SHORTCUTS_PER_CONNECTION,
+        ) && self
+            .global_shortcuts
+            .shortcuts
+            .iter()
+            .filter(|shortcut| {
+                shortcut.connection == connection
+                    && shortcut.manager_id.as_ref() == Some(manager_id)
+            })
+            .count()
+            < MAX_HYPRLAND_GLOBAL_SHORTCUTS_PER_MANAGER
     }
 
     fn global_shortcut_manager_removed(&mut self, manager_id: &ObjectId, connection: ConnectionId) {
@@ -228,12 +227,8 @@ impl SessionState {
                 removed.push((shortcut.app_id.clone(), shortcut.shortcut_id.clone()));
             }
         }
-        self.global_shortcuts
-            .managers
-            .retain(|manager| manager.connection != connection);
-        self.global_shortcuts
-            .shortcuts
-            .retain(|shortcut| shortcut.connection != connection);
+        retain_other_connections(&mut self.global_shortcuts.managers, connection);
+        retain_other_connections(&mut self.global_shortcuts.shortcuts, connection);
         if !removed.is_empty() {
             self.global_shortcuts.releases.retain(|(_, target, _)| {
                 !matches!(
@@ -340,12 +335,10 @@ impl SessionState {
     }
 }
 
-pub(super) fn create_global(dh: &DisplayHandle) {
-    let _ = dh.create_global::<SessionState, HyprlandGlobalShortcutsManagerV1, ()>(
-        HYPRLAND_GLOBAL_SHORTCUTS_MANAGER_VERSION,
-        (),
-    );
-}
+authority_global!(
+    HyprlandGlobalShortcutsManagerV1,
+    HYPRLAND_GLOBAL_SHORTCUTS_MANAGER_VERSION
+);
 
 impl GlobalDispatch<HyprlandGlobalShortcutsManagerV1, (), SessionState> for SessionState {
     fn bind(
@@ -456,29 +449,9 @@ impl Dispatch<HyprlandGlobalShortcutsManagerV1, GlobalShortcutManagerData, Sessi
     }
 }
 
-impl Dispatch<HyprlandGlobalShortcutV1, GlobalShortcutData, SessionState> for SessionState {
-    fn request(
-        state: &mut SessionState,
-        _client: &Client,
-        shortcut: &HyprlandGlobalShortcutV1,
-        request: hyprland_global_shortcut_v1::Request,
-        data: &GlobalShortcutData,
-        _dh: &DisplayHandle,
-        _data_init: &mut DataInit<'_, SessionState>,
-    ) {
-        match request {
-            hyprland_global_shortcut_v1::Request::Destroy => {
-                state.global_shortcut_removed(&shortcut.id(), data.connection);
-            }
-        }
-    }
-
-    fn destroyed(
-        state: &mut SessionState,
-        _client_id: ClientId,
-        resource: &HyprlandGlobalShortcutV1,
-        data: &GlobalShortcutData,
-    ) {
-        state.global_shortcut_removed(&resource.id(), data.connection);
-    }
-}
+destroy_dispatch!(
+    HyprlandGlobalShortcutV1,
+    hyprland_global_shortcut_v1,
+    GlobalShortcutData,
+    global_shortcut_removed
+);

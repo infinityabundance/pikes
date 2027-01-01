@@ -52,7 +52,10 @@ use wayland_protocols::wp::primary_selection::zv1::server::zwp_primary_selection
 
 use super::trust::peer_matches_trusted_executable;
 use super::window_identity::client_connection;
-use super::{ConnectionId, PikesClientData, SessionLockPhase, SessionState};
+use super::{
+    connection_capacity_allowed, retain_other_connections, ConnectionId, PikesClientData,
+    SessionLockPhase, SessionState,
+};
 
 /// Executable-based data-control trust check shared by accept-time per-client
 /// visibility and bind-time defense in depth. Empty allowlists fail closed.
@@ -252,6 +255,8 @@ struct OfferRecord {
     device: ObjectId,
     connection: ConnectionId,
 }
+
+connection_owned!(SelectionSource, DeviceRecord);
 
 #[derive(Default)]
 pub(crate) struct SelectionState {
@@ -751,9 +756,7 @@ impl SessionState {
             }
         }
         let before = self.selection.devices.len();
-        self.selection
-            .devices
-            .retain(|record| record.connection != connection);
+        retain_other_connections(&mut self.selection.devices, connection);
         self.selection
             .offers
             .retain(|_, offer| offer.connection != connection);
@@ -773,15 +776,12 @@ impl SessionState {
         handle: SourceHandle,
         connection: ConnectionId,
     ) {
-        let total = self.selection.sources.len();
-        let per_connection = self
-            .selection
-            .sources
-            .values()
-            .filter(|source| source.connection == connection)
-            .count();
-        if total >= MAX_SELECTION_SOURCES || per_connection >= MAX_SELECTION_SOURCES_PER_CONNECTION
-        {
+        if !connection_capacity_allowed(
+            self.selection.sources.values(),
+            connection,
+            MAX_SELECTION_SOURCES,
+            MAX_SELECTION_SOURCES_PER_CONNECTION,
+        ) {
             return;
         }
         self.selection.sources.insert(
@@ -952,16 +952,13 @@ impl SessionState {
         seat_id: &ObjectId,
         focused: bool,
     ) {
-        let total = self.selection.devices.len();
-        let per_connection = self
-            .selection
-            .devices
-            .iter()
-            .filter(|record| record.connection == connection)
-            .count();
         if self.selection_seat_token(connection, seat_id).is_none()
-            || total >= MAX_SELECTION_DEVICES
-            || per_connection >= MAX_SELECTION_DEVICES_PER_CONNECTION
+            || !connection_capacity_allowed(
+                self.selection.devices.iter(),
+                connection,
+                MAX_SELECTION_DEVICES,
+                MAX_SELECTION_DEVICES_PER_CONNECTION,
+            )
         {
             return;
         }

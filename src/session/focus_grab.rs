@@ -66,7 +66,9 @@ use smithay::reexports::wayland_server::{
 use self::generated::server::hyprland_focus_grab_manager_v1::{self, HyprlandFocusGrabManagerV1};
 use self::generated::server::hyprland_focus_grab_v1::{self, HyprlandFocusGrabV1};
 use super::window_identity::client_connection;
-use super::{SessionLockPhase, SessionState};
+use super::{
+    connection_capacity_allowed, retain_other_connections, SessionLockPhase, SessionState,
+};
 use crate::core::{ConnectionId, SurfaceKey, MAX_LAYERS};
 
 pub(super) const HYPRLAND_FOCUS_GRAB_MANAGER_VERSION: u32 = 1;
@@ -100,6 +102,8 @@ struct FocusGrabRecord {
     committed: Vec<SurfaceKey>,
 }
 
+connection_owned!(FocusGrabManagerRecord, FocusGrabRecord);
+
 pub struct FocusGrabManagerData {
     connection: ConnectionId,
 }
@@ -124,34 +128,29 @@ impl SessionState {
     }
 
     fn focus_grab_manager_allowed(&self, connection: ConnectionId) -> bool {
-        self.focus_grab.managers.len() < MAX_HYPRLAND_FOCUS_GRAB_MANAGERS
-            && self
-                .focus_grab
-                .managers
-                .iter()
-                .filter(|manager| manager.connection == connection)
-                .count()
-                < MAX_HYPRLAND_FOCUS_GRAB_MANAGERS_PER_CONNECTION
+        connection_capacity_allowed(
+            self.focus_grab.managers.iter(),
+            connection,
+            MAX_HYPRLAND_FOCUS_GRAB_MANAGERS,
+            MAX_HYPRLAND_FOCUS_GRAB_MANAGERS_PER_CONNECTION,
+        )
     }
 
     fn focus_grab_capacity_allowed(&self, manager_id: &ObjectId, connection: ConnectionId) -> bool {
-        self.focus_grab.grabs.len() < MAX_HYPRLAND_FOCUS_GRABS
-            && self
-                .focus_grab
-                .grabs
-                .iter()
-                .filter(|grab| grab.connection == connection)
-                .count()
-                < MAX_HYPRLAND_FOCUS_GRABS_PER_CONNECTION
-            && self
-                .focus_grab
-                .grabs
-                .iter()
-                .filter(|grab| {
-                    grab.connection == connection && grab.manager_id.as_ref() == Some(manager_id)
-                })
-                .count()
-                < MAX_HYPRLAND_FOCUS_GRABS_PER_MANAGER
+        connection_capacity_allowed(
+            self.focus_grab.grabs.iter(),
+            connection,
+            MAX_HYPRLAND_FOCUS_GRABS,
+            MAX_HYPRLAND_FOCUS_GRABS_PER_CONNECTION,
+        ) && self
+            .focus_grab
+            .grabs
+            .iter()
+            .filter(|grab| {
+                grab.connection == connection && grab.manager_id.as_ref() == Some(manager_id)
+            })
+            .count()
+            < MAX_HYPRLAND_FOCUS_GRABS_PER_MANAGER
     }
 
     fn focus_grab_manager_removed(&mut self, manager_id: &ObjectId, connection: ConnectionId) {
@@ -374,12 +373,8 @@ impl SessionState {
                 .iter()
                 .any(|grab| grab.id == *active_id && grab.connection == connection)
         });
-        self.focus_grab
-            .managers
-            .retain(|manager| manager.connection != connection);
-        self.focus_grab
-            .grabs
-            .retain(|grab| grab.connection != connection);
+        retain_other_connections(&mut self.focus_grab.managers, connection);
+        retain_other_connections(&mut self.focus_grab.grabs, connection);
         let active_dangling = self.focus_grab.active.as_ref().is_some_and(|active_id| {
             !self
                 .focus_grab
@@ -435,12 +430,10 @@ impl SessionState {
     }
 }
 
-pub(super) fn create_global(dh: &DisplayHandle) {
-    let _ = dh.create_global::<SessionState, HyprlandFocusGrabManagerV1, ()>(
-        HYPRLAND_FOCUS_GRAB_MANAGER_VERSION,
-        (),
-    );
-}
+authority_global!(
+    HyprlandFocusGrabManagerV1,
+    HYPRLAND_FOCUS_GRAB_MANAGER_VERSION
+);
 
 impl GlobalDispatch<HyprlandFocusGrabManagerV1, (), SessionState> for SessionState {
     fn bind(

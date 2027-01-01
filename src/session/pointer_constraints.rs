@@ -77,7 +77,7 @@ use wayland_protocols::wp::pointer_constraints::zv1::server::zwp_pointer_constra
     self, Lifetime, ZwpPointerConstraintsV1,
 };
 
-use super::SessionState;
+use super::{connection_capacity_allowed, retain_other_connections, SessionState};
 use crate::core::input::{
     InputRect, InputRegionOp, InputRegionRect, SurfaceInputRegion, MAX_POINTER_COORD,
 };
@@ -132,6 +132,8 @@ impl ConstraintResource {
     }
 }
 
+connection_owned!(ConstraintRecord);
+
 struct ConstraintRecord {
     resource: ConstraintResource,
     connection: ConnectionId,
@@ -163,12 +165,7 @@ debug_data!(
     PointerConstraintData => "PointerConstraintData",
 );
 
-pub(super) fn create_global(dh: &DisplayHandle) {
-    let _ = dh.create_global::<SessionState, ZwpPointerConstraintsV1, ()>(
-        POINTER_CONSTRAINTS_VERSION,
-        (),
-    );
-}
+authority_global!(ZwpPointerConstraintsV1, POINTER_CONSTRAINTS_VERSION);
 
 connection_global_dispatch!(ZwpPointerConstraintsV1, PointerConstraintsManagerData);
 
@@ -526,16 +523,12 @@ impl SessionState {
             );
             return;
         }
-        let total = self.pointer_constraints.records.len();
-        let per_connection = self
-            .pointer_constraints
-            .records
-            .iter()
-            .filter(|record| record.connection == connection)
-            .count();
-        if total >= MAX_POINTER_CONSTRAINTS
-            || per_connection >= MAX_POINTER_CONSTRAINTS_PER_CONNECTION
-        {
+        if !connection_capacity_allowed(
+            self.pointer_constraints.records.iter(),
+            connection,
+            MAX_POINTER_CONSTRAINTS,
+            MAX_POINTER_CONSTRAINTS_PER_CONNECTION,
+        ) {
             return;
         }
         self.pointer_constraints.records.push(ConstraintRecord {
@@ -660,9 +653,7 @@ impl SessionState {
         if self.pointer_constraints.records.is_empty() {
             return;
         }
-        self.pointer_constraints
-            .records
-            .retain(|record| record.connection != connection);
+        retain_other_connections(&mut self.pointer_constraints.records, connection);
         self.pointer_constraints.raw = None;
         self.sync_pointer_constraints();
     }

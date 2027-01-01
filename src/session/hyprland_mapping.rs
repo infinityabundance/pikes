@@ -72,7 +72,7 @@ use self::generated::server::hyprland_toplevel_window_mapping_handle_v1::{
     self, HyprlandToplevelWindowMappingHandleV1,
 };
 use super::window_identity::client_connection;
-use super::SessionState;
+use super::{connection_capacity_allowed, retain_other_connections, SessionState};
 use crate::core::{ConnectionId, MAX_LAYERS};
 
 pub(super) const HYPRLAND_TOPLEVEL_MAPPING_MANAGER_VERSION: u32 = 1;
@@ -97,6 +97,8 @@ struct MappingHandleRecord {
     id: ObjectId,
 }
 
+connection_owned!(MappingManagerRecord);
+
 pub struct MappingManagerData {
     connection: ConnectionId,
 }
@@ -106,24 +108,19 @@ pub struct MappingHandleData {
     manager_id: ObjectId,
 }
 
-pub(super) fn create_global(dh: &DisplayHandle) {
-    let _ = dh.create_global::<SessionState, HyprlandToplevelMappingManagerV1, ()>(
-        HYPRLAND_TOPLEVEL_MAPPING_MANAGER_VERSION,
-        (),
-    );
-}
+authority_global!(
+    HyprlandToplevelMappingManagerV1,
+    HYPRLAND_TOPLEVEL_MAPPING_MANAGER_VERSION
+);
 
 impl SessionState {
     fn hyprland_mapping_manager_allowed(&self, connection: ConnectionId) -> bool {
-        let total = self.hyprland_mapping.managers.len();
-        let per_connection = self
-            .hyprland_mapping
-            .managers
-            .iter()
-            .filter(|manager| manager.connection == connection)
-            .count();
-        total < MAX_HYPRLAND_MAPPING_MANAGERS
-            && per_connection < MAX_HYPRLAND_MAPPING_MANAGERS_PER_CONNECTION
+        connection_capacity_allowed(
+            self.hyprland_mapping.managers.iter(),
+            connection,
+            MAX_HYPRLAND_MAPPING_MANAGERS,
+            MAX_HYPRLAND_MAPPING_MANAGERS_PER_CONNECTION,
+        )
     }
 
     fn hyprland_mapping_manager_handles_full(
@@ -209,9 +206,7 @@ impl SessionState {
     }
 
     pub(super) fn forget_hyprland_mapping_connection(&mut self, connection: ConnectionId) {
-        self.hyprland_mapping
-            .managers
-            .retain(|manager| manager.connection != connection);
+        retain_other_connections(&mut self.hyprland_mapping.managers, connection);
     }
 
     fn hyprland_mapping_window_id(

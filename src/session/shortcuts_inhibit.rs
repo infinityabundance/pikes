@@ -42,7 +42,7 @@
 //! Inhibitor state is authority-owned and survives presentation-worker
 //! replacement.
 
-use smithay::reexports::wayland_server::backend::{ClientId, ObjectId};
+use smithay::reexports::wayland_server::backend::ObjectId;
 use smithay::reexports::wayland_server::protocol::wl_seat::WlSeat;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::reexports::wayland_server::{
@@ -55,7 +55,7 @@ use wayland_protocols::wp::keyboard_shortcuts_inhibit::zv1::server::zwp_keyboard
     self, ZwpKeyboardShortcutsInhibitorV1,
 };
 
-use super::SessionState;
+use super::{connection_capacity_allowed, retain_other_connections, SessionState};
 use crate::core::{ConnectionId, SurfaceKey};
 
 pub(super) const KEYBOARD_SHORTCUTS_INHIBIT_MANAGER_VERSION: u32 = 1;
@@ -73,6 +73,8 @@ struct InhibitorRecord {
     surface: SurfaceKey,
     active: bool,
 }
+
+connection_owned!(InhibitorRecord);
 
 impl ShortcutsInhibitState {
     pub(super) fn inhibitor_count(&self) -> usize {
@@ -95,12 +97,10 @@ pub struct ShortcutsInhibitorData {
     connection: ConnectionId,
 }
 
-pub(super) fn create_global(dh: &DisplayHandle) {
-    let _ = dh.create_global::<SessionState, ZwpKeyboardShortcutsInhibitManagerV1, ()>(
-        KEYBOARD_SHORTCUTS_INHIBIT_MANAGER_VERSION,
-        (),
-    );
-}
+authority_global!(
+    ZwpKeyboardShortcutsInhibitManagerV1,
+    KEYBOARD_SHORTCUTS_INHIBIT_MANAGER_VERSION
+);
 
 impl SessionState {
     fn shortcuts_inhibitor_matches_focus(
@@ -143,12 +143,7 @@ impl SessionState {
     }
 
     pub(super) fn forget_shortcuts_inhibit_connection(&mut self, connection: ConnectionId) {
-        if self.shortcuts_inhibit.inhibitors.is_empty() {
-            return;
-        }
-        self.shortcuts_inhibit
-            .inhibitors
-            .retain(|record| record.connection != connection);
+        retain_other_connections(&mut self.shortcuts_inhibit.inhibitors, connection);
     }
 
     fn shortcuts_inhibitor_removed(&mut self, inhibitor_id: &ObjectId, connection: ConnectionId) {
@@ -244,16 +239,12 @@ impl SessionState {
             );
             return;
         }
-        let total = self.shortcuts_inhibit.inhibitors.len();
-        let per_connection = self
-            .shortcuts_inhibit
-            .inhibitors
-            .iter()
-            .filter(|record| record.connection == connection)
-            .count();
-        if total >= MAX_SHORTCUTS_INHIBITORS
-            || per_connection >= MAX_SHORTCUTS_INHIBITORS_PER_CONNECTION
-        {
+        if !connection_capacity_allowed(
+            self.shortcuts_inhibit.inhibitors.iter(),
+            connection,
+            MAX_SHORTCUTS_INHIBITORS,
+            MAX_SHORTCUTS_INHIBITORS_PER_CONNECTION,
+        ) {
             return;
         }
         self.shortcuts_inhibit.inhibitors.push(InhibitorRecord {
@@ -305,29 +296,9 @@ impl Dispatch<ZwpKeyboardShortcutsInhibitManagerV1, ShortcutsInhibitManagerData,
     }
 }
 
-impl Dispatch<ZwpKeyboardShortcutsInhibitorV1, ShortcutsInhibitorData, SessionState>
-    for SessionState
-{
-    fn request(
-        state: &mut SessionState,
-        _client: &Client,
-        inhibitor: &ZwpKeyboardShortcutsInhibitorV1,
-        request: zwp_keyboard_shortcuts_inhibitor_v1::Request,
-        data: &ShortcutsInhibitorData,
-        _dh: &DisplayHandle,
-        _data_init: &mut DataInit<'_, SessionState>,
-    ) {
-        if let zwp_keyboard_shortcuts_inhibitor_v1::Request::Destroy = request {
-            state.shortcuts_inhibitor_removed(&inhibitor.id(), data.connection);
-        }
-    }
-
-    fn destroyed(
-        state: &mut SessionState,
-        _client_id: ClientId,
-        resource: &ZwpKeyboardShortcutsInhibitorV1,
-        data: &ShortcutsInhibitorData,
-    ) {
-        state.shortcuts_inhibitor_removed(&resource.id(), data.connection);
-    }
-}
+destroy_dispatch!(
+    ZwpKeyboardShortcutsInhibitorV1,
+    zwp_keyboard_shortcuts_inhibitor_v1,
+    ShortcutsInhibitorData,
+    shortcuts_inhibitor_removed
+);

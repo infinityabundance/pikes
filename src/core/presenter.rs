@@ -42,28 +42,20 @@ pub const FALLBACK_MAX_FAILURES_IN_WINDOW: u32 = 5;
 /// allocation; at least `FALLBACK_MAX_FAILURES_IN_WINDOW` entries).
 pub const FALLBACK_FAILURE_RING_CAPACITY: usize = 8;
 
-/// Neutral presenter selector. The authority only passes the label to the
-/// worker command line; it never interprets renderer types.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PresenterMode {
-    Software,
-    Accelerated,
-    /// Feature-gated guest presentation worker mode (synthetic court only).
-    Guest,
-    /// Feature-gated nested parent-Wayland presentation worker mode.
-    Nested,
+label_enum! {
+    /// Neutral presenter selector. The authority only passes the label to the
+    /// worker command line; it never interprets renderer types.
+    pub enum PresenterMode {
+        Software => "software",
+        Accelerated => "accelerated",
+        /// Feature-gated guest presentation worker mode (synthetic court only).
+        Guest => "guest",
+        /// Feature-gated nested parent-Wayland presentation worker mode.
+        Nested => "nested",
+    }
 }
 
 impl PresenterMode {
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Software => "software",
-            Self::Accelerated => "accelerated",
-            Self::Guest => "guest",
-            Self::Nested => "nested",
-        }
-    }
-
     /// Stable bounded code used in the fixed-layout diagnostic journal.
     pub fn code(self) -> u64 {
         match self {
@@ -83,29 +75,22 @@ impl PresenterMode {
     }
 }
 
-/// Deterministic reason recorded for a presenter fallback transition.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum FallbackReason {
-    /// The preferred presenter failed before ever reaching a verified Running
-    /// restoration (initial startup/readiness failure or spawn refusal).
-    StartupFailure,
-    /// The preferred presenter accumulated the configured consecutive failure
-    /// threshold without an intervening verified Running restoration.
-    ConsecutiveFailures,
-    /// The preferred presenter exceeded the bounded failure-rate budget
-    /// within the sliding window, even across successful restorations.
-    FailureRate,
+label_enum! {
+    /// Deterministic reason recorded for a presenter fallback transition.
+    pub enum FallbackReason {
+        /// The preferred presenter failed before ever reaching a verified Running
+        /// restoration (initial startup/readiness failure or spawn refusal).
+        StartupFailure => "startup_failure",
+        /// The preferred presenter accumulated the configured consecutive failure
+        /// threshold without an intervening verified Running restoration.
+        ConsecutiveFailures => "consecutive_failures",
+        /// The preferred presenter exceeded the bounded failure-rate budget
+        /// within the sliding window, even across successful restorations.
+        FailureRate => "failure_rate",
+    }
 }
 
 impl FallbackReason {
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::StartupFailure => "startup_failure",
-            Self::ConsecutiveFailures => "consecutive_failures",
-            Self::FailureRate => "failure_rate",
-        }
-    }
-
     /// Stable bounded code used in the fixed-layout diagnostic journal.
     pub fn code(self) -> u64 {
         match self {

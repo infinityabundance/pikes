@@ -70,7 +70,7 @@ use wayland_protocols::wp::idle_inhibit::zv1::server::zwp_idle_inhibitor_v1::{
 };
 
 use super::window_identity::client_connection;
-use super::SessionState;
+use super::{connection_capacity_allowed, retain_other_connections, SessionState};
 use crate::core::idle::{IdleEvent, IdleState};
 use crate::core::wm::{FullscreenMode, IdleInhibitMode};
 use crate::core::{ConnectionId, SurfaceKey};
@@ -115,6 +115,13 @@ struct IdleInhibitorRecord {
     surface: SurfaceKey,
 }
 
+connection_owned!(
+    IdleManagerRecord,
+    IdleInhibitManagerRecord,
+    IdleNotificationRecord,
+    IdleInhibitorRecord
+);
+
 pub struct IdleManagerData {
     connection: ConnectionId,
 }
@@ -143,25 +150,21 @@ pub(super) fn create_global(dh: &DisplayHandle) {
 
 impl SessionState {
     fn idle_manager_allowed(&self, connection: ConnectionId) -> bool {
-        self.idle.managers.len() < MAX_EXT_IDLE_MANAGERS
-            && self
-                .idle
-                .managers
-                .iter()
-                .filter(|record| record.connection == connection)
-                .count()
-                < MAX_EXT_IDLE_MANAGERS_PER_CONNECTION
+        connection_capacity_allowed(
+            self.idle.managers.iter(),
+            connection,
+            MAX_EXT_IDLE_MANAGERS,
+            MAX_EXT_IDLE_MANAGERS_PER_CONNECTION,
+        )
     }
 
     fn idle_inhibit_manager_allowed(&self, connection: ConnectionId) -> bool {
-        self.idle.inhibit_managers.len() < MAX_IDLE_INHIBIT_MANAGERS
-            && self
-                .idle
-                .inhibit_managers
-                .iter()
-                .filter(|record| record.connection == connection)
-                .count()
-                < MAX_IDLE_INHIBIT_MANAGERS_PER_CONNECTION
+        connection_capacity_allowed(
+            self.idle.inhibit_managers.iter(),
+            connection,
+            MAX_IDLE_INHIBIT_MANAGERS,
+            MAX_IDLE_INHIBIT_MANAGERS_PER_CONNECTION,
+        )
     }
 
     /// Protocol visibility assessment: the surface is alive and in the
@@ -471,19 +474,11 @@ impl SessionState {
             return;
         }
         let now_ms = self.monotonic_ms();
-        self.idle
-            .managers
-            .retain(|record| record.connection != connection);
-        self.idle
-            .inhibit_managers
-            .retain(|record| record.connection != connection);
-        self.idle
-            .notifications
-            .retain(|record| record.connection != connection);
+        retain_other_connections(&mut self.idle.managers, connection);
+        retain_other_connections(&mut self.idle.inhibit_managers, connection);
+        retain_other_connections(&mut self.idle.notifications, connection);
         self.idle.state.remove_connection(connection);
-        self.idle
-            .inhibitors
-            .retain(|record| record.connection != connection);
+        retain_other_connections(&mut self.idle.inhibitors, connection);
         let (_, events) = self
             .idle
             .state

@@ -60,7 +60,10 @@ use smithay::reexports::wayland_server::{
 };
 use smithay::wayland::shm::{with_buffer_contents, with_buffer_contents_mut, BufferData};
 
-use super::{capture, ConnectionId, PresenterMode, SessionLockPhase, SessionState, WorkerPhase};
+use super::{
+    capture, retain_other_connections, ConnectionId, PresenterMode, SessionLockPhase, SessionState,
+    WorkerPhase,
+};
 use crate::core::{capture_geometry_fits, capture_payload_bytes, Layer};
 
 pub(super) const SCREENCOPY_MANAGER_VERSION: u32 = 3;
@@ -76,6 +79,8 @@ struct FrameRecord {
     rx: i32,
     ry: i32,
 }
+
+connection_owned!(FrameRecord);
 
 struct PendingScreencopy {
     connection: ConnectionId,
@@ -110,10 +115,7 @@ debug_data!(
     ScreencopyFrameData => "ScreencopyFrameData",
 );
 
-pub(super) fn create_global(dh: &DisplayHandle) {
-    let _ = dh
-        .create_global::<SessionState, ZwlrScreencopyManagerV1, ()>(SCREENCOPY_MANAGER_VERSION, ());
-}
+authority_global!(ZwlrScreencopyManagerV1, SCREENCOPY_MANAGER_VERSION);
 
 connection_global_dispatch!(ZwlrScreencopyManagerV1, ScreencopyManagerData);
 
@@ -310,7 +312,7 @@ impl SessionState {
         !self.input_or_session_locked() && self.lock_phase == SessionLockPhase::Unlocked
     }
 
-    fn screencopy_output_valid(&self, output: &wl_output::WlOutput, client: &Client) -> bool {
+    pub(super) fn output_valid(&self, output: &wl_output::WlOutput, client: &Client) -> bool {
         output.is_alive()
             && output
                 .client()
@@ -398,7 +400,7 @@ impl SessionState {
         }
         if overlay_cursor != 0
             || !self.screencopy_unlocked()
-            || !self.screencopy_output_valid(output, client)
+            || !self.output_valid(output, client)
             || !self.screencopy_worker_ready()
             || !self.screencopy_capacity_allowed(connection)
         {
@@ -655,9 +657,7 @@ impl SessionState {
     }
 
     pub(super) fn forget_screencopy_connection(&mut self, connection: ConnectionId) {
-        self.screencopy
-            .frames
-            .retain(|record| record.connection != connection);
+        retain_other_connections(&mut self.screencopy.frames, connection);
         for pending in self.screencopy.pending.values_mut() {
             if pending.connection == connection {
                 pending.canceled = true;
