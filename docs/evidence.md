@@ -19640,3 +19640,24 @@ no host devices, no Python). Artifacts are fresh under `lab/artifacts/`.
   PASS: `rows=65 citations=115 content_matches=65 hyprctl_files=111
   dispatch_files=44 dynamic_lines=75 companion_lines=75 uncovered_dynamic=17
   uncovered_companion=53 verdict=PASS`.
+
+## D257 — fresh full-resolution court after snapshot/lock changes
+
+- **Run.** `./lab/run resolution-court` (release, software-headless, bounded
+  lab) reran after the pending-map snapshot and lock/shadow changes: container
+  50 s, peak 1,511,202,816 B, oom_kill 0, all_reaped true;
+  `court_result=PASS measurements=4 skipped=0 duration_ms=3338` plus baseline
+  5/0.
+- **Per-resolution evidence.** 1440p live/full 58,982,400 B, capture
+  11,059,217 B; 4K live/full 132,710,400 B, capture 24,883,217 B; 5K live/full
+  235,929,600 B, capture 44,236,817 B. GTK3/Qt6/foot fullscreen, wallpaper and
+  overlay layers, multi tiled windows, transitions/partial overlay 16,384 B,
+  aggregate rejection expected at 1440p/4K/5K, lock/unlock and worker SIGKILL
+  recovery with connection preserved all PASS; full-resolution recovery worker
+  PSS recorded 44,745 / 98,766 / 174,316 KiB (1440p/4K/5K), and the baseline
+  fixture court's steady authority PSS remained about 4.1-4.5 MiB.
+- **Non-claims / open.** Court reports
+  `Chromium-browser-layer-BLOCKED-absent`; physical GPU/DRM/seat and Hyprland
+  differential are not claimed; full-resolution stock wallpaper image assets
+  are not used (solid full-resolution layer fixtures), and separate resize
+  operations beyond the court's transition steps are not claimed.

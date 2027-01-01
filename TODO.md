@@ -3684,6 +3684,18 @@ claim without evidence. Keep classifications honest and the authority razor-thin
   resource budget (including scaled surfaces and windows larger than one
   output), not arbitrary constants; reach full-resolution application and
   capture support beyond the 320×240 fixture.
+  **D257 fresh court evidence (Chromium/full wallpaper assets still open):**
+  `./lab/run resolution-court` reran after the D257 snapshot/lock changes:
+  `court_result=PASS measurements=4 skipped=0 duration_ms=3338`, baseline
+  fixture 5/0, full-res 320/1440p/4K/5K PASS with real full-screen GTK3/Qt6/
+  foot, full-size wallpaper/overlay layer fixtures, multiple tiled SHM
+  windows, exact full-window capture for GTK/Qt/foot, transitions, aggregate
+  budget rejection expected at 1440p/4K/5K, lock/unlock and worker SIGKILL
+  recovery with connections preserved; 4K budget 132,710,400 B, 5K budget
+  235,929,600 B, capture file 11,059,217/24,883,217/44,236,817 B; peak cgroup
+  1,511,202,816 B, oom_kill 0, all_reaped true. Court explicitly labels
+  `Chromium-browser-layer-BLOCKED-absent` and uses solid full-resolution layer
+  fixtures rather than stock wallpaper image assets; those remain open.
 
 ### Concurrent damage, renderer and performance
 
