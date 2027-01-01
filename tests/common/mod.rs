@@ -32,6 +32,7 @@ use wayland_client::{
 use wayland_protocols::ext::session_lock::v1::client::{
     ext_session_lock_manager_v1, ext_session_lock_surface_v1, ext_session_lock_v1,
 };
+use wayland_protocols::xdg::activation::v1::client::{xdg_activation_token_v1, xdg_activation_v1};
 use wayland_protocols::xdg::shell::client::{
     xdg_popup, xdg_positioner, xdg_surface, xdg_toplevel, xdg_wm_base,
 };
@@ -1949,6 +1950,8 @@ struct ClientState {
     lock_locked: u32,
     lock_finished: u32,
     data_selections: Vec<Option<u32>>,
+    activation_tokens: Vec<String>,
+    activation_syncs: u64,
 }
 
 impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for ClientState {
@@ -2165,6 +2168,22 @@ impl Dispatch<xdg_toplevel::XdgToplevel, ()> for ClientState {
     }
 }
 
+impl Dispatch<xdg_activation_token_v1::XdgActivationTokenV1, ()> for ClientState {
+    fn event(
+        state: &mut Self,
+        _token: &xdg_activation_token_v1::XdgActivationTokenV1,
+        event: xdg_activation_token_v1::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        if let xdg_activation_token_v1::Event::Done { token } = event {
+            state.activation_tokens.push(token);
+        }
+    }
+}
+
+delegate_noop!(ClientState: ignore xdg_activation_v1::XdgActivationV1);
 delegate_noop!(ClientState: ignore xdg_popup::XdgPopup);
 delegate_noop!(ClientState: ignore xdg_positioner::XdgPositioner);
 delegate_noop!(ClientState: ignore wl_region::WlRegion);
@@ -3039,6 +3058,7 @@ pub struct WmFixtureClient {
     surface: wl_surface::WlSurface,
     _xdg_surface: xdg_surface::XdgSurface,
     _toplevel: xdg_toplevel::XdgToplevel,
+    activation: xdg_activation_v1::XdgActivationV1,
     buffers: Vec<wl_buffer::WlBuffer>,
     pool_size: usize,
     next_frame: u64,
@@ -3078,6 +3098,9 @@ impl WmFixtureClient {
         let wm_base: xdg_wm_base::XdgWmBase = globals
             .bind(&qh, 1..=wm_base_max, ())
             .map_err(|e| format!("bind xdg_wm_base: {e:?}"))?;
+        let activation: xdg_activation_v1::XdgActivationV1 = globals
+            .bind(&qh, 1..=1, ())
+            .map_err(|e| format!("bind xdg_activation_v1: {e:?}"))?;
         let (seat, keyboard, pointer) = if with_seat {
             let seat: wl_seat::WlSeat = globals
                 .bind(&qh, 5..=5, ())
@@ -3122,6 +3145,7 @@ impl WmFixtureClient {
             surface,
             _xdg_surface: xdg_surface,
             _toplevel: toplevel,
+            activation,
             buffers: Vec::new(),
             pool_size: (OUTPUT_WIDTH * OUTPUT_HEIGHT * 4) as usize,
             next_frame: 0,
@@ -3133,6 +3157,52 @@ impl WmFixtureClient {
 
     pub fn surface_id(&self) -> u32 {
         self.surface.id().protocol_id()
+    }
+
+    pub fn create_activation_token(
+        &mut self,
+        app_id: Option<&str>,
+        timeout: Duration,
+    ) -> Result<String, String> {
+        let token = self.activation.get_activation_token(&self.qh, ());
+        if let Some(app_id) = app_id {
+            token.set_app_id(app_id.to_string());
+        }
+        token.commit();
+        self.conn.flush().map_err(|e| format!("flush: {e:?}"))?;
+        let before = self.state.activation_tokens.len();
+        pump_until(
+            &self.conn,
+            &mut self.event_queue,
+            &mut self.state,
+            |s| s.activation_tokens.len() > before,
+            timeout,
+            "activation token done",
+        )?;
+        let done = self
+            .state
+            .activation_tokens
+            .last()
+            .cloned()
+            .unwrap_or_default();
+        token.destroy();
+        self.conn.flush().map_err(|e| format!("flush: {e:?}"))?;
+        Ok(done)
+    }
+
+    pub fn activate(&mut self, token: &str) -> Result<(), String> {
+        self.activation.activate(token.to_string(), &self.surface);
+        self.conn.flush().map_err(|e| format!("flush: {e:?}"))
+    }
+
+    pub fn sync(&mut self, timeout: Duration) -> Result<(), String> {
+        client_sync(
+            &self.conn,
+            &self.qh,
+            &mut self.event_queue,
+            &mut self.state,
+            timeout,
+        )
     }
 
     pub fn set_title(&mut self, title: &str) {
@@ -3890,6 +3960,7 @@ pub struct LayerFixtureClient {
     compositor: wl_compositor::WlCompositor,
     shm: wl_shm::WlShm,
     layer_shell: zwlr_layer_shell_v1::ZwlrLayerShellV1,
+    activation: xdg_activation_v1::XdgActivationV1,
     surface: wl_surface::WlSurface,
     layer_surface: Option<zwlr_layer_surface_v1::ZwlrLayerSurfaceV1>,
     file: File,
@@ -3935,6 +4006,9 @@ impl LayerFixtureClient {
         let layer_shell: zwlr_layer_shell_v1::ZwlrLayerShellV1 = globals
             .bind(&qh, 1..=4, ())
             .map_err(|e| format!("bind zwlr_layer_shell_v1: {e:?}"))?;
+        let activation: xdg_activation_v1::XdgActivationV1 = globals
+            .bind(&qh, 1..=1, ())
+            .map_err(|e| format!("bind xdg_activation_v1: {e:?}"))?;
         let (seat, keyboard, pointer) = if with_seat {
             let seat: wl_seat::WlSeat = globals
                 .bind(&qh, 5..=5, ())
@@ -3961,6 +4035,7 @@ impl LayerFixtureClient {
             compositor,
             shm,
             layer_shell,
+            activation,
             surface,
             layer_surface: None,
             file,
@@ -4017,6 +4092,52 @@ impl LayerFixtureClient {
 
     pub fn surface_id(&self) -> u32 {
         self.surface.id().protocol_id()
+    }
+
+    pub fn create_activation_token(
+        &mut self,
+        app_id: Option<&str>,
+        timeout: Duration,
+    ) -> Result<String, String> {
+        let token = self.activation.get_activation_token(&self.qh, ());
+        if let Some(app_id) = app_id {
+            token.set_app_id(app_id.to_string());
+        }
+        token.commit();
+        self.conn.flush().map_err(|e| format!("flush: {e:?}"))?;
+        let before = self.state.activation_tokens.len();
+        pump_until(
+            &self.conn,
+            &mut self.event_queue,
+            &mut self.state,
+            |s| s.activation_tokens.len() > before,
+            timeout,
+            "activation token done",
+        )?;
+        let done = self
+            .state
+            .activation_tokens
+            .last()
+            .cloned()
+            .unwrap_or_default();
+        token.destroy();
+        self.conn.flush().map_err(|e| format!("flush: {e:?}"))?;
+        Ok(done)
+    }
+
+    pub fn activate(&mut self, token: &str) -> Result<(), String> {
+        self.activation.activate(token.to_string(), &self.surface);
+        self.conn.flush().map_err(|e| format!("flush: {e:?}"))
+    }
+
+    pub fn sync(&mut self, timeout: Duration) -> Result<(), String> {
+        client_sync(
+            &self.conn,
+            &self.qh,
+            &mut self.event_queue,
+            &mut self.state,
+            timeout,
+        )
     }
 
     pub fn layer_shell(&self) -> &zwlr_layer_shell_v1::ZwlrLayerShellV1 {
@@ -5867,6 +5988,27 @@ impl WmPipelinedClient {
         self.submitted_frames = self.submitted_frames.saturating_add(1);
         Ok((seq, idx))
     }
+}
+
+fn client_sync(
+    conn: &Connection,
+    qh: &QueueHandle<ClientState>,
+    event_queue: &mut EventQueue<ClientState>,
+    state: &mut ClientState,
+    timeout: Duration,
+) -> Result<(), String> {
+    let seq = u64::MAX - state.activation_syncs;
+    state.activation_syncs = state.activation_syncs.saturating_add(1);
+    let _callback = conn.display().sync(qh, seq);
+    conn.flush().map_err(|e| format!("flush: {e:?}"))?;
+    pump_until(
+        conn,
+        event_queue,
+        state,
+        |s| s.callbacks_done.contains(&seq),
+        timeout,
+        "wl_display sync",
+    )
 }
 
 fn pump_until<F: FnMut(&ClientState) -> bool>(

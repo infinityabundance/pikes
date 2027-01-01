@@ -21568,3 +21568,67 @@ Omarchy edit, no diagnose schema change (`field_count=76`), no minification.
   out-of-output positions; cursor eval accepts non-pinned templates; layout
   switching reports success for indices/devices or multi-layout keymaps Pikes
   cannot actually switch.
+
+## D276 — Bounded authority `xdg_activation_v1` global
+
+- **Decision.** Implement a real bounded `xdg_activation_v1` (v1) authority
+  global with Smithay 0.7.1 `XdgActivationState`/`XdgActivationHandler`:
+  - `SessionState` owns `activation: XdgActivationState`, constructed once
+    beside the other globals in `src/session/mod.rs` with
+    `XdgActivationState::new::<SessionState>(&dh)` (and in the unit test
+    session constructor); `src/session/activation.rs` implements the handler
+    and `smithay::delegate_xdg_activation!(SessionState)`. No new crate or
+    `Cargo.lock` change.
+  - Bounds and metadata: at most `MAX_ACTIVATION_TOKENS=32` pending tokens per
+    session with opportunistic 10 s age pruning via `retain_tokens`; `app_id`
+    metadata is bounded to <=128 printable ASCII bytes when present
+    (non-printable/overlong rejected). `token_created` returns false (token not
+    stored; protocol `done` still delivers the unusable token string) while the
+    session is locked (`input.lock_active() || core.lock_active() ||
+    lock_phase != Unlocked`), for invalid metadata, or when the pool is full
+    of fresh tokens.
+  - `request_activation` always removes/consumes the token first (strict
+    single use, no replay) and prunes aged tokens. It refuses stale tokens
+    (>10 s), invalid metadata, locked sessions, active focus grabs/grabbing
+    popups, `--wm` disabled, and destroyed/unknown surfaces. The target is
+    resolved from `surface_keys` and `hierarchy.root_of` (popups/subsurfaces
+    resolve to their toplevel root) and must satisfy `wm.contains(root)`; the
+    focus change is issued only through the existing
+    `wm_handle_command(WmCommand::FocusWindow(root))` path (which switches to
+    the window's workspace and updates focus/presentation through existing
+    transaction/recovery machinery). Layer/lock/unmapped targets and unknown
+    tokens are ignored without panic or state mutation.
+  - Serial/seat policy: `src/core/input.rs` exposes only consuming
+    `authorize_serial`/`authorize_clipboard_serial` grants, so activation does
+    not validate or consume user-input grants and relies on unguessable token
+    secrecy plus the 10 s freshness bound and pool/app_id limits. Activation
+    never spawns processes or runs commands; it only focuses an existing
+    same-session mapped WM toplevel. Tokens are portable across connections
+    (launcher flow); the `activate` surface argument is a caller-owned Wayland
+    object, so the activating client targets its own toplevel (tests cover a
+    token created on connection B activating A's surface).
+  - `lab/compat-requirements/requirements-v3.tsv` was not edited: the row
+    remains the contract and is expected to pass on a future compat-court run;
+    no live differential/oracle run and no Verified parity are claimed. The
+    historical 18/71 `wayland-info` counts in D257 remain pre-D276; the lab
+    registry probe verifies `xdg_activation_v1` at version 1, binds it, and
+    observes at least 19 globals.
+- **Alternatives.** Validating or consuming input serials for activation
+  (rejected: would consume single-use user grants or require a parallel
+  non-destructive grant path); adding a parallel focus/zorder path (rejected:
+  reuses `WmCommand::FocusWindow`); accepting unbounded tokens or unsafe
+  metadata (rejected: bounded pool/age/printable metadata only); raising
+  ceilings (rejected: additions fit existing headroom).
+- **Acceptance.** `tests/xdg_activation.rs`
+  (`xdg_activation_global_is_advertised_at_version_one_and_binds`,
+  `xdg_activation_focuses_toplevel_switches_workspace_and_is_single_use`,
+  `xdg_activation_bounds_pool_rejects_oversized_and_non_window_targets`,
+  `xdg_activation_refuses_locked_and_wm_disabled_sessions`) using real
+  Wayland clients; `ipc_consumer_audit.sh` PASS (107 rows); full
+  `./lab/run test` 1,060/0/61; budget PASS: authority 52,361/52,400 (was
+  52,285; +76; 39 headroom), deployment 72,712/72,800, adapter Rust
+  13,449/13,450 unchanged; fmt and targeted clippy PASS.
+- **Reverse if:** the token pool can grow unboundedly; locked/grabbed/WM-disabled
+  activation changes focus; layer/lock/unmapped targets focus; consumed tokens
+  replay; activation bypasses `wm_handle_command` or lock/focus-grab guards; or
+  budgets require a ceiling change.

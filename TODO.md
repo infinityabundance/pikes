@@ -3836,7 +3836,40 @@ claim without evidence. Keep classifications honest and the authority razor-thin
   text/decimal/hex helpers; no ceiling revised), Lua shim 2,201/2,250, client
   presentation 3,166/3,300, deployment 72,636/72,800; Hypr adapter stripped
   695,520/695,800 B; full `./lab/run test` PASS and focused clippy `-D warnings`
-  PASS.
+  PASS. **D276 bounded `xdg_activation_v1` (v1) authority global:**
+  `SessionState` owns Smithay `XdgActivationState` (constructed once with the
+  other globals) and `src/session/activation.rs` implements
+  `XdgActivationHandler`; the global advertises v1. Tokens are bounded to 32
+  pending per session with opportunistic 10 s expiry pruning; `app_id` is
+  bounded to <=128 printable bytes; creation/activation fail closed while the
+  session is locked (`input.lock_active() || core.lock_active() || lock_phase
+  != Unlocked`). Activation always consumes the token once (no replay), refuses
+  stale tokens, invalid metadata, active focus grabs/grabbing popups, `--wm`
+  disabled and unknown/destroyed surfaces, resolves popups/subsurfaces to their
+  hierarchy toplevel root, requires `wm.contains(root)` (layer/lock/unmapped
+  targets ignored) and focuses only through the existing
+  `wm_handle_command(WmCommand::FocusWindow(root))` (workspace switch/focus/
+  presentation/recovery reuse that one path). Serial/seat metadata is not
+  validated against input grants because only consuming `authorize_serial`
+  APIs exist; activation does not consume user-input grants and relies on
+  token secrecy plus freshness. Tokens are portable across connections
+  (launcher flow); `activate` targets the caller's own surface object. Tests in
+  `tests/xdg_activation.rs` cover v1 advertisement/bind, real cross-client
+  activation, workspace handoff, single-use replay refusal, unknown/oversized/
+  non-printable app_id, pool cap, layer/unmapped targets, locked-session and
+  WM-disabled refusal; `ipc_consumer_audit.sh` PASS (107 rows); full
+  `./lab/run test` 1,060/0/61; budget PASS: authority 52,361/52,400 (was
+  52,285; +76; 39 headroom), deployment 72,712/72,800, adapter Rust
+  13,449/13,450 unchanged; fmt and targeted clippy PASS. Remaining missing
+  required app-interop protocols from the historical list include
+  `wp_cursor_shape_manager_v1`, `wp_viewporter`,
+  `wp_fractional_scale_manager_v1`, `zwp_linux_dmabuf_v1`, `xdg_wm_dialog_v1`,
+  `zwp_text_input_manager_v3`, `zwp_keyboard_shortcuts_inhibit_manager_v1`,
+  `zwp_pointer_constraints_v1`, `zwp_relative_pointer_manager_v1`,
+  `zwp_pointer_gestures_v1`, `zwlr_virtual_pointer_manager_v1`,
+  `zwp_virtual_keyboard_manager_v1`, `zwlr_screencopy_manager_v1`,
+  `ext_image_copy_capture_manager_v1`, `xwayland_shell_v1`; no differential/
+  Verified-parity claim.
 - [ ] **Full-resolution real applications and capture.** Prove at 1440p, 4K and
   5K with real full-screen GTK, Qt, Chromium, wallpaper layer surfaces and
   multiple tiled/overlapping windows, plus capture, resizing, renderer recovery
@@ -4226,7 +4259,11 @@ claim without evidence. Keep classifications honest and the authority razor-thin
   `zwp_pointer_constraints_v1`, `zwp_relative_pointer_manager_v1`,
   `zwp_pointer_gestures_v1`, `zwlr_virtual_pointer_manager_v1`,
   `zwp_virtual_keyboard_manager_v1`, `zwlr_screencopy_manager_v1`,
-  `ext_image_copy_capture_manager_v1`, `xwayland_shell_v1`). Still
+  `ext_image_copy_capture_manager_v1`, `xwayland_shell_v1`). **D276 note:**
+  `xdg_activation_v1` is now advertised at v1 with bounded authority
+  activation semantics; the 18/71 counts and missing list above remain the
+  historical pre-D276 measurement (no new oracle `wayland-info` run), so the
+  current missing list is the list above minus `xdg_activation_v1`. Still
   open: comparison/harness image builds and live comparison run, the named
   workflow rows, protocol closure, and differential parity claims (none
   claimed).

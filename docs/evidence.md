@@ -20215,3 +20215,45 @@ no host devices, no Python). Artifacts are fresh under `lab/artifacts/`.
   Partial / 18 Missing, 0 Verified parity. Adapter Rust SLOC is 13,449/13,450
   (1 line headroom); further adapter growth requires measured consolidation
   first.
+
+## D276 — Bounded authority `xdg_activation_v1` global
+
+- **Validation actually run.** `./lab/run fmt-fix` exit 0; lab shell focused
+  targets (`cargo test --locked --offline --features lab-hooks -j 2 --test
+  xdg_activation --test hypr_ipc_adapter --test omarchy_commands --test
+  session_lock --test wm --test integration --test faults --
+  --test-threads=2`): `xdg_activation` 7/0 (4 new tests + 3 shared perf),
+  `hypr_ipc_adapter` 40/0, `omarchy_commands` 14/0, `session_lock` 22/0/1
+  ignored, `wm` 31/0, `integration` 27/0, `faults` 4/0; `sh
+  /pikes/lab/ipc_consumer_audit.sh`: `rows=107 citations=188
+  content_matches=107 citation_matches=188 evidence_symbols=48
+  uncovered_dynamic=0 uncovered_companion=0 pinned_quickshell=0.3.2
+  verdict=PASS`; full `./lab/run test` PASS (`test-1798815877`, 117 s,
+  peak 3,093,225,472 B, oom_kill 0) 1,060/0/61; `./lab/run budget` PASS
+  (`budget-1798815773`): authority 52,361/52,400 SLOC (was 52,285; +76; 39
+  headroom), adapter Rust 13,449/13,450 unchanged, Lua shim 2,201/2,250,
+  renderer 2,397/2,400, nested presenter 1,339/1,365, client presentation
+  3,166/3,300, deployment 72,712/72,800; authority stripped
+  4,668,664/4,700,000 B, Hypr adapter stripped 695,520/695,800 B, deployment
+  stripped 6,526,880/6,650,000 B, ready RSS 6,104/6,656 KiB, idle 0 ns/0 ctx;
+  targeted clippy (`cargo clippy --locked --offline --features lab-hooks --lib
+  --test xdg_activation -- -D warnings`) exit 0. The pre-existing informational
+  `bench: split_cpu_budget_5pct=FAIL overhead_pct=14.4` line is unchanged.
+- **Non-claims.** No differential/oracle/comparison run or live `wayland-info`
+  re-measurement (historical 18/71 counts remain pre-D276); the lab registry
+  probe verifies `xdg_activation_v1` v1, its bind and >=19 globals, but no
+  `protocol.xdg_activation_v1` Verified-parity claim is made and the
+  requirements manifest was not edited. Serial/seat metadata is not validated
+  against input grants (documented policy: token secrecy/freshness plus bounds);
+  activation only focuses an existing same-session mapped WM toplevel through
+  `WmCommand::FocusWindow` (no separate raise/zorder semantics beyond existing
+  WM commands). Layer/lock/unmapped targets are ignored, and tokens are
+  portable across connections but `activate` targets the caller's own surface.
+  Remaining missing required app-interop protocols from the historical list
+  include `wp_cursor_shape_manager_v1`, `wp_viewporter`,
+  `wp_fractional_scale_manager_v1`, `zwp_linux_dmabuf_v1`, `xdg_wm_dialog_v1`,
+  `zwp_text_input_manager_v3`, `zwp_keyboard_shortcuts_inhibit_manager_v1`,
+  `zwp_pointer_constraints_v1`, `zwp_relative_pointer_manager_v1`,
+  `zwp_pointer_gestures_v1`, `zwlr_virtual_pointer_manager_v1`,
+  `zwp_virtual_keyboard_manager_v1`, `zwlr_screencopy_manager_v1`,
+  `ext_image_copy_capture_manager_v1`, `xwayland_shell_v1`.

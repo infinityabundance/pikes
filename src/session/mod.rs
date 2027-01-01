@@ -1,6 +1,7 @@
 //! Session authority: owns Wayland connections, protocol state, committed
 //! scene snapshots, worker epochs and recovery. Never renders frames.
 
+mod activation;
 mod adapter_ipc;
 mod admission;
 mod agent_input;
@@ -70,6 +71,7 @@ use smithay::wayland::compositor::{
 };
 use smithay::wayland::output::OutputManagerState;
 use smithay::wayland::shm::{with_buffer_contents, ShmState};
+use smithay::wayland::xdg_activation::XdgActivationState;
 use wayland_protocols::ext::session_lock::v1::server::ext_session_lock_surface_v1::{
     self, ExtSessionLockSurfaceV1,
 };
@@ -1143,6 +1145,7 @@ pub struct SessionState {
     pub(crate) foreign_toplevel: foreign_toplevel::ForeignToplevelState,
     pub(crate) global_shortcuts: global_shortcuts::GlobalShortcutState,
     pub(crate) hyprland_mapping: hyprland_mapping::HyprlandMappingState,
+    pub(crate) activation: XdgActivationState,
     pub(crate) hierarchy: surface::SurfaceHierarchy,
     pub(crate) staged_commits: Vec<StagedCommit>,
     pub(crate) next_hierarchy_order: u64,
@@ -5756,6 +5759,7 @@ pub fn run_session(mut config: SessionConfig) -> Result<(), String> {
     };
     let compositor_state = CompositorState::new::<SessionState>(&dh);
     let shm_state = ShmState::new::<SessionState>(&dh, []);
+    let activation = XdgActivationState::new::<SessionState>(&dh);
     let _xdg_wm_base_global = dh.create_global::<SessionState, XdgWmBase, ()>(3, ());
     wayland::create_seat_global(&dh);
     wayland::create_data_device_manager_global(&dh);
@@ -5839,6 +5843,7 @@ pub fn run_session(mut config: SessionConfig) -> Result<(), String> {
         foreign_toplevel: foreign_toplevel::ForeignToplevelState::default(),
         global_shortcuts: global_shortcuts::GlobalShortcutState::default(),
         hyprland_mapping: hyprland_mapping::HyprlandMappingState::default(),
+        activation,
         hierarchy: surface::SurfaceHierarchy::default(),
         staged_commits: Vec::new(),
         next_hierarchy_order: 1,
@@ -6354,6 +6359,7 @@ mod tests {
         let arena = Some(AuthorityArena::create(capacity).expect("unit arena"));
         let compositor_state = CompositorState::new::<SessionState>(&dh);
         let shm_state = ShmState::new::<SessionState>(&dh, []);
+        let activation = XdgActivationState::new::<SessionState>(&dh);
         let output_manager_state = OutputManagerState::new_with_xdg_output::<SessionState>(&dh);
         let output = Output::new(
             "HEADLESS-1".to_string(),
@@ -6408,6 +6414,7 @@ mod tests {
             foreign_toplevel: foreign_toplevel::ForeignToplevelState::default(),
             global_shortcuts: global_shortcuts::GlobalShortcutState::default(),
             hyprland_mapping: hyprland_mapping::HyprlandMappingState::default(),
+            activation,
             hierarchy: surface::SurfaceHierarchy::default(),
             staged_commits: Vec::new(),
             next_hierarchy_order: 1,
