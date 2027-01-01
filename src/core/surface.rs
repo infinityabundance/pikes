@@ -52,6 +52,17 @@ impl WindowGeometry {
     }
 }
 
+/// Half-open point-in-rectangle test shared by region and mapping geometry.
+pub(crate) fn rect_contains(x: i32, y: i32, width: u32, height: u32, px: i32, py: i32) -> bool {
+    let px = i64::from(px);
+    let py = i64::from(py);
+    let x0 = i64::from(x);
+    let y0 = i64::from(y);
+    let x1 = x0.saturating_add(i64::from(width));
+    let y1 = y0.saturating_add(i64::from(height));
+    px >= x0 && px < x1 && py >= y0 && py < y1
+}
+
 /// Allocation-free mapping from a visible output-space rectangle to
 /// surface-local coordinates. `(x, y, width, height)` is the half-open output
 /// rectangle used for hit testing; `(origin_x, origin_y)` is the surface-local
@@ -113,13 +124,7 @@ impl SurfaceMapping {
     }
 
     pub fn contains(&self, x: i32, y: i32) -> bool {
-        let x = i64::from(x);
-        let y = i64::from(y);
-        let x0 = i64::from(self.x);
-        let y0 = i64::from(self.y);
-        let x1 = x0.saturating_add(i64::from(self.width));
-        let y1 = y0.saturating_add(i64::from(self.height));
-        x >= x0 && x < x1 && y >= y0 && y < y1
+        rect_contains(self.x, self.y, self.width, self.height, x, y)
     }
 
     /// Surface-local coordinate corresponding to an output-space point:
@@ -130,6 +135,16 @@ impl SurfaceMapping {
         (
             local_x.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32,
             local_y.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32,
+        )
+    }
+
+    /// Output-space coordinate corresponding to a surface-local point.
+    pub fn to_output(&self, local_x: i32, local_y: i32) -> (i32, i32) {
+        let output_x = i64::from(local_x) + i64::from(self.x) - i64::from(self.origin_x);
+        let output_y = i64::from(local_y) + i64::from(self.y) - i64::from(self.origin_y);
+        (
+            output_x.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32,
+            output_y.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32,
         )
     }
 

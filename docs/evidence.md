@@ -20620,3 +20620,69 @@ no host devices, no Python). Artifacts are fresh under `lab/artifacts/`.
   DIFFs); no `Verified parity` inventory rows changed; candidate context
   binaries are rebuilt from D280; reference remains pinned unmodified
   Hyprland. TCG timing is a single emulated observation only.
+
+## D283 — Bounded `zwp_pointer_constraints_v1` (v1) authority global and consolidation
+
+- **Commands (all inside the bounded Docker lab).** Fresh orchestrator
+  verification after the subagent's implementation:
+  - `./lab/run fmt` → PASS (`fmt-1798828031`).
+  - `./lab/run shell -- sh -c 'cd /pikes && cargo test --locked --offline
+    --features lab-hooks -j 2 --test pointer_constraints --test
+    relative_pointer --test input --test wm --test
+    keyboard_shortcuts_inhibit --test session_lock --test architecture_budget
+    --test compat_lua_adapter --test hypr_ipc_adapter -- --test-threads=2'` →
+    exit 0 (`shell-1798828039`; 235 passed / 0 failed / 1 ignored pre-existing
+    in session_lock).
+  - `./lab/run test` → PASS, **1,097 passed / 0 failed / 61 ignored**
+    (`test-1798828068`, 69 s, peak 540,893,184 B, oom_kill 0).
+  - `./lab/run budget` → PASS (`budget-1798828140`): authority
+    **52,352/52,400** SLOC (48 headroom; max module 5,473/6,000;
+    `session/mod.rs` raw 6,888/7,130), adapter Rust **13,364/13,450**,
+    deployment **72,618/72,800**, authority stripped **4,544,104/4,700,000 B**
+    (155,896 B headroom, down 148,032 B from the D280 baseline 4,692,136 B),
+    lua adapter stripped 1,142,376/1,220,000 B, hypr adapter stripped
+    695,256/695,800 B, deployment stripped 6,381,736/6,650,000 B,
+    `budget_verdict=PASS`; pre-existing informational
+    `bench: split_cpu_budget_5pct=FAIL` unchanged and perf court
+    `budget=PASS`.
+  - Subagent artifacts before independent re-run: fmt `fmt-1798827696`,
+    focused `shell-1798827973` (100 passed / 0 failed / 1 ignored), full test
+    `test-1798827705` (1,097/0/61), budget `budget-1798827845` PASS.
+- **Behavior-preservation evidence.** Consolidation replaced only
+  structurally equivalent patterns documented in D283: bounded stable
+  insertion sorts used in place of standard sort monomorphizations and
+  BTreeSet collect/sort round-trips for bounded authority lists (stable
+  ascending order; unique snapshots sorted ascending), shared snapshot-release
+  and uniqueness helpers preserving effect order, shared lock/seat/surface
+  validity and pending-discard helpers preserving exact guards and journal
+  records, macro-expanded selection/device/offer four-arm matches preserving
+  each interface's exact call/argument/fd behavior, and cold status/diagnose/
+  adapter formatting routed through the existing non-inlined
+  `write_field_value` with byte-identical `name=value\n` output, identical
+  field order and literals. All existing tests pass unchanged; wire formats,
+  error literals, validation order, event order and journal formats are
+  unchanged.
+- **Protocol semantics/bounds.** Global v1 in both constructors; live
+  same-connection pointer/surface validation (inert otherwise); 32/8 bounds;
+  `already_constrained` error 1 for live duplicate surface constraints;
+  explicit `wl_region` add/subtract and null-region committed input-region
+  intersection; activation requires unlocked session, exact focused surface
+  and pointer inside intersection (no warp); `locked`/`unlocked`/
+  `confined`/`unconfined` once per transition; oneshot defunct vs persistent
+  reactivation; double-buffered `set_region`/`set_cursor_position_hint`
+  applied on surface commit (hint stored, never warped); lock suppresses
+  `wl_pointer.motion` and pointer movement while preserving relative-pointer
+  raw deltas, bars/buttons/axis unaffected; confine clamps pointer motion to
+  the allowed region while relative-pointer retains raw deltas; manager destroy
+  no-op, surface destroy emits deactivation then removes, unmap keeps
+  deactivated record, disconnect cleanup; session lock deactivates fail-closed;
+  `pointer_constraints`/`pointer_constraints_active` status counters.
+- **Non-claims.** No pointer warp on activation/unlock or hint use; activation
+  matches exact focused surface (not descendant popups/subsurfaces); no
+  dedicated fault-injection test for constraint survival across
+  presentation-worker replacement (authority-owned by construction); no
+  differential/oracle/compat-court run or live `wayland-info` measurement
+  after this global (D282 comparison measured 22 interfaces before it); no
+  Verified parity claim; `requirements-v3.tsv`, budgets and adapter untouched;
+  full clippy not run (pre-existing unrelated `unusual_byte_groupings` errors
+  in `src/session/adapter_ipc.rs` tests); clippy not reported by subagent.

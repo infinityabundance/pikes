@@ -18,7 +18,7 @@ use smithay::wayland::xdg_activation::{
     XdgActivationHandler, XdgActivationState, XdgActivationToken, XdgActivationTokenData,
 };
 
-use super::{SessionLockPhase, SessionState};
+use super::SessionState;
 use crate::core::wm::WmCommand;
 
 /// Maximum pending activation tokens accepted per session.
@@ -37,9 +37,7 @@ fn valid_activation_app_id(app_id: Option<&str>) -> bool {
 
 impl SessionState {
     fn activation_locked(&self) -> bool {
-        self.input.lock_active()
-            || self.core.lock_active()
-            || self.lock_phase != SessionLockPhase::Unlocked
+        self.input_or_session_locked()
     }
 
     fn prune_activation_tokens(&mut self) {

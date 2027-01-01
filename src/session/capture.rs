@@ -469,7 +469,7 @@ impl SessionState {
         if !peer.is_some_and(|peer| peer.capture) {
             return Err(reject(self, ControlErrorCode::Unauthorized));
         }
-        if self.core.lock_active() || self.lock_phase != SessionLockPhase::Unlocked {
+        if self.session_locked() {
             return Err(reject(self, ControlErrorCode::Locked));
         }
         if self.pending_target.is_some() {
@@ -601,7 +601,7 @@ impl SessionState {
         let Some(pending) = self.take_capture_pending(epoch, capture_id) else {
             return;
         };
-        if self.core.lock_active() || self.lock_phase != SessionLockPhase::Unlocked {
+        if self.session_locked() {
             let done = self.capture_fail(pending, CaptureOutcome::Unavailable);
             self.capture_done.insert(capture_id, done);
             return;
@@ -711,7 +711,7 @@ impl SessionState {
             return;
         };
         conn.capture = None;
-        let locked = self.core.lock_active() || self.lock_phase != SessionLockPhase::Unlocked;
+        let locked = self.session_locked();
         if locked && (done.fd.is_some() || done.pending_journal.is_some()) {
             if let Some((window_id, width, height)) = done.pending_journal.take() {
                 self.capture_journal(CaptureOutcome::Unavailable, window_id, width, height);

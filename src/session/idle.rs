@@ -164,32 +164,6 @@ impl SessionState {
                 < MAX_IDLE_INHIBIT_MANAGERS_PER_CONNECTION
     }
 
-    fn idle_seat_valid(&self, seat: &WlSeat, connection: ConnectionId) -> bool {
-        seat.is_alive()
-            && self
-                .seat_bindings
-                .iter()
-                .any(|(id, owner, _)| *id == seat.id() && *owner == connection)
-    }
-
-    fn idle_surface_valid(
-        &self,
-        surface: &WlSurface,
-        connection: ConnectionId,
-    ) -> Option<SurfaceKey> {
-        if !surface.is_alive() {
-            return None;
-        }
-        let key = self.surface_keys.get(&surface.id()).copied()?;
-        if key.connection != connection {
-            return None;
-        }
-        self.surfaces
-            .get(&key)
-            .filter(|record| record.is_alive() && record.id() == surface.id())
-            .map(|_| key)
-    }
-
     /// Protocol visibility assessment: the surface is alive and in the
     /// authority's presented visible set. Unmapped, hidden-workspace or
     /// lock-obscured surfaces keep their inhibitor record but are not honored.
@@ -281,7 +255,7 @@ impl SessionState {
         ignore_inhibitor: bool,
         data_init: &mut DataInit<'_, SessionState>,
     ) {
-        if !self.idle_seat_valid(seat, connection) {
+        if !self.seat_valid_for_connection(seat, connection) {
             let _ = data_init.init(notification, IdleNotificationData { connection, id: 0 });
             manager.post_error(0u32, "invalid wl_seat for ext idle notification");
             return;
@@ -327,7 +301,7 @@ impl SessionState {
         now_ms: u64,
         data_init: &mut DataInit<'_, SessionState>,
     ) {
-        let Some(surface_key) = self.idle_surface_valid(surface, connection) else {
+        let Some(surface_key) = self.authority_surface_key(surface, connection) else {
             let _ = data_init.init(inhibitor, IdleInhibitorData { connection, id: 0 });
             manager.post_error(0u32, "invalid wl_surface for idle inhibitor");
             return;

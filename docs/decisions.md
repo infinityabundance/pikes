@@ -22072,3 +22072,115 @@ Omarchy edit, no diagnose schema change (`field_count=76`), no minification.
   `workspace_switch_dispatch_ms` observation: reference 2242, candidate 149
   (not a certification). Old dangling candidate image pruned (1.614 GB
   reclaimed; volumes untouched).
+
+## D283 — Measured consolidation and bounded `zwp_pointer_constraints_v1` global
+
+- **Decision.** Implement the real bounded `zwp_pointer_constraints_v1` (v1,
+  unstable pointer-constraints) authority global with genuine lock/confine
+  input semantics, integrated with the D279 relative-pointer path, after a
+  measured behaviour-preserving consolidation that also recovered substantial
+  binary headroom:
+  - New `src/session/pointer_constraints.rs` (703 SLOC) owns
+    `PointerConstraintsState`: manager global v1 in both display constructors,
+    manual `GlobalDispatch`/`Dispatch` for the manager and
+    `zwp_locked_pointer_v1`/`zwp_confined_pointer_v1`, resource destroy,
+    client-disconnect and surface-removal cleanup. Bounds: 32 session-wide / 8
+    per connection; overflow leaves the new resource inert with working
+    `destroy`. Requests validate a live same-connection `wl_pointer` tracked in
+    authority pointer records and a live same-connection tracked surface
+    (`client_surface_key`); invalid/foreign/untracked objects stay inert with
+    no misleading protocol error. `already_constrained` (protocol error code 1
+    on the manager) is raised when another live (requested/active, not
+    defunct) constraint exists on the same surface; defunct oneshot objects no
+    longer block a new constraint. Explicit `wl_region` rectangles are copied
+    with Smithay `get_region_attributes` into the bounded add/subtract
+    `SurfaceInputRegion` representation (null region uses the surface's
+    committed input region; unrepresentable/overflowed region is inert at
+    creation and fails closed empty on `set_region`).
+  - Activation requires unlocked session, pointer focus exactly on the
+    constrained surface, and the pointer position inside surface rect ∩
+    committed input region ∩ explicit region; no pointer warp is performed
+    (the spec permits requiring user interaction, and activation re-evaluates
+    on movement/focus/region changes). `locked`/`confined` is sent once per
+    activation and `unlocked`/`unconfined` once per compositor deactivation
+    (focus loss, surface unmap/destroy, pointer release, session lock, or a
+    committed region change excluding the pointer). Oneshot constraints become
+    defunct after deactivation and never reactivate; persistent ones reactivate
+    and re-emit the activation event. `set_region` and
+    `set_cursor_position_hint` are double-buffered and applied on the next
+    `wl_surface.commit` via `apply_pointer_constraint_commit` in the existing
+    commit path; hints are validated as finite bounded fixed values and stored
+    only (Pikes never warps on unlock, documented). Manager destroy is a no-op;
+    constraint destroy deactivates silently and removes tracking; surface
+    destroy emits deactivation if active then removes; surface unmap keeps the
+    record deactivated (persistent may reactivate on remap).
+  - Input: while a lock is active, `pointer_move_internal` validates the
+    requested coordinate, does not move `InputState` pointer position,
+    suppresses `wl_pointer.motion`, tracks a raw absolute pointer coordinate
+    initialized at activation, and emits exact successive raw deltas through
+    the existing `emit_relative_motion` (target-bound semantics preserved);
+    buttons/axis are unaffected; compositor warps are ignored while locked.
+    While confined, the raw unclipped delta still goes to relative pointers,
+    while the requested coordinate is clamped to the allowed region
+    intersection (`clamp_local_to_region`, positive add-rectangle
+    intersections, bounded fallback) before normal `move_pointer`, so
+    `wl_pointer.motion` reports clamped surface-local coordinates; compositor
+    warps are clamped while confined. `apply_input_delta_for` and the event
+    loop call `sync_pointer_constraints`; state is authority-owned and survives
+    worker replacement. Truthful status counters `pointer_constraints` and
+    `pointer_constraints_active` added.
+  - Consolidation (measured authority 52,364 clean baseline → 52,768 with new
+    code → **52,352** final; stripped authority 4,692,136 B baseline →
+    4,745,728 B pre-consolidation → **4,544,104 B** final): new
+    `src/core/sort.rs` provides bounded stable insertion sorts replacing
+    authority `sort_by_key`/`sort_by`/`sort_unstable` and BTreeSet/BTreeMap
+    collect-then-collect sorts (identical stable ordering; unique snapshots
+    sorted ascending); shared snapshot release/unique helpers in `core/mod.rs`;
+    shared `session_locked`/`input_or_session_locked`/`client_surface_key`/
+    `authority_surface_key`/`seat_valid_for_connection`/`discard_pending_layer_commit`/
+    `discard_pending_map`/`record_lock_journal`/`record_seat_journal` helpers;
+    `debug_data!` macro shared; selection `source_call!`/`device_call!`/
+    `open_offer!` macros collapse repeated four-arm matches; status/diagnose/
+    adapter status formatting routed through the shared non-inlined
+    `write_field_value` and short local bindings with identical field order
+    and literals; shared commit/lock/snapshot helpers across authority
+    modules. Every accepted input, reply/error literal, validation order,
+    event order, journal format and existing test is preserved; no test,
+    ceiling, dependency or adapter change.
+- **Alternatives.** Using Smithay's pointer-constraints delegate (rejected:
+  requires Smithay Seat/SeatHandler; Pikes owns manual seat protocol);
+  implementing constraints in the adapter (rejected: pointer input correctness
+  is an authority boundary); performing automatic pointer warp/full
+  clipping-accelerated raw tracking (rejected: protocol allows requiring the
+  pointer inside the region, no warp claimed); emitting deactivation events on
+  explicit destroy (rejected: not required by spec); revising ceilings
+  (rejected: all gates pass with 30 SLOC and 155,896 B authority binary
+  headroom).
+- **Acceptance.** New `tests/pointer_constraints.rs` (11 real `wayland-client`
+  tests) plus `tests/common/mod.rs` harness helpers: registry v1/bind/lock
+  activation/manager destroy; locked motion suppression with exact successive
+  relative deltas (3,4 then 7,0), frozen cursor, buttons/axis unaffected and
+  motion restored after destroy; explicit `wl_region` add/subtract and
+  null-region committed input region activation; double-buffered `set_region`
+  (old region before commit, re-evaluation after, persistent reactivation);
+  unmap/destroy deactivation events and oneshot/persistent reactivation;
+  confinement clamping (e.g. `(150,100)→(119,99)`, `(150,15)→(119,20)`), raw
+  relative deltas, region loss/reactivation, destroy freeing motion;
+  `already_constrained` error code 1 with cleanup and second-client health;
+  bounded cursor hints (valid/NaN/infinite/out-of-range) and disconnect
+  cleanup; active constraint deactivation on session lock. Fresh orchestrator
+  verification: fmt PASS (`fmt-1798828031`); focused suites
+  (`pointer_constraints` 14/0 incl. shared perf, `relative_pointer` 9/0,
+  `input` 12/0, `wm` 31/0, `keyboard_shortcuts_inhibit` 6/0, `session_lock`
+  22/0/1 ignored, `architecture_budget` 6/0, `compat_lua_adapter` 93/0,
+  `hypr_ipc_adapter` 42/0 → 235 passed / 1 ignored, `shell-1798828039`); full
+  `./lab/run test` PASS 1,097 passed / 0 failed / 61 ignored
+  (`test-1798828068`); budget PASS (`budget-1798828140`): authority
+  52,352/52,400 (48 headroom), max module 5,473/6,000, `session/mod.rs` raw
+  6,888/7,130, adapter Rust 13,364/13,450 unchanged, deployment
+  72,618/72,800, authority stripped **4,544,104/4,700,000 B** (155,896 B
+  headroom), deployment stripped 6,381,736/6,650,000 B. No differential/oracle
+  or live `wayland-info` run; the D282 comparison measured 22 interfaces
+  before this global (current code advertises one more; not live-measured).
+  No Verified parity claim; `requirements-v3.tsv`, budgets and adapter
+  untouched.

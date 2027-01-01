@@ -396,8 +396,10 @@ impl SessionExec {
     }
 
     pub(super) fn env_count(&self) -> usize {
-        let mut keys: BTreeSet<&String> = self.base_env.keys().collect();
-        keys.extend(self.config_env.keys());
+        let mut keys = BTreeSet::new();
+        for key in self.base_env.keys().chain(self.config_env.keys()) {
+            keys.insert(key);
+        }
         keys.len()
     }
 

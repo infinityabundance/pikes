@@ -58,7 +58,7 @@ mod generated {
 }
 
 use smithay::reexports::wayland_server::backend::{ClientId, ObjectId};
-use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
+
 use smithay::reexports::wayland_server::{
     Client, DataInit, Dispatch, DisplayHandle, GlobalDispatch, New, Resource,
 };
@@ -163,26 +163,6 @@ impl SessionState {
                 grab.manager_id = None;
             }
         }
-    }
-
-    fn focus_grab_surface_key(
-        &self,
-        surface: &WlSurface,
-        client: &Client,
-        connection: ConnectionId,
-    ) -> Option<SurfaceKey> {
-        if !surface.is_alive()
-            || !surface
-                .client()
-                .is_some_and(|owner| owner.id() == client.id())
-        {
-            return None;
-        }
-        let key = self.surface_keys.get(&surface.id()).copied()?;
-        if key.connection != connection || !self.surfaces.contains_key(&key) {
-            return None;
-        }
-        Some(key)
     }
 
     fn focus_grab_whitelist_for_active(&self) -> Option<Vec<SurfaceKey>> {
@@ -555,8 +535,7 @@ impl Dispatch<HyprlandFocusGrabV1, FocusGrabData, SessionState> for SessionState
     ) {
         match request {
             hyprland_focus_grab_v1::Request::AddSurface { surface } => {
-                let Some(key) = state.focus_grab_surface_key(&surface, client, data.connection)
-                else {
+                let Some(key) = state.client_surface_key(&surface, client, data.connection) else {
                     return;
                 };
                 let Some(index) = state.focus_grab.grabs.iter().position(|record| {
@@ -577,8 +556,7 @@ impl Dispatch<HyprlandFocusGrabV1, FocusGrabData, SessionState> for SessionState
                 state.focus_grab.grabs[index].pending.push(key);
             }
             hyprland_focus_grab_v1::Request::RemoveSurface { surface } => {
-                let Some(key) = state.focus_grab_surface_key(&surface, client, data.connection)
-                else {
+                let Some(key) = state.client_surface_key(&surface, client, data.connection) else {
                     return;
                 };
                 if let Some(record) =

@@ -54,8 +54,8 @@ use wayland_protocols::xdg::shell::server::xdg_wm_base::{self, XdgWmBase};
 
 use super::{
     bounded_label, selection, DecorationRecord, LayerSurfaceRecord, LockRequestDecision,
-    PikesClientData, SessionLockPhase, SessionState, XdgRoleKind, XdgSurfaceRecord,
-    MAX_APP_ID_BYTES, MAX_TITLE_BYTES,
+    PikesClientData, SessionState, XdgRoleKind, XdgSurfaceRecord, MAX_APP_ID_BYTES,
+    MAX_TITLE_BYTES,
 };
 use crate::core::input::{
     InputDelta, InputResult, InputState, Modifiers, SerialProvenance, MAX_INPUT_REGION_RECTS,
@@ -128,16 +128,6 @@ pub struct SeatBinding {
 pub struct KeyboardData;
 
 pub struct PointerData;
-
-macro_rules! debug_data {
-    ($($ty:ty => $name:expr),* $(,)?) => {
-        $(impl std::fmt::Debug for $ty {
-            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                f.write_str($name)
-            }
-        })*
-    };
-}
 
 debug_data!(
     KeyboardData => "KeyboardData",
@@ -291,10 +281,7 @@ impl GlobalDispatch<wl_seat::WlSeat, (), SessionState> for SessionState {
         let token = state.input.allocate_seat_token();
         state.seat_bindings.push((seat.id(), connection, token));
         state.seat_objects = state.seat_objects.saturating_add(1);
-        state.record_journal(JournalEvent::SeatLifecycle {
-            event: SeatEventKind::Bind,
-            count: state.seat_objects,
-        });
+        state.record_seat_journal(SeatEventKind::Bind, state.seat_objects);
         if seat.version() >= 2 {
             seat.name(SEAT_NAME.to_string());
         }
@@ -321,10 +308,10 @@ impl Dispatch<wl_seat::WlSeat, SeatBinding, SessionState> for SessionState {
                     .filter(|record| record.connection == data.connection)
                     .count();
                 if count >= MAX_SEAT_OBJECTS_PER_CONNECTION {
-                    state.record_journal(JournalEvent::SeatLifecycle {
-                        event: SeatEventKind::LimitRejected,
-                        count: count.min(u32::MAX as usize) as u32,
-                    });
+                    state.record_seat_journal(
+                        SeatEventKind::LimitRejected,
+                        count.min(u32::MAX as usize) as u32,
+                    );
                     seat.post_error(
                         wl_seat::Error::MissingCapability,
                         "seat pointer object limit reached",
@@ -339,10 +326,7 @@ impl Dispatch<wl_seat::WlSeat, SeatBinding, SessionState> for SessionState {
                     pointer: pointer.clone(),
                     enter_serial: 0,
                 });
-                state.record_journal(JournalEvent::SeatLifecycle {
-                    event: SeatEventKind::PointerGet,
-                    count: state.pointers.len() as u32,
-                });
+                state.record_seat_journal(SeatEventKind::PointerGet, state.pointers.len() as u32);
                 state.sync_new_pointer(&pointer, data.connection, seat.id());
             }
             wl_seat::Request::GetKeyboard { id } => {
@@ -353,10 +337,10 @@ impl Dispatch<wl_seat::WlSeat, SeatBinding, SessionState> for SessionState {
                     .filter(|record| record.connection == data.connection)
                     .count();
                 if count >= MAX_SEAT_OBJECTS_PER_CONNECTION {
-                    state.record_journal(JournalEvent::SeatLifecycle {
-                        event: SeatEventKind::LimitRejected,
-                        count: count.min(u32::MAX as usize) as u32,
-                    });
+                    state.record_seat_journal(
+                        SeatEventKind::LimitRejected,
+                        count.min(u32::MAX as usize) as u32,
+                    );
                     seat.post_error(
                         wl_seat::Error::MissingCapability,
                         "seat keyboard object limit reached",
@@ -370,10 +354,7 @@ impl Dispatch<wl_seat::WlSeat, SeatBinding, SessionState> for SessionState {
                     seat_id: seat.id(),
                     keyboard: keyboard.clone(),
                 });
-                state.record_journal(JournalEvent::SeatLifecycle {
-                    event: SeatEventKind::KeyboardGet,
-                    count: state.keyboards.len() as u32,
-                });
+                state.record_seat_journal(SeatEventKind::KeyboardGet, state.keyboards.len() as u32);
                 state.sync_new_keyboard(&keyboard, data.connection, seat.id());
             }
             wl_seat::Request::GetTouch { id } => {
@@ -381,10 +362,7 @@ impl Dispatch<wl_seat::WlSeat, SeatBinding, SessionState> for SessionState {
                 // object avoids leaving an uninitialized server object, then
                 // the protocol error terminates the offending connection.
                 let _touch = data_init.init(id, ());
-                state.record_journal(JournalEvent::SeatLifecycle {
-                    event: SeatEventKind::TouchRejected,
-                    count: state.seat_objects,
-                });
+                state.record_seat_journal(SeatEventKind::TouchRejected, state.seat_objects);
                 seat.post_error(
                     wl_seat::Error::MissingCapability,
                     "wl_touch is not supported by the synthetic headless seat",
@@ -411,10 +389,7 @@ impl Dispatch<wl_seat::WlSeat, SeatBinding, SessionState> for SessionState {
             state.input.clear_serial_grants_for_seat(token);
         }
         state.seat_objects = state.seat_objects.saturating_sub(1);
-        state.record_journal(JournalEvent::SeatLifecycle {
-            event: SeatEventKind::Release,
-            count: state.seat_objects,
-        });
+        state.record_seat_journal(SeatEventKind::Release, state.seat_objects);
     }
 }
 
@@ -431,10 +406,7 @@ impl Dispatch<wl_keyboard::WlKeyboard, KeyboardData, SessionState> for SessionSt
         if matches!(request, wl_keyboard::Request::Release) {
             let id = keyboard.id();
             state.keyboards.retain(|record| record.id != id);
-            state.record_journal(JournalEvent::SeatLifecycle {
-                event: SeatEventKind::KeyboardRelease,
-                count: state.keyboards.len() as u32,
-            });
+            state.record_seat_journal(SeatEventKind::KeyboardRelease, state.keyboards.len() as u32);
         }
     }
 
@@ -446,10 +418,7 @@ impl Dispatch<wl_keyboard::WlKeyboard, KeyboardData, SessionState> for SessionSt
     ) {
         let id = resource.id();
         state.keyboards.retain(|record| record.id != id);
-        state.record_journal(JournalEvent::SeatLifecycle {
-            event: SeatEventKind::KeyboardRelease,
-            count: state.keyboards.len() as u32,
-        });
+        state.record_seat_journal(SeatEventKind::KeyboardRelease, state.keyboards.len() as u32);
     }
 }
 
@@ -487,10 +456,10 @@ impl Dispatch<wl_pointer::WlPointer, PointerData, SessionState> for SessionState
             wl_pointer::Request::Release => {
                 let id = pointer.id();
                 state.pointers.retain(|record| record.id != id);
-                state.record_journal(JournalEvent::SeatLifecycle {
-                    event: SeatEventKind::PointerRelease,
-                    count: state.pointers.len() as u32,
-                });
+                state.record_seat_journal(
+                    SeatEventKind::PointerRelease,
+                    state.pointers.len() as u32,
+                );
             }
             _ => {}
         }
@@ -504,10 +473,7 @@ impl Dispatch<wl_pointer::WlPointer, PointerData, SessionState> for SessionState
     ) {
         let id = resource.id();
         state.pointers.retain(|record| record.id != id);
-        state.record_journal(JournalEvent::SeatLifecycle {
-            event: SeatEventKind::PointerRelease,
-            count: state.pointers.len() as u32,
-        });
+        state.record_seat_journal(SeatEventKind::PointerRelease, state.pointers.len() as u32);
     }
 }
 
@@ -883,7 +849,7 @@ impl SessionState {
                 }
             }
         }
-        if delta.pointer_motion {
+        if delta.pointer_motion && !self.pointer_lock_active() {
             if let Some(focus) = self.input.pointer_focus() {
                 let time = self.now_ms();
                 let targets = self.pointer_targets(focus.connection);
@@ -928,6 +894,7 @@ impl SessionState {
                 pointer_connection,
             });
         }
+        self.sync_pointer_constraints();
         count
     }
 
@@ -1141,7 +1108,45 @@ impl SessionState {
         target: Option<ConnectionId>,
         relative: bool,
     ) -> Result<u64, String> {
+        InputState::validate_pointer(x, y).map_err(|err| err.to_string())?;
+        if self.pointer_lock_active() {
+            if relative {
+                let raw = self
+                    .pointer_constraint_raw()
+                    .unwrap_or_else(|| self.input.pointer_position());
+                let (dx, dy) = (x - raw.0, y - raw.1);
+                self.set_pointer_constraint_raw(Some((x, y)));
+                if dx != 0 || dy != 0 {
+                    self.emit_relative_motion(dx, dy, target);
+                }
+            }
+            return Ok(0);
+        }
         let before = self.input.pointer_position();
+        if let Some((surface, explicit)) = self.active_pointer_confine() {
+            let raw = self.pointer_constraint_raw().unwrap_or(before);
+            let (dx, dy) = (x - raw.0, y - raw.1);
+            let (cx, cy) = self.clamp_confined_pointer(surface, &explicit, x, y);
+            self.set_pointer_constraint_raw(Some(if relative { (x, y) } else { (cx, cy) }));
+            let delta = self
+                .input
+                .move_pointer(cx, cy)
+                .map_err(|err| err.to_string())?;
+            let after = self.input.pointer_position();
+            if after != before {
+                self.bump_state_generation();
+            }
+            let mut count = self.apply_input_delta_for(delta, target);
+            count = count.saturating_add(self.sync_hierarchy_pointer_input_for(target));
+            if relative && (dx != 0 || dy != 0) {
+                self.emit_relative_motion(dx, dy, target);
+            }
+            if target.is_none() {
+                self.pointer_interaction_motion(cx, cy);
+                self.follow_pointer_focus();
+            }
+            return Ok(count);
+        }
         let delta = self
             .input
             .move_pointer(x, y)
@@ -1176,9 +1181,7 @@ impl SessionState {
     /// layers, active grabs, held buttons/drags or a locked session.
     fn follow_pointer_focus(&mut self) {
         if !self.config.wm_enabled
-            || self.input.lock_active()
-            || self.core.lock_active()
-            || self.lock_phase != SessionLockPhase::Unlocked
+            || self.input_or_session_locked()
             || !self.input.buttons_down().is_empty()
             || self.input.focus_grab_active()
             || self.input.keyboard_focus_is_layer()
@@ -1204,11 +1207,7 @@ impl SessionState {
     /// through the existing atomic WM focus command; layer click-focus and
     /// restore behaviour still runs afterwards in `click_focus`.
     fn click_pointer_focus(&mut self) {
-        if !self.config.wm_enabled
-            || self.input.lock_active()
-            || self.core.lock_active()
-            || self.lock_phase != SessionLockPhase::Unlocked
-        {
+        if !self.config.wm_enabled || self.input_or_session_locked() {
             return;
         }
         let Some(root) = self.pointer_wm_window() else {
@@ -1566,11 +1565,7 @@ impl SessionState {
     }
 
     fn adapter_key_focus_target(&self) -> Option<SurfaceKey> {
-        if !self.config.wm_enabled
-            || self.core.lock_active()
-            || self.lock_phase != SessionLockPhase::Unlocked
-            || self.input.lock_active()
-        {
+        if !self.config.wm_enabled || self.input_or_session_locked() {
             return None;
         }
         let focus = self.input.keyboard_focus()?;
@@ -1685,10 +1680,7 @@ impl SessionState {
     }
 
     pub(super) fn process_adapter_keys(&mut self, now: Instant) {
-        let locked = !self.config.wm_enabled
-            || self.core.lock_active()
-            || self.lock_phase != SessionLockPhase::Unlocked
-            || self.input.lock_active();
+        let locked = !self.config.wm_enabled || self.input_or_session_locked();
         let current_focus = if locked {
             None
         } else {
@@ -2995,7 +2987,7 @@ impl Dispatch<ExtSessionLockManagerV1, SessionLockManagerData, SessionState> for
                 let decision =
                     state.lock_request_decision(channel_trusted, pid, uid, connection);
                 match decision {
-                    LockRequestDecision::AcceptNew => {
+                    LockRequestDecision::AcceptNew | LockRequestDecision::AcceptTakeover => {
                         let lock = data_init.init(
                             id,
                             SessionLockObjectData {
@@ -3003,17 +2995,11 @@ impl Dispatch<ExtSessionLockManagerV1, SessionLockManagerData, SessionState> for
                                 rejected: false,
                             },
                         );
-                        state.begin_session_lock(&lock, connection);
-                    }
-                    LockRequestDecision::AcceptTakeover => {
-                        let lock = data_init.init(
-                            id,
-                            SessionLockObjectData {
-                                connection,
-                                rejected: false,
-                            },
-                        );
-                        state.begin_takeover_lock(&lock, connection);
+                        if matches!(decision, LockRequestDecision::AcceptNew) {
+                            state.begin_session_lock(&lock, connection);
+                        } else {
+                            state.begin_takeover_lock(&lock, connection);
+                        }
                     }
                     decision => {
                         let lock = data_init.init(

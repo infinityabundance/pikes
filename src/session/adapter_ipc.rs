@@ -24,6 +24,7 @@ use super::exec::{
     valid_env_name, valid_env_value, MAX_ENV_ENTRIES, MAX_ENV_NAME_BYTES, MAX_ENV_TOTAL_BYTES,
     MAX_ENV_VALUE_BYTES,
 };
+use super::status::write_field_value;
 use super::wayland::{SEAT_REPEAT_DELAY, SEAT_REPEAT_RATE};
 use super::{SessionLockPhase, SessionState, StateError};
 use crate::core::bindings::{
@@ -2206,67 +2207,44 @@ impl AdapterBridge {
         } else {
             "missing"
         };
-        let _ = writeln!(out, "adapter_socket={socket}");
-        let _ = writeln!(
-            out,
-            "adapter_connected={}",
-            u8::from(self.connection.is_some())
-        );
-        let _ = writeln!(out, "adapter_accepted={}", self.accepted);
-        let _ = writeln!(out, "adapter_disconnects={}", self.disconnects);
-        let _ = writeln!(out, "adapter_installs_ok={}", self.installs_ok);
-        let _ = writeln!(out, "adapter_installs_rejected={}", self.installs_rejected);
-        let _ = writeln!(
-            out,
-            "adapter_action_installed={}",
-            u8::from(self.action.is_some())
-        );
-        let _ = writeln!(out, "adapter_env_entries={}", self.env.len());
-        let _ = writeln!(out, "adapter_dispatch_queued={}", self.dispatch_queued);
-        let _ = writeln!(out, "adapter_dispatch_dropped={}", self.dispatch_dropped);
-        let _ = writeln!(out, "adapter_key_queued={}", self.key_queued);
-        let _ = writeln!(out, "adapter_key_dropped={}", self.key_dropped);
-        let _ = writeln!(out, "adapter_key_rejected={}", self.key_rejected);
-        let _ = writeln!(out, "adapter_rules={}", self.rule_count);
-        let _ = writeln!(out, "adapter_policy_requests={}", self.policy_requests);
-        let _ = writeln!(out, "adapter_policy_ok={}", self.policy_ok);
-        let _ = writeln!(
-            out,
-            "adapter_policy_eval_requests={}",
-            self.policy_eval_requests
-        );
-        let _ = writeln!(out, "adapter_policy_eval_ok={}", self.policy_eval_ok);
-        let _ = writeln!(out, "adapter_policy_coalesced={}", self.policy_coalesced);
-        let _ = writeln!(out, "adapter_policy_malformed={}", self.policy_malformed);
-        let _ = writeln!(out, "adapter_policy_stale={}", self.policy_stale);
-        let _ = writeln!(
-            out,
-            "adapter_policy_unsupported={}",
-            self.policy_unsupported
-        );
-        let _ = writeln!(
-            out,
-            "adapter_policy_replies_dropped={}",
-            self.policy_replies_dropped
-        );
+        write_field_value(&mut out, "adapter_socket", &socket);
+        let v = u8::from(self.connection.is_some());
+        write_field_value(&mut out, "adapter_connected", &v);
+        write_field_value(&mut out, "adapter_accepted", &self.accepted);
+        write_field_value(&mut out, "adapter_disconnects", &self.disconnects);
+        write_field_value(&mut out, "adapter_installs_ok", &self.installs_ok);
+        let v = self.installs_rejected;
+        write_field_value(&mut out, "adapter_installs_rejected", &v);
+        let v = u8::from(self.action.is_some());
+        write_field_value(&mut out, "adapter_action_installed", &v);
+        write_field_value(&mut out, "adapter_env_entries", &self.env.len());
+        write_field_value(&mut out, "adapter_dispatch_queued", &self.dispatch_queued);
+        write_field_value(&mut out, "adapter_dispatch_dropped", &self.dispatch_dropped);
+        write_field_value(&mut out, "adapter_key_queued", &self.key_queued);
+        write_field_value(&mut out, "adapter_key_dropped", &self.key_dropped);
+        write_field_value(&mut out, "adapter_key_rejected", &self.key_rejected);
+        write_field_value(&mut out, "adapter_rules", &self.rule_count);
+        write_field_value(&mut out, "adapter_policy_requests", &self.policy_requests);
+        write_field_value(&mut out, "adapter_policy_ok", &self.policy_ok);
+        let v = self.policy_eval_requests;
+        write_field_value(&mut out, "adapter_policy_eval_requests", &v);
+        write_field_value(&mut out, "adapter_policy_eval_ok", &self.policy_eval_ok);
+        write_field_value(&mut out, "adapter_policy_coalesced", &self.policy_coalesced);
+        write_field_value(&mut out, "adapter_policy_malformed", &self.policy_malformed);
+        write_field_value(&mut out, "adapter_policy_stale", &self.policy_stale);
+        let v = self.policy_unsupported;
+        write_field_value(&mut out, "adapter_policy_unsupported", &v);
+        let v = self.policy_replies_dropped;
+        write_field_value(&mut out, "adapter_policy_replies_dropped", &v);
         for kind in PolicyFallback::ALL {
-            let _ = writeln!(
-                out,
-                "adapter_policy_fallback_{}={}",
-                kind.label(),
-                self.policy_fallbacks[kind.index()]
-            );
+            let name = format!("adapter_policy_fallback_{}", kind.label());
+            let v = self.policy_fallbacks[kind.index()];
+            write_field_value(&mut out, &name, &v);
         }
-        let _ = writeln!(
-            out,
-            "adapter_reload_pending={}",
-            u8::from(self.reload_pending.is_some())
-        );
-        let _ = writeln!(
-            out,
-            "adapter_reload_cancelled={}",
-            u8::from(self.reload_cancelled.is_some())
-        );
+        let v = u8::from(self.reload_pending.is_some());
+        write_field_value(&mut out, "adapter_reload_pending", &v);
+        let v = u8::from(self.reload_cancelled.is_some());
+        write_field_value(&mut out, "adapter_reload_cancelled", &v);
         let phase = if self.committed.is_some() {
             "committed"
         } else if self.staged.is_some() {
@@ -2282,58 +2260,41 @@ impl AdapterBridge {
         } else {
             "idle"
         };
-        let _ = writeln!(out, "adapter_reload_phase={phase}");
-        let _ = writeln!(
-            out,
-            "adapter_reload_partial={}",
-            u8::from(self.reload_partial_cause.is_some())
-        );
-        let _ = writeln!(
-            out,
-            "adapter_reload_partial_cause={}",
-            self.reload_partial_cause.as_deref().unwrap_or("-")
-        );
-        let _ = writeln!(out, "adapter_reloads_requested={}", self.reloads_requested);
-        let _ = writeln!(out, "adapter_reloads_ok={}", self.reloads_ok);
-        let _ = writeln!(out, "adapter_reloads_rejected={}", self.reloads_rejected);
-        let _ = writeln!(out, "adapter_reloads_staged={}", self.reloads_staged);
-        let _ = writeln!(out, "adapter_reloads_committed={}", self.reloads_committed);
-        let _ = writeln!(out, "adapter_reloads_activated={}", self.reloads_activated);
-        let _ = writeln!(out, "adapter_reloads_partial={}", self.reloads_partial);
-        let _ = writeln!(
-            out,
-            "adapter_reloads_rolled_back={}",
-            self.reloads_rolled_back
-        );
-        let _ = writeln!(out, "adapter_reload_stale={}", self.reload_stale);
-        let _ = writeln!(out, "adapter_reload_malformed={}", self.reload_malformed);
-        let _ = writeln!(
-            out,
-            "adapter_config_error={}",
-            self.config_error.as_deref().unwrap_or("-")
-        );
-        let _ = writeln!(
-            out,
-            "bindings_installed={}",
-            u8::from(self.bindings.is_installed())
-        );
-        let _ = writeln!(out, "bindings_mode={}", self.bindings_mode_label());
-        let _ = writeln!(
-            out,
-            "bindings_defaults_active={}",
-            u8::from(self.bindings_defaults_active())
-        );
-        let _ = writeln!(out, "bindings_records={}", self.bindings.record_count());
-        let _ = writeln!(out, "bindings_native={}", self.bindings.native_count());
-        let _ = writeln!(out, "bindings_aliases={}", self.bindings.alias_count());
-        let _ = writeln!(out, "bindings_globals={}", self.bindings.global_count());
-        let _ = writeln!(out, "bindings_generation={}", self.bindings.generation());
-        let _ = writeln!(out, "bindings_rejected={}", self.bindings.rejected_count());
-        let _ = writeln!(
-            out,
-            "bindings_last_error={}",
-            self.bindings.last_error().unwrap_or("-")
-        );
+        write_field_value(&mut out, "adapter_reload_phase", &phase);
+        let v = u8::from(self.reload_partial_cause.is_some());
+        write_field_value(&mut out, "adapter_reload_partial", &v);
+        let v = self.reload_partial_cause.as_deref().unwrap_or("-");
+        write_field_value(&mut out, "adapter_reload_partial_cause", &v);
+        let v = self.reloads_requested;
+        write_field_value(&mut out, "adapter_reloads_requested", &v);
+        write_field_value(&mut out, "adapter_reloads_ok", &self.reloads_ok);
+        write_field_value(&mut out, "adapter_reloads_rejected", &self.reloads_rejected);
+        write_field_value(&mut out, "adapter_reloads_staged", &self.reloads_staged);
+        let v = self.reloads_committed;
+        write_field_value(&mut out, "adapter_reloads_committed", &v);
+        let v = self.reloads_activated;
+        write_field_value(&mut out, "adapter_reloads_activated", &v);
+        write_field_value(&mut out, "adapter_reloads_partial", &self.reloads_partial);
+        let v = self.reloads_rolled_back;
+        write_field_value(&mut out, "adapter_reloads_rolled_back", &v);
+        write_field_value(&mut out, "adapter_reload_stale", &self.reload_stale);
+        write_field_value(&mut out, "adapter_reload_malformed", &self.reload_malformed);
+        let v = self.config_error.as_deref().unwrap_or("-");
+        write_field_value(&mut out, "adapter_config_error", &v);
+        let v = u8::from(self.bindings.is_installed());
+        write_field_value(&mut out, "bindings_installed", &v);
+        write_field_value(&mut out, "bindings_mode", &self.bindings_mode_label());
+        let v = u8::from(self.bindings_defaults_active());
+        write_field_value(&mut out, "bindings_defaults_active", &v);
+        write_field_value(&mut out, "bindings_records", &self.bindings.record_count());
+        write_field_value(&mut out, "bindings_native", &self.bindings.native_count());
+        write_field_value(&mut out, "bindings_aliases", &self.bindings.alias_count());
+        write_field_value(&mut out, "bindings_globals", &self.bindings.global_count());
+        write_field_value(&mut out, "bindings_generation", &self.bindings.generation());
+        let v = self.bindings.rejected_count();
+        write_field_value(&mut out, "bindings_rejected", &v);
+        let v = self.bindings.last_error().unwrap_or("-");
+        write_field_value(&mut out, "bindings_last_error", &v);
         out
     }
 
@@ -2499,7 +2460,7 @@ impl SessionState {
         default_layout: WorkspaceLayout,
         layouts: &BTreeMap<usize, WorkspaceLayout>,
     ) -> Option<&'static str> {
-        if self.core.lock_active() || self.lock_phase != SessionLockPhase::Unlocked {
+        if self.session_locked() {
             return Some("locked");
         }
         if self.wm.config() != config
@@ -2617,9 +2578,7 @@ impl SessionState {
         let config = ready.config;
         let default_layout = ready.default_layout;
         let layouts = ready.workspace_layouts.clone();
-        if self.adapter.reload_pending()
-            && (self.core.lock_active() || self.lock_phase != SessionLockPhase::Unlocked)
-        {
+        if self.adapter.reload_pending() && self.session_locked() {
             self.adapter.reject_ready(ready.token, "locked");
             return;
         }

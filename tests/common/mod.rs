@@ -43,6 +43,12 @@ use wayland_protocols::wp::relative_pointer::zv1::client::{
 };
 use wayland_protocols::wp::relative_pointer::zv1::client::zwp_relative_pointer_manager_v1::ZwpRelativePointerManagerV1;
 use wayland_protocols::wp::relative_pointer::zv1::client::zwp_relative_pointer_v1::ZwpRelativePointerV1;
+use wayland_protocols::wp::pointer_constraints::zv1::client::{
+    zwp_confined_pointer_v1, zwp_locked_pointer_v1, zwp_pointer_constraints_v1,
+};
+use wayland_protocols::wp::pointer_constraints::zv1::client::zwp_confined_pointer_v1::ZwpConfinedPointerV1;
+use wayland_protocols::wp::pointer_constraints::zv1::client::zwp_locked_pointer_v1::ZwpLockedPointerV1;
+use wayland_protocols::wp::pointer_constraints::zv1::client::zwp_pointer_constraints_v1::ZwpPointerConstraintsV1;
 use wayland_protocols::xdg::shell::client::{
     xdg_popup, xdg_positioner, xdg_surface, xdg_toplevel, xdg_wm_base,
 };
@@ -1980,6 +1986,8 @@ struct ClientState {
     activation_syncs: u64,
     shortcuts_inhibitor_events: BTreeMap<u32, Vec<bool>>,
     relative_motions: BTreeMap<u32, Vec<RelativeMotionRecord>>,
+    locked_pointer_events: BTreeMap<u32, Vec<bool>>,
+    confined_pointer_events: BTreeMap<u32, Vec<bool>>,
 }
 
 impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for ClientState {
@@ -2291,6 +2299,51 @@ impl Dispatch<ZwpRelativePointerV1, ()> for ClientState {
     }
 }
 
+impl Dispatch<ZwpLockedPointerV1, ()> for ClientState {
+    fn event(
+        state: &mut Self,
+        proxy: &ZwpLockedPointerV1,
+        event: zwp_locked_pointer_v1::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        let locked = match event {
+            zwp_locked_pointer_v1::Event::Locked => true,
+            zwp_locked_pointer_v1::Event::Unlocked => false,
+            _ => return,
+        };
+        state
+            .locked_pointer_events
+            .entry(proxy.id().protocol_id())
+            .or_default()
+            .push(locked);
+    }
+}
+
+impl Dispatch<ZwpConfinedPointerV1, ()> for ClientState {
+    fn event(
+        state: &mut Self,
+        proxy: &ZwpConfinedPointerV1,
+        event: zwp_confined_pointer_v1::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        let confined = match event {
+            zwp_confined_pointer_v1::Event::Confined => true,
+            zwp_confined_pointer_v1::Event::Unconfined => false,
+            _ => return,
+        };
+        state
+            .confined_pointer_events
+            .entry(proxy.id().protocol_id())
+            .or_default()
+            .push(confined);
+    }
+}
+
+delegate_noop!(ClientState: ignore zwp_pointer_constraints_v1::ZwpPointerConstraintsV1);
 delegate_noop!(ClientState: ignore xdg_activation_v1::XdgActivationV1);
 delegate_noop!(ClientState: ignore xdg_popup::XdgPopup);
 delegate_noop!(ClientState: ignore xdg_positioner::XdgPositioner);
@@ -3180,6 +3233,11 @@ pub struct WmFixtureClient {
     relative_managers: Vec<ZwpRelativePointerManagerV1>,
     relative_pointers: BTreeMap<usize, ZwpRelativePointerV1>,
     relative_pointer_ids: BTreeMap<usize, u32>,
+    pointer_constraint_managers: Vec<ZwpPointerConstraintsV1>,
+    locked_pointers: BTreeMap<usize, ZwpLockedPointerV1>,
+    locked_pointer_ids: BTreeMap<usize, u32>,
+    confined_pointers: BTreeMap<usize, ZwpConfinedPointerV1>,
+    confined_pointer_ids: BTreeMap<usize, u32>,
 }
 
 impl WmFixtureClient {
@@ -3274,6 +3332,11 @@ impl WmFixtureClient {
             relative_managers: Vec::new(),
             relative_pointers: BTreeMap::new(),
             relative_pointer_ids: BTreeMap::new(),
+            pointer_constraint_managers: Vec::new(),
+            locked_pointers: BTreeMap::new(),
+            locked_pointer_ids: BTreeMap::new(),
+            confined_pointers: BTreeMap::new(),
+            confined_pointer_ids: BTreeMap::new(),
         })
     }
 
@@ -3413,6 +3476,243 @@ impl WmFixtureClient {
             .ok_or_else(|| format!("relative pointer manager {manager} missing"))?;
         manager.destroy();
         self.conn.flush().map_err(|e| format!("flush: {e:?}"))
+    }
+
+    pub fn bind_pointer_constraints_manager(&mut self) -> Result<usize, String> {
+        let manager: ZwpPointerConstraintsV1 = self
+            .globals
+            .bind(&self.qh, 1..=1, ())
+            .map_err(|e| format!("bind pointer constraints manager: {e:?}"))?;
+        self.pointer_constraint_managers.push(manager);
+        self.conn.flush().map_err(|e| format!("flush: {e:?}"))?;
+        Ok(self.pointer_constraint_managers.len() - 1)
+    }
+
+    fn optional_region(&self, rects: Option<&[FixtureRegionRect]>) -> Option<wl_region::WlRegion> {
+        rects.map(|rects| self.region(rects))
+    }
+
+    pub fn lock_pointer(
+        &mut self,
+        manager: usize,
+        label: usize,
+        rects: Option<&[FixtureRegionRect]>,
+        persistent: bool,
+    ) -> Result<(), String> {
+        let manager = self
+            .pointer_constraint_managers
+            .get(manager)
+            .cloned()
+            .ok_or_else(|| format!("pointer constraints manager {manager} missing"))?;
+        let pointer = self
+            .pointer
+            .clone()
+            .ok_or_else(|| "client has no pointer".to_string())?;
+        let region = self.optional_region(rects);
+        let lifetime = if persistent {
+            zwp_pointer_constraints_v1::Lifetime::Persistent
+        } else {
+            zwp_pointer_constraints_v1::Lifetime::Oneshot
+        };
+        let locked = manager.lock_pointer(
+            &self.surface,
+            &pointer,
+            region.as_ref(),
+            lifetime,
+            &self.qh,
+            (),
+        );
+        if let Some(region) = region {
+            region.destroy();
+        }
+        let id = locked.id().protocol_id();
+        self.locked_pointers.insert(label, locked);
+        self.locked_pointer_ids.insert(label, id);
+        self.state.locked_pointer_events.remove(&id);
+        self.conn.flush().map_err(|e| format!("flush: {e:?}"))
+    }
+
+    pub fn confine_pointer(
+        &mut self,
+        manager: usize,
+        label: usize,
+        rects: Option<&[FixtureRegionRect]>,
+        persistent: bool,
+    ) -> Result<(), String> {
+        let manager = self
+            .pointer_constraint_managers
+            .get(manager)
+            .cloned()
+            .ok_or_else(|| format!("pointer constraints manager {manager} missing"))?;
+        let pointer = self
+            .pointer
+            .clone()
+            .ok_or_else(|| "client has no pointer".to_string())?;
+        let region = self.optional_region(rects);
+        let lifetime = if persistent {
+            zwp_pointer_constraints_v1::Lifetime::Persistent
+        } else {
+            zwp_pointer_constraints_v1::Lifetime::Oneshot
+        };
+        let confined = manager.confine_pointer(
+            &self.surface,
+            &pointer,
+            region.as_ref(),
+            lifetime,
+            &self.qh,
+            (),
+        );
+        if let Some(region) = region {
+            region.destroy();
+        }
+        let id = confined.id().protocol_id();
+        self.confined_pointers.insert(label, confined);
+        self.confined_pointer_ids.insert(label, id);
+        self.state.confined_pointer_events.remove(&id);
+        self.conn.flush().map_err(|e| format!("flush: {e:?}"))
+    }
+
+    pub fn destroy_locked_pointer(&mut self, label: usize) -> Result<(), String> {
+        let locked = self
+            .locked_pointers
+            .remove(&label)
+            .ok_or_else(|| format!("locked pointer {label} missing"))?;
+        locked.destroy();
+        self.conn.flush().map_err(|e| format!("flush: {e:?}"))
+    }
+
+    pub fn destroy_confined_pointer(&mut self, label: usize) -> Result<(), String> {
+        let confined = self
+            .confined_pointers
+            .remove(&label)
+            .ok_or_else(|| format!("confined pointer {label} missing"))?;
+        confined.destroy();
+        self.conn.flush().map_err(|e| format!("flush: {e:?}"))
+    }
+
+    pub fn destroy_pointer_constraints_manager(&mut self, manager: usize) -> Result<(), String> {
+        let manager = self
+            .pointer_constraint_managers
+            .get(manager)
+            .cloned()
+            .ok_or_else(|| format!("pointer constraints manager {manager} missing"))?;
+        manager.destroy();
+        self.conn.flush().map_err(|e| format!("flush: {e:?}"))
+    }
+
+    pub fn set_locked_pointer_region(
+        &mut self,
+        label: usize,
+        rects: Option<&[FixtureRegionRect]>,
+    ) -> Result<(), String> {
+        let locked = self
+            .locked_pointers
+            .get(&label)
+            .cloned()
+            .ok_or_else(|| format!("locked pointer {label} missing"))?;
+        let region = self.optional_region(rects);
+        locked.set_region(region.as_ref());
+        if let Some(region) = region {
+            region.destroy();
+        }
+        self.conn.flush().map_err(|e| format!("flush: {e:?}"))
+    }
+
+    pub fn set_confined_pointer_region(
+        &mut self,
+        label: usize,
+        rects: Option<&[FixtureRegionRect]>,
+    ) -> Result<(), String> {
+        let confined = self
+            .confined_pointers
+            .get(&label)
+            .cloned()
+            .ok_or_else(|| format!("confined pointer {label} missing"))?;
+        let region = self.optional_region(rects);
+        confined.set_region(region.as_ref());
+        if let Some(region) = region {
+            region.destroy();
+        }
+        self.conn.flush().map_err(|e| format!("flush: {e:?}"))
+    }
+
+    pub fn set_cursor_position_hint(
+        &mut self,
+        label: usize,
+        surface_x: f64,
+        surface_y: f64,
+    ) -> Result<(), String> {
+        let locked = self
+            .locked_pointers
+            .get(&label)
+            .cloned()
+            .ok_or_else(|| format!("locked pointer {label} missing"))?;
+        locked.set_cursor_position_hint(surface_x, surface_y);
+        self.conn.flush().map_err(|e| format!("flush: {e:?}"))
+    }
+
+    pub fn locked_pointer_events(&self, label: usize) -> Vec<bool> {
+        self.locked_pointer_ids
+            .get(&label)
+            .and_then(|id| self.state.locked_pointer_events.get(id))
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    pub fn confined_pointer_events(&self, label: usize) -> Vec<bool> {
+        self.confined_pointer_ids
+            .get(&label)
+            .and_then(|id| self.state.confined_pointer_events.get(id))
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    pub fn wait_locked_pointer_events(
+        &mut self,
+        label: usize,
+        count: usize,
+        timeout: Duration,
+    ) -> Result<(), String> {
+        let id = *self
+            .locked_pointer_ids
+            .get(&label)
+            .ok_or_else(|| format!("locked pointer {label} id missing"))?;
+        pump_until(
+            &self.conn,
+            &mut self.event_queue,
+            &mut self.state,
+            |s| {
+                s.locked_pointer_events
+                    .get(&id)
+                    .is_some_and(|events| events.len() >= count)
+            },
+            timeout,
+            &format!("locked pointer {label} event count {count}"),
+        )
+    }
+
+    pub fn wait_confined_pointer_events(
+        &mut self,
+        label: usize,
+        count: usize,
+        timeout: Duration,
+    ) -> Result<(), String> {
+        let id = *self
+            .confined_pointer_ids
+            .get(&label)
+            .ok_or_else(|| format!("confined pointer {label} id missing"))?;
+        pump_until(
+            &self.conn,
+            &mut self.event_queue,
+            &mut self.state,
+            |s| {
+                s.confined_pointer_events
+                    .get(&id)
+                    .is_some_and(|events| events.len() >= count)
+            },
+            timeout,
+            &format!("confined pointer {label} event count {count}"),
+        )
     }
 
     pub fn release_pointer(&mut self) -> Result<(), String> {
@@ -4142,6 +4442,21 @@ impl WmFixtureClient {
             |s| s.pointer_enters.len() >= count,
             timeout,
             &format!("pointer enter count {count}"),
+        )
+    }
+
+    pub fn wait_pointer_motion_count(
+        &mut self,
+        count: usize,
+        timeout: Duration,
+    ) -> Result<(), String> {
+        pump_until(
+            &self.conn,
+            &mut self.event_queue,
+            &mut self.state,
+            |s| s.pointer_motions.len() >= count,
+            timeout,
+            &format!("pointer motion count {count}"),
         )
     }
 

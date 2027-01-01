@@ -84,7 +84,7 @@ fn layer_kind_label(kind: LayerKind) -> &'static str {
 
 impl SessionState {
     pub(super) fn control_locked(&self) -> bool {
-        self.core.lock_active() || self.lock_phase != SessionLockPhase::Unlocked
+        self.session_locked()
     }
 
     fn control_peer_is_same_uid(peer: Option<ControlPeer>) -> bool {

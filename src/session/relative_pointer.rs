@@ -91,17 +91,7 @@ pub struct RelativePointerData {
     connection: ConnectionId,
 }
 
-impl std::fmt::Debug for RelativePointerManagerData {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("RelativePointerManagerData")
-    }
-}
-
-impl std::fmt::Debug for RelativePointerData {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("RelativePointerData")
-    }
-}
+debug_data!(RelativePointerManagerData => "RelativePointerManagerData", RelativePointerData => "RelativePointerData");
 
 pub(super) fn create_global(dh: &DisplayHandle) {
     let _ = dh.create_global::<SessionState, ZwpRelativePointerManagerV1, ()>(

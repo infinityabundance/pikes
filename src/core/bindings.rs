@@ -22,6 +22,7 @@
 use std::collections::BTreeMap;
 
 use super::input::MAX_KEYCODE;
+use super::sort;
 use super::wm::{
     Direction, SpecialWorkspaceName, WmCommand, MAX_GROUP_MEMBERS, MAX_RESIZE_PIXELS, MOD_ALT,
     MOD_CONTROL, MOD_SHIFT, WORKSPACE_COUNT,
@@ -516,7 +517,7 @@ impl BindingTable {
     ) -> Result<InstallSummary, BindError> {
         self.check(&records)?;
         let mut records = records;
-        records.sort_unstable_by_key(|r| packed_key(r.keycode, r.modifiers));
+        sort::sort_by_key(&mut records, |r| packed_key(r.keycode, r.modifiers));
         let native = records
             .iter()
             .filter(|r| {
@@ -586,7 +587,7 @@ impl BindingTable {
                 BindingAction::GlobalShortcut(target) => validate_global_target(target)?,
             }
         }
-        keys.sort_unstable();
+        sort::sort(&mut keys);
         if keys.windows(2).any(|pair| pair[0] == pair[1]) {
             return Err(BindError::DuplicateChord);
         }

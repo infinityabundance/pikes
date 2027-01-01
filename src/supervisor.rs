@@ -1069,7 +1069,9 @@ fn prune_retired_launch_dirs(root: &Path, current: &Path, keep: usize) {
             candidates.push((modified, path));
         }
     }
-    candidates.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+    crate::core::sort::sort_by(&mut candidates, |a, b| {
+        b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)).is_lt()
+    });
     if candidates.len() <= keep {
         return;
     }

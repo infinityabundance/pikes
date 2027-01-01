@@ -4009,6 +4009,43 @@ claim without evidence. Keep classifications honest and the authority razor-thin
   bounded rejections and lock fail-closed. Inventory now **73 Implemented /
   18 Partial / 16 Missing**, 0 Verified parity; historical 71/18/18 counts in
   earlier notes remain pre-D280 and `requirements-v3.tsv` was not edited.
+  **D283 `zwp_pointer_constraints_v1` (v1):** the authority now advertises the
+  pointer-constraints manager at v1 and owns lock/confine state in
+  `src/session/pointer_constraints.rs`. Live same-connection `wl_pointer` and
+  tracked surface validation (invalid/foreign objects inert), 32/8 bounds,
+  `already_constrained` protocol error 1 for a second live constraint on the
+  same surface (defunct oneshot no longer blocks), explicit `wl_region`
+  add/subtract and null-region committed input-region intersection,
+  activation only while unlocked with pointer focus exactly on the constrained
+  surface and pointer inside the region intersection (no pointer warp),
+  once-per-transition `locked`/`unlocked`/`confined`/`unconfined`, oneshot
+  defunct vs persistent reactivation, double-buffered `set_region` and bounded
+  `set_cursor_position_hint` applied on the next surface commit (hints stored,
+  never warped), destroy/unmap/surface-destroy/disconnect cleanup and session
+  lock fail-closed deactivation. While locked, pointer moves keep the
+  authority pointer frozen, suppress `wl_pointer.motion`, and deliver exact
+  successive raw deltas through the D279 relative-pointer path; buttons/axis
+  are unaffected. While confined, raw relative deltas remain unclipped while
+  pointer motion clamps to the allowed region intersection. Status exposes
+  `pointer_constraints`/`pointer_constraints_active`. Measured consolidation
+  freed 416 SLOC and 201,624 B stripped binary relative to the pre-round
+  state (new `src/core/sort.rs` bounded stable insertion sorts replacing sort
+  monomorphizations, shared snapshot/lock/seat/surface helpers, selection
+  macros, shared status formatting; authority 52,364 baseline -> 52,352 final,
+  stripped authority 4,692,136 -> 4,544,104 B). Tests:
+  `tests/pointer_constraints.rs` (11 real-client tests covering activation,
+  locked motion/relative/buttons, regions incl. subtract and null-region,
+  double-buffered set_region, deactivation/oneshot/persistent, confinement
+  clamping, already_constrained error 1, hints/cleanup, session lock). Fresh
+  orchestrator verification: fmt PASS (`fmt-1798828031`), focused
+  `shell-1798828039` 235/0/1 ignored, full `./lab/run test` 1,097/0/61
+  (`test-1798828068`), budget PASS (`budget-1798828140`): authority
+  52,352/52,400 (48 headroom), adapter 13,364/13,450 unchanged, deployment
+  72,618/72,800, stripped authority 4,544,104/4,700,000 B. No pointer warp,
+  no exact-descendant focus matching, no worker-replacement fault test and no
+  differential/live `wayland-info` run (D282 measured 22 interfaces before
+  this global; current code advertises one more); no Verified parity claim;
+  `requirements-v3.tsv`, budgets and adapter untouched.
 - [ ] **Full-resolution real applications and capture.** Prove at 1440p, 4K and
   5K with real full-screen GTK, Qt, Chromium, wallpaper layer surfaces and
   multiple tiled/overlapping windows, plus capture, resizing, renderer recovery
@@ -4460,7 +4497,9 @@ claim without evidence. Keep classifications honest and the authority razor-thin
   count/list and bind count; tiled-drop row still not in the shared workload;
   visual/pixel comparison NOT_RUN (`visual_parity_claim=NO`,
   `performance_claim=NO`); single TCG timing observation reference 2242 ms /
-  candidate 149 ms is not a certification.
+  candidate 149 ms is not a certification. D283 subsequently added
+  `zwp_pointer_constraints_v1` in code (23 interfaces by construction; not
+  live-measured in the comparison).
 - [ ] **Fair timing comparison in the same emulator.** Time menu open, workspace
   switch and wallpaper change on Hyprland and Pikes under identical emulated
   hardware, reporting medians and tail observations honestly (emulator/TCG

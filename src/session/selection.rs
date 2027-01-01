@@ -18,7 +18,7 @@ use smithay::reexports::wayland_protocols_wlr::data_control::v1::server::{
     zwlr_data_control_offer_v1::{self, ZwlrDataControlOfferV1},
     zwlr_data_control_source_v1::{self, ZwlrDataControlSourceV1},
 };
-use smithay::reexports::wayland_server::backend::ObjectId;
+use smithay::reexports::wayland_server::backend::{ClientId, ObjectId};
 use smithay::reexports::wayland_server::protocol::{
     wl_data_device, wl_data_device_manager, wl_data_offer, wl_data_source, wl_seat,
 };
@@ -114,14 +114,31 @@ pub(crate) enum SourceHandle {
     ExtControl(ExtDataControlSourceV1),
 }
 
+macro_rules! source_call {
+    ($self:expr, |$h:ident| $body:expr) => {
+        match $self {
+            Self::Data($h) => $body,
+            Self::Primary($h) => $body,
+            Self::WlrControl($h) => $body,
+            Self::ExtControl($h) => $body,
+        }
+    };
+}
+
+macro_rules! device_call {
+    ($self:expr, |$d:ident| $body:expr) => {
+        match $self {
+            Self::Data($d) => $body,
+            Self::Primary($d) => $body,
+            Self::WlrControl($d) => $body,
+            Self::ExtControl($d) => $body,
+        }
+    };
+}
+
 impl SourceHandle {
     fn is_alive(&self) -> bool {
-        match self {
-            Self::Data(source) => source.is_alive(),
-            Self::Primary(source) => source.is_alive(),
-            Self::WlrControl(source) => source.is_alive(),
-            Self::ExtControl(source) => source.is_alive(),
-        }
+        source_call!(self, |source| source.is_alive())
     }
 
     fn is_control(&self) -> bool {
@@ -129,21 +146,11 @@ impl SourceHandle {
     }
 
     fn cancel(&self) {
-        match self {
-            Self::Data(source) => source.cancelled(),
-            Self::Primary(source) => source.cancelled(),
-            Self::WlrControl(source) => source.cancelled(),
-            Self::ExtControl(source) => source.cancelled(),
-        }
+        source_call!(self, |source| source.cancelled())
     }
 
     fn send(&self, mime_type: String, fd: OwnedFd) {
-        match self {
-            Self::Data(source) => source.send(mime_type, fd.as_fd()),
-            Self::Primary(source) => source.send(mime_type, fd.as_fd()),
-            Self::WlrControl(source) => source.send(mime_type, fd.as_fd()),
-            Self::ExtControl(source) => source.send(mime_type, fd.as_fd()),
-        }
+        source_call!(self, |source| source.send(mime_type, fd.as_fd()))
     }
 }
 
@@ -188,30 +195,15 @@ enum DeviceRef {
 
 impl DeviceRef {
     fn is_alive(&self) -> bool {
-        match self {
-            Self::Data(device) => device.is_alive(),
-            Self::Primary(device) => device.is_alive(),
-            Self::WlrControl(device) => device.is_alive(),
-            Self::ExtControl(device) => device.is_alive(),
-        }
+        device_call!(self, |device| device.is_alive())
     }
 
     fn client(&self) -> Option<Client> {
-        match self {
-            Self::Data(device) => device.client(),
-            Self::Primary(device) => device.client(),
-            Self::WlrControl(device) => device.client(),
-            Self::ExtControl(device) => device.client(),
-        }
+        device_call!(self, |device| device.client())
     }
 
     fn id(&self) -> ObjectId {
-        match self {
-            Self::Data(device) => device.id(),
-            Self::Primary(device) => device.id(),
-            Self::WlrControl(device) => device.id(),
-            Self::ExtControl(device) => device.id(),
-        }
+        device_call!(self, |device| device.id())
     }
 
     fn is_control(&self) -> bool {
@@ -230,12 +222,7 @@ impl DeviceRef {
     }
 
     fn emits_version(&self) -> u32 {
-        match self {
-            Self::Data(device) => device.version(),
-            Self::Primary(device) => device.version(),
-            Self::WlrControl(device) => device.version(),
-            Self::ExtControl(device) => device.version(),
-        }
+        device_call!(self, |device| device.version())
     }
 
     fn is_focus_kind(&self, kind: SelectionKind) -> bool {
@@ -315,16 +302,6 @@ pub struct ControlDeviceData {
 
 pub struct ControlSourceData {
     authorized: bool,
-}
-
-macro_rules! debug_data {
-    ($($ty:ty => $name:expr),* $(,)?) => {
-        $(impl std::fmt::Debug for $ty {
-            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                f.write_str($name)
-            }
-        })*
-    };
 }
 
 debug_data!(
@@ -508,117 +485,45 @@ impl SessionState {
             return false;
         };
         let version = device.emits_version();
+        macro_rules! open_offer {
+            ($offer:ty, $target:expr, $set:ident) => {{
+                let Ok(offer) = client.create_resource::<$offer, OfferData, SessionState>(
+                    &self.display_handle,
+                    version,
+                    OfferData { connection },
+                ) else {
+                    return false;
+                };
+                let id = offer.id();
+                $target.data_offer(&offer);
+                for mime_type in mime_types {
+                    offer.offer(mime_type.clone());
+                }
+                $target.$set(Some(&offer));
+                id
+            }};
+        }
         let offer_id = match (device, kind) {
             (DeviceRef::Data(target), SelectionKind::Clipboard) => {
-                let Ok(offer) = client
-                    .create_resource::<wl_data_offer::WlDataOffer, OfferData, SessionState>(
-                        &self.display_handle,
-                        version,
-                        OfferData { connection },
-                    )
-                else {
-                    return false;
-                };
-                let id = offer.id();
-                target.data_offer(&offer);
-                for mime_type in mime_types {
-                    offer.offer(mime_type.clone());
-                }
-                target.selection(Some(&offer));
-                id
+                open_offer!(wl_data_offer::WlDataOffer, target, selection)
             }
             (DeviceRef::Primary(target), SelectionKind::Primary) => {
-                let Ok(offer) = client
-                    .create_resource::<ZwpPrimarySelectionOfferV1, OfferData, SessionState>(
-                        &self.display_handle,
-                        version,
-                        OfferData { connection },
-                    )
-                else {
-                    return false;
-                };
-                let id = offer.id();
-                target.data_offer(&offer);
-                for mime_type in mime_types {
-                    offer.offer(mime_type.clone());
-                }
-                target.selection(Some(&offer));
-                id
+                open_offer!(ZwpPrimarySelectionOfferV1, target, selection)
             }
             (DeviceRef::WlrControl(target), SelectionKind::Clipboard) => {
-                let Ok(offer) = client
-                    .create_resource::<ZwlrDataControlOfferV1, OfferData, SessionState>(
-                        &self.display_handle,
-                        version,
-                        OfferData { connection },
-                    )
-                else {
-                    return false;
-                };
-                let id = offer.id();
-                target.data_offer(&offer);
-                for mime_type in mime_types {
-                    offer.offer(mime_type.clone());
-                }
-                target.selection(Some(&offer));
-                id
+                open_offer!(ZwlrDataControlOfferV1, target, selection)
             }
             (DeviceRef::WlrControl(target), SelectionKind::Primary) => {
                 if version < 2 {
                     return false;
                 }
-                let Ok(offer) = client
-                    .create_resource::<ZwlrDataControlOfferV1, OfferData, SessionState>(
-                        &self.display_handle,
-                        version,
-                        OfferData { connection },
-                    )
-                else {
-                    return false;
-                };
-                let id = offer.id();
-                target.data_offer(&offer);
-                for mime_type in mime_types {
-                    offer.offer(mime_type.clone());
-                }
-                target.primary_selection(Some(&offer));
-                id
+                open_offer!(ZwlrDataControlOfferV1, target, primary_selection)
             }
             (DeviceRef::ExtControl(target), SelectionKind::Clipboard) => {
-                let Ok(offer) = client
-                    .create_resource::<ExtDataControlOfferV1, OfferData, SessionState>(
-                        &self.display_handle,
-                        version,
-                        OfferData { connection },
-                    )
-                else {
-                    return false;
-                };
-                let id = offer.id();
-                target.data_offer(&offer);
-                for mime_type in mime_types {
-                    offer.offer(mime_type.clone());
-                }
-                target.selection(Some(&offer));
-                id
+                open_offer!(ExtDataControlOfferV1, target, selection)
             }
             (DeviceRef::ExtControl(target), SelectionKind::Primary) => {
-                let Ok(offer) = client
-                    .create_resource::<ExtDataControlOfferV1, OfferData, SessionState>(
-                        &self.display_handle,
-                        version,
-                        OfferData { connection },
-                    )
-                else {
-                    return false;
-                };
-                let id = offer.id();
-                target.data_offer(&offer);
-                for mime_type in mime_types {
-                    offer.offer(mime_type.clone());
-                }
-                target.primary_selection(Some(&offer));
-                id
+                open_offer!(ExtDataControlOfferV1, target, primary_selection)
             }
             _ => return false,
         };
@@ -657,30 +562,24 @@ impl SessionState {
                 continue;
             }
             let token = self.selection_seat_token(connection, &seat_id);
-            let focus_eligible = if device.is_control() {
-                true
-            } else {
-                token.is_some()
-                    && self.input.keyboard_focus().map(|focus| focus.connection) == Some(connection)
-            };
-            let new_focused = if device.is_control() {
-                true
-            } else {
-                focus_eligible
-            };
+            let control = device.is_control();
+            let new_focused = control
+                || (token.is_some()
+                    && self.input.keyboard_focus().map(|focus| focus.connection)
+                        == Some(connection));
             let enter = new_focused && !prev_focused;
             let leave = prev_focused && !new_focused;
             for kind in [SelectionKind::Clipboard, SelectionKind::Primary] {
                 if !device.supports(kind) {
                     continue;
                 }
-                let desired = if device.is_control() {
+                let desired = if control {
                     if token.is_some() {
                         self.selection_desired_any(kind)
                     } else {
                         None
                     }
-                } else if focus_eligible {
+                } else if new_focused {
                     self.selection_desired(kind, connection, token)
                 } else {
                     None
@@ -1077,15 +976,6 @@ impl SessionState {
         self.refresh_selection_offers();
     }
 
-    fn selection_track_control_device(
-        &mut self,
-        device: DeviceRef,
-        connection: ConnectionId,
-        seat_id: &ObjectId,
-    ) {
-        self.selection_push_device(device, connection, seat_id, true);
-    }
-
     fn selection_device_offer_target(&mut self, offer_id: &ObjectId, mime_type: Option<&str>) {
         let Some(offer) = self.selection.offers.get(offer_id) else {
             return;
@@ -1159,95 +1049,354 @@ impl SessionState {
     }
 }
 
+macro_rules! plain_selection_manager_dispatch {
+    ($manager:ty, $data:ty, $module:ident, $create:ident, $get_device:ident, $kind:ident,
+     $source_data:ident, $source_handle:ident, $device_data:ident, $device_ref:ident) => {
+        impl Dispatch<$manager, $data, SessionState> for SessionState {
+            fn request(
+                state: &mut SessionState,
+                _client: &Client,
+                _manager: &$manager,
+                request: $module::Request,
+                data: &$data,
+                _dh: &DisplayHandle,
+                data_init: &mut DataInit<'_, SessionState>,
+            ) {
+                match request {
+                    $module::Request::$create { id } => {
+                        let source = data_init.init(id, $source_data);
+                        state.selection_create_source(
+                            SelectionKind::$kind,
+                            source.id(),
+                            SourceHandle::$source_handle(source),
+                            data.connection,
+                        );
+                    }
+                    $module::Request::$get_device { id, seat } => {
+                        let device = data_init.init(
+                            id,
+                            $device_data {
+                                connection: data.connection,
+                                seat: seat.clone(),
+                            },
+                        );
+                        state.selection_push_device(
+                            DeviceRef::$device_ref(device),
+                            data.connection,
+                            &seat.id(),
+                            false,
+                        );
+                    }
+                    _ => {}
+                }
+            }
+        }
+    };
+}
+
+macro_rules! control_selection_manager_dispatch {
+    ($manager:ty, $data:ty, $module:ident, $source_handle:ident, $device_ref:ident) => {
+        impl Dispatch<$manager, $data, SessionState> for SessionState {
+            fn request(
+                state: &mut SessionState,
+                _client: &Client,
+                _manager: &$manager,
+                request: $module::Request,
+                data: &$data,
+                _dh: &DisplayHandle,
+                data_init: &mut DataInit<'_, SessionState>,
+            ) {
+                match request {
+                    $module::Request::CreateDataSource { id } => {
+                        let source = data_init.init(
+                            id,
+                            ControlSourceData {
+                                authorized: data.authorized,
+                            },
+                        );
+                        if data.authorized {
+                            state.selection_create_source(
+                                SelectionKind::Clipboard,
+                                source.id(),
+                                SourceHandle::$source_handle(source),
+                                data.connection,
+                            );
+                        }
+                    }
+                    $module::Request::GetDataDevice { id, seat } => {
+                        let device = data_init.init(
+                            id,
+                            ControlDeviceData {
+                                connection: data.connection,
+                                authorized: data.authorized,
+                            },
+                        );
+                        if data.authorized {
+                            state.selection_push_device(
+                                DeviceRef::$device_ref(device),
+                                data.connection,
+                                &seat.id(),
+                                true,
+                            );
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    };
+}
+
+macro_rules! plain_selection_device_dispatch {
+    ($device:ty, $data:ty, $module:ident, $kind:ident, $remove:ident) => {
+        impl Dispatch<$device, $data, SessionState> for SessionState {
+            fn request(
+                state: &mut SessionState,
+                _client: &Client,
+                device: &$device,
+                request: $module::Request,
+                data: &$data,
+                _dh: &DisplayHandle,
+                _data_init: &mut DataInit<'_, SessionState>,
+            ) {
+                match request {
+                    $module::Request::SetSelection { source, serial } => {
+                        state.selection_set_owner(
+                            SelectionKind::$kind,
+                            &device.id(),
+                            data.connection,
+                            &data.seat.id(),
+                            source.as_ref().map(|source| source.id()),
+                            serial,
+                        );
+                    }
+                    $module::Request::$remove => {
+                        state.selection_remove_device(&device.id());
+                    }
+                    _ => {}
+                }
+            }
+
+            fn destroyed(
+                state: &mut SessionState,
+                _client_id: ClientId,
+                resource: &$device,
+                _data: &$data,
+            ) {
+                state.selection_remove_device(&resource.id());
+            }
+        }
+    };
+}
+
+macro_rules! control_selection_device_dispatch {
+    ($device:ty, $module:ident, $require_v2:literal) => {
+        impl Dispatch<$device, ControlDeviceData, SessionState> for SessionState {
+            fn request(
+                state: &mut SessionState,
+                _client: &Client,
+                device: &$device,
+                request: $module::Request,
+                data: &ControlDeviceData,
+                _dh: &DisplayHandle,
+                _data_init: &mut DataInit<'_, SessionState>,
+            ) {
+                match request {
+                    $module::Request::SetSelection { source, .. } => {
+                        if data.authorized {
+                            state.selection_set_owner_control(
+                                SelectionKind::Clipboard,
+                                &device.id(),
+                                data.connection,
+                                source.as_ref().map(|source| source.id()),
+                            );
+                        }
+                    }
+                    $module::Request::SetPrimarySelection { source, .. } => {
+                        if data.authorized && (!$require_v2 || device.version() >= 2) {
+                            state.selection_set_owner_control(
+                                SelectionKind::Primary,
+                                &device.id(),
+                                data.connection,
+                                source.as_ref().map(|source| source.id()),
+                            );
+                        }
+                    }
+                    $module::Request::Destroy => {
+                        state.selection_remove_device(&device.id());
+                    }
+                    _ => {}
+                }
+            }
+
+            fn destroyed(
+                state: &mut SessionState,
+                _client_id: ClientId,
+                resource: &$device,
+                _data: &ControlDeviceData,
+            ) {
+                state.selection_remove_device(&resource.id());
+            }
+        }
+    };
+}
+
+macro_rules! selection_source_dispatch {
+    ($source:ty, $data:ty, $module:ident) => {
+        impl Dispatch<$source, $data, SessionState> for SessionState {
+            fn request(
+                state: &mut SessionState,
+                _client: &Client,
+                source: &$source,
+                request: $module::Request,
+                _data: &$data,
+                _dh: &DisplayHandle,
+                _data_init: &mut DataInit<'_, SessionState>,
+            ) {
+                match request {
+                    $module::Request::Offer { mime_type } => {
+                        state.selection_source_offer(&source.id(), &mime_type);
+                    }
+                    $module::Request::Destroy => {
+                        state.selection_remove_source(&source.id(), false, true);
+                    }
+                    _ => {}
+                }
+            }
+
+            fn destroyed(
+                state: &mut SessionState,
+                _client_id: ClientId,
+                resource: &$source,
+                _data: &$data,
+            ) {
+                state.selection_remove_source(&resource.id(), false, true);
+            }
+        }
+    };
+}
+
+macro_rules! control_selection_source_dispatch {
+    ($source:ty, $module:ident) => {
+        impl Dispatch<$source, ControlSourceData, SessionState> for SessionState {
+            fn request(
+                state: &mut SessionState,
+                _client: &Client,
+                source: &$source,
+                request: $module::Request,
+                data: &ControlSourceData,
+                _dh: &DisplayHandle,
+                _data_init: &mut DataInit<'_, SessionState>,
+            ) {
+                match request {
+                    $module::Request::Offer { mime_type } => {
+                        if data.authorized {
+                            state.selection_source_offer(&source.id(), &mime_type);
+                        }
+                    }
+                    $module::Request::Destroy => {
+                        state.selection_remove_source(&source.id(), false, true);
+                    }
+                    _ => {}
+                }
+            }
+
+            fn destroyed(
+                state: &mut SessionState,
+                _client_id: ClientId,
+                resource: &$source,
+                _data: &ControlSourceData,
+            ) {
+                state.selection_remove_source(&resource.id(), false, true);
+            }
+        }
+    };
+}
+
+macro_rules! selection_offer_dispatch {
+    ($offer:ty, $module:ident) => {
+        impl Dispatch<$offer, OfferData, SessionState> for SessionState {
+            fn request(
+                state: &mut SessionState,
+                _client: &Client,
+                offer: &$offer,
+                request: $module::Request,
+                _data: &OfferData,
+                _dh: &DisplayHandle,
+                _data_init: &mut DataInit<'_, SessionState>,
+            ) {
+                match request {
+                    $module::Request::Receive { mime_type, fd } => {
+                        state.selection_offer_receive(&offer.id(), &mime_type, fd);
+                    }
+                    $module::Request::Destroy => {
+                        state.selection_remove_offer(&offer.id());
+                    }
+                    _ => {}
+                }
+            }
+
+            fn destroyed(
+                state: &mut SessionState,
+                _client_id: ClientId,
+                resource: &$offer,
+                data: &OfferData,
+            ) {
+                state.selection_offer_destroyed(&resource.id(), data.connection);
+                state.refresh_selection_offers();
+            }
+        }
+    };
+}
+
+macro_rules! data_control_global_dispatch {
+    ($manager:ty) => {
+        /// Per-client protocol visibility (wayland-server `can_view`): privileged
+        /// data-control globals are advertised only to clients whose accept-time peer
+        /// credentials match the configured executable allowlist. Bind-time
+        /// authorization remains as defense in depth.
+        impl GlobalDispatch<$manager, (), SessionState> for SessionState {
+            fn can_view(client: Client, _global_data: &()) -> bool {
+                data_control_can_view(client)
+            }
+
+            fn bind(
+                state: &mut SessionState,
+                dh: &DisplayHandle,
+                client: &Client,
+                resource: New<$manager>,
+                _global_data: &(),
+                data_init: &mut DataInit<'_, SessionState>,
+            ) {
+                data_init.init(resource, control_manager_data(state, client, dh));
+            }
+        }
+    };
+}
+
 connection_global_dispatch!(
     wl_data_device_manager::WlDataDeviceManager,
     DataDeviceManagerData
 );
-
-impl Dispatch<wl_data_device_manager::WlDataDeviceManager, DataDeviceManagerData, SessionState>
-    for SessionState
-{
-    fn request(
-        state: &mut SessionState,
-        _client: &Client,
-        _manager: &wl_data_device_manager::WlDataDeviceManager,
-        request: wl_data_device_manager::Request,
-        data: &DataDeviceManagerData,
-        _dh: &DisplayHandle,
-        data_init: &mut DataInit<'_, SessionState>,
-    ) {
-        match request {
-            wl_data_device_manager::Request::CreateDataSource { id } => {
-                let source = data_init.init(id, DataSourceData);
-                state.selection_create_source(
-                    SelectionKind::Clipboard,
-                    source.id(),
-                    SourceHandle::Data(source),
-                    data.connection,
-                );
-            }
-            wl_data_device_manager::Request::GetDataDevice { id, seat } => {
-                let device = data_init.init(
-                    id,
-                    DataDeviceData {
-                        connection: data.connection,
-                        seat: seat.clone(),
-                    },
-                );
-                state.selection_push_device(
-                    DeviceRef::Data(device),
-                    data.connection,
-                    &seat.id(),
-                    false,
-                );
-            }
-            _ => {}
-        }
-    }
-}
-
-impl Dispatch<wl_data_device::WlDataDevice, DataDeviceData, SessionState> for SessionState {
-    fn request(
-        state: &mut SessionState,
-        _client: &Client,
-        device: &wl_data_device::WlDataDevice,
-        request: wl_data_device::Request,
-        data: &DataDeviceData,
-        _dh: &DisplayHandle,
-        _data_init: &mut DataInit<'_, SessionState>,
-    ) {
-        match request {
-            wl_data_device::Request::SetSelection { source, serial } => {
-                let source_id = source.as_ref().map(|source| source.id());
-                state.selection_set_owner(
-                    SelectionKind::Clipboard,
-                    &device.id(),
-                    data.connection,
-                    &data.seat.id(),
-                    source_id,
-                    serial,
-                );
-            }
-            wl_data_device::Request::StartDrag { .. } => {
-                // Drag-and-drop is deliberately not implemented; reject the
-                // request cleanly without terminating the client.
-            }
-            wl_data_device::Request::Release => {
-                state.selection_remove_device(&device.id());
-            }
-            _ => {}
-        }
-    }
-
-    fn destroyed(
-        state: &mut SessionState,
-        _client_id: smithay::reexports::wayland_server::backend::ClientId,
-        resource: &wl_data_device::WlDataDevice,
-        _data: &DataDeviceData,
-    ) {
-        state.selection_remove_device(&resource.id());
-    }
-}
+plain_selection_manager_dispatch!(
+    wl_data_device_manager::WlDataDeviceManager,
+    DataDeviceManagerData,
+    wl_data_device_manager,
+    CreateDataSource,
+    GetDataDevice,
+    Clipboard,
+    DataSourceData,
+    Data,
+    DataDeviceData,
+    Data
+);
+plain_selection_device_dispatch!(
+    wl_data_device::WlDataDevice,
+    DataDeviceData,
+    wl_data_device,
+    Clipboard,
+    Release
+);
 
 impl Dispatch<wl_data_source::WlDataSource, DataSourceData, SessionState> for SessionState {
     fn request(
@@ -1280,7 +1429,7 @@ impl Dispatch<wl_data_source::WlDataSource, DataSourceData, SessionState> for Se
 
     fn destroyed(
         state: &mut SessionState,
-        _client_id: smithay::reexports::wayland_server::backend::ClientId,
+        _client_id: ClientId,
         resource: &wl_data_source::WlDataSource,
         _data: &DataSourceData,
     ) {
@@ -1314,7 +1463,7 @@ impl Dispatch<wl_data_offer::WlDataOffer, OfferData, SessionState> for SessionSt
 
     fn destroyed(
         state: &mut SessionState,
-        _client_id: smithay::reexports::wayland_server::backend::ClientId,
+        _client_id: ClientId,
         resource: &wl_data_offer::WlDataOffer,
         data: &OfferData,
     ) {
@@ -1324,151 +1473,31 @@ impl Dispatch<wl_data_offer::WlDataOffer, OfferData, SessionState> for SessionSt
 }
 
 connection_global_dispatch!(ZwpPrimarySelectionDeviceManagerV1, PrimaryManagerData);
-
-impl Dispatch<ZwpPrimarySelectionDeviceManagerV1, PrimaryManagerData, SessionState>
-    for SessionState
-{
-    fn request(
-        state: &mut SessionState,
-        _client: &Client,
-        _manager: &ZwpPrimarySelectionDeviceManagerV1,
-        request: zwp_primary_selection_device_manager_v1::Request,
-        data: &PrimaryManagerData,
-        _dh: &DisplayHandle,
-        data_init: &mut DataInit<'_, SessionState>,
-    ) {
-        match request {
-            zwp_primary_selection_device_manager_v1::Request::CreateSource { id } => {
-                let source = data_init.init(id, PrimarySourceData);
-                state.selection_create_source(
-                    SelectionKind::Primary,
-                    source.id(),
-                    SourceHandle::Primary(source),
-                    data.connection,
-                );
-            }
-            zwp_primary_selection_device_manager_v1::Request::GetDevice { id, seat } => {
-                let device = data_init.init(
-                    id,
-                    PrimaryDeviceData {
-                        connection: data.connection,
-                        seat: seat.clone(),
-                    },
-                );
-                state.selection_push_device(
-                    DeviceRef::Primary(device),
-                    data.connection,
-                    &seat.id(),
-                    false,
-                );
-            }
-            zwp_primary_selection_device_manager_v1::Request::Destroy => {}
-            _ => {}
-        }
-    }
-}
-
-impl Dispatch<ZwpPrimarySelectionDeviceV1, PrimaryDeviceData, SessionState> for SessionState {
-    fn request(
-        state: &mut SessionState,
-        _client: &Client,
-        device: &ZwpPrimarySelectionDeviceV1,
-        request: zwp_primary_selection_device_v1::Request,
-        data: &PrimaryDeviceData,
-        _dh: &DisplayHandle,
-        _data_init: &mut DataInit<'_, SessionState>,
-    ) {
-        match request {
-            zwp_primary_selection_device_v1::Request::SetSelection { source, serial } => {
-                let source_id = source.as_ref().map(|source| source.id());
-                state.selection_set_owner(
-                    SelectionKind::Primary,
-                    &device.id(),
-                    data.connection,
-                    &data.seat.id(),
-                    source_id,
-                    serial,
-                );
-            }
-            zwp_primary_selection_device_v1::Request::Destroy => {
-                state.selection_remove_device(&device.id());
-            }
-            _ => {}
-        }
-    }
-
-    fn destroyed(
-        state: &mut SessionState,
-        _client_id: smithay::reexports::wayland_server::backend::ClientId,
-        resource: &ZwpPrimarySelectionDeviceV1,
-        _data: &PrimaryDeviceData,
-    ) {
-        state.selection_remove_device(&resource.id());
-    }
-}
-
-impl Dispatch<ZwpPrimarySelectionSourceV1, PrimarySourceData, SessionState> for SessionState {
-    fn request(
-        state: &mut SessionState,
-        _client: &Client,
-        source: &ZwpPrimarySelectionSourceV1,
-        request: zwp_primary_selection_source_v1::Request,
-        _data: &PrimarySourceData,
-        _dh: &DisplayHandle,
-        _data_init: &mut DataInit<'_, SessionState>,
-    ) {
-        match request {
-            zwp_primary_selection_source_v1::Request::Offer { mime_type } => {
-                state.selection_source_offer(&source.id(), &mime_type);
-            }
-            zwp_primary_selection_source_v1::Request::Destroy => {
-                state.selection_remove_source(&source.id(), false, true);
-            }
-            _ => {}
-        }
-    }
-
-    fn destroyed(
-        state: &mut SessionState,
-        _client_id: smithay::reexports::wayland_server::backend::ClientId,
-        resource: &ZwpPrimarySelectionSourceV1,
-        _data: &PrimarySourceData,
-    ) {
-        state.selection_remove_source(&resource.id(), false, true);
-    }
-}
-
-impl Dispatch<ZwpPrimarySelectionOfferV1, OfferData, SessionState> for SessionState {
-    fn request(
-        state: &mut SessionState,
-        _client: &Client,
-        offer: &ZwpPrimarySelectionOfferV1,
-        request: zwp_primary_selection_offer_v1::Request,
-        _data: &OfferData,
-        _dh: &DisplayHandle,
-        _data_init: &mut DataInit<'_, SessionState>,
-    ) {
-        match request {
-            zwp_primary_selection_offer_v1::Request::Receive { mime_type, fd } => {
-                state.selection_offer_receive(&offer.id(), &mime_type, fd);
-            }
-            zwp_primary_selection_offer_v1::Request::Destroy => {
-                state.selection_remove_offer(&offer.id());
-            }
-            _ => {}
-        }
-    }
-
-    fn destroyed(
-        state: &mut SessionState,
-        _client_id: smithay::reexports::wayland_server::backend::ClientId,
-        resource: &ZwpPrimarySelectionOfferV1,
-        data: &OfferData,
-    ) {
-        state.selection_offer_destroyed(&resource.id(), data.connection);
-        state.refresh_selection_offers();
-    }
-}
+plain_selection_manager_dispatch!(
+    ZwpPrimarySelectionDeviceManagerV1,
+    PrimaryManagerData,
+    zwp_primary_selection_device_manager_v1,
+    CreateSource,
+    GetDevice,
+    Primary,
+    PrimarySourceData,
+    Primary,
+    PrimaryDeviceData,
+    Primary
+);
+plain_selection_device_dispatch!(
+    ZwpPrimarySelectionDeviceV1,
+    PrimaryDeviceData,
+    zwp_primary_selection_device_v1,
+    Primary,
+    Destroy
+);
+selection_source_dispatch!(
+    ZwpPrimarySelectionSourceV1,
+    PrimarySourceData,
+    zwp_primary_selection_source_v1
+);
+selection_offer_dispatch!(ZwpPrimarySelectionOfferV1, zwp_primary_selection_offer_v1);
 
 fn data_control_authorized(state: &SessionState, client: &Client, dh: &DisplayHandle) -> bool {
     !state.config.trusted_data_control.is_empty()
@@ -1498,364 +1527,26 @@ fn control_manager_data(
     }
 }
 
-/// Per-client protocol visibility (wayland-server `can_view`): privileged
-/// data-control globals are advertised only to clients whose accept-time peer
-/// credentials match the configured executable allowlist. Bind-time
-/// authorization above remains as defense in depth.
-impl GlobalDispatch<ZwlrDataControlManagerV1, (), SessionState> for SessionState {
-    fn can_view(client: Client, _global_data: &()) -> bool {
-        data_control_can_view(client)
-    }
+data_control_global_dispatch!(ZwlrDataControlManagerV1);
+control_selection_manager_dispatch!(
+    ZwlrDataControlManagerV1,
+    ControlManagerData,
+    zwlr_data_control_manager_v1,
+    WlrControl,
+    WlrControl
+);
+control_selection_device_dispatch!(ZwlrDataControlDeviceV1, zwlr_data_control_device_v1, true);
+control_selection_source_dispatch!(ZwlrDataControlSourceV1, zwlr_data_control_source_v1);
+selection_offer_dispatch!(ZwlrDataControlOfferV1, zwlr_data_control_offer_v1);
 
-    fn bind(
-        state: &mut SessionState,
-        dh: &DisplayHandle,
-        client: &Client,
-        resource: New<ZwlrDataControlManagerV1>,
-        _global_data: &(),
-        data_init: &mut DataInit<'_, SessionState>,
-    ) {
-        data_init.init(resource, control_manager_data(state, client, dh));
-    }
-}
-
-impl Dispatch<ZwlrDataControlManagerV1, ControlManagerData, SessionState> for SessionState {
-    fn request(
-        state: &mut SessionState,
-        _client: &Client,
-        _manager: &ZwlrDataControlManagerV1,
-        request: zwlr_data_control_manager_v1::Request,
-        data: &ControlManagerData,
-        _dh: &DisplayHandle,
-        data_init: &mut DataInit<'_, SessionState>,
-    ) {
-        match request {
-            zwlr_data_control_manager_v1::Request::CreateDataSource { id } => {
-                let source = data_init.init(
-                    id,
-                    ControlSourceData {
-                        authorized: data.authorized,
-                    },
-                );
-                if data.authorized {
-                    state.selection_create_source(
-                        SelectionKind::Clipboard,
-                        source.id(),
-                        SourceHandle::WlrControl(source),
-                        data.connection,
-                    );
-                }
-            }
-            zwlr_data_control_manager_v1::Request::GetDataDevice { id, seat } => {
-                let device = data_init.init(
-                    id,
-                    ControlDeviceData {
-                        connection: data.connection,
-                        authorized: data.authorized,
-                    },
-                );
-                if data.authorized {
-                    state.selection_track_control_device(
-                        DeviceRef::WlrControl(device),
-                        data.connection,
-                        &seat.id(),
-                    );
-                }
-            }
-            zwlr_data_control_manager_v1::Request::Destroy => {}
-            _ => {}
-        }
-    }
-}
-
-impl Dispatch<ZwlrDataControlDeviceV1, ControlDeviceData, SessionState> for SessionState {
-    fn request(
-        state: &mut SessionState,
-        _client: &Client,
-        device: &ZwlrDataControlDeviceV1,
-        request: zwlr_data_control_device_v1::Request,
-        data: &ControlDeviceData,
-        _dh: &DisplayHandle,
-        _data_init: &mut DataInit<'_, SessionState>,
-    ) {
-        match request {
-            zwlr_data_control_device_v1::Request::SetSelection { source, .. } => {
-                if data.authorized {
-                    state.selection_set_owner_control(
-                        SelectionKind::Clipboard,
-                        &device.id(),
-                        data.connection,
-                        source.as_ref().map(|source| source.id()),
-                    );
-                }
-            }
-            zwlr_data_control_device_v1::Request::SetPrimarySelection { source, .. } => {
-                if data.authorized && device.version() >= 2 {
-                    state.selection_set_owner_control(
-                        SelectionKind::Primary,
-                        &device.id(),
-                        data.connection,
-                        source.as_ref().map(|source| source.id()),
-                    );
-                }
-            }
-            zwlr_data_control_device_v1::Request::Destroy => {
-                state.selection_remove_device(&device.id());
-            }
-            _ => {}
-        }
-    }
-
-    fn destroyed(
-        state: &mut SessionState,
-        _client_id: smithay::reexports::wayland_server::backend::ClientId,
-        resource: &ZwlrDataControlDeviceV1,
-        _data: &ControlDeviceData,
-    ) {
-        state.selection_remove_device(&resource.id());
-    }
-}
-
-impl Dispatch<ZwlrDataControlSourceV1, ControlSourceData, SessionState> for SessionState {
-    fn request(
-        state: &mut SessionState,
-        _client: &Client,
-        source: &ZwlrDataControlSourceV1,
-        request: zwlr_data_control_source_v1::Request,
-        data: &ControlSourceData,
-        _dh: &DisplayHandle,
-        _data_init: &mut DataInit<'_, SessionState>,
-    ) {
-        match request {
-            zwlr_data_control_source_v1::Request::Offer { mime_type } => {
-                if data.authorized {
-                    state.selection_source_offer(&source.id(), &mime_type);
-                }
-            }
-            zwlr_data_control_source_v1::Request::Destroy => {
-                state.selection_remove_source(&source.id(), false, true);
-            }
-            _ => {}
-        }
-    }
-
-    fn destroyed(
-        state: &mut SessionState,
-        _client_id: smithay::reexports::wayland_server::backend::ClientId,
-        resource: &ZwlrDataControlSourceV1,
-        _data: &ControlSourceData,
-    ) {
-        state.selection_remove_source(&resource.id(), false, true);
-    }
-}
-
-impl Dispatch<ZwlrDataControlOfferV1, OfferData, SessionState> for SessionState {
-    fn request(
-        state: &mut SessionState,
-        _client: &Client,
-        offer: &ZwlrDataControlOfferV1,
-        request: zwlr_data_control_offer_v1::Request,
-        _data: &OfferData,
-        _dh: &DisplayHandle,
-        _data_init: &mut DataInit<'_, SessionState>,
-    ) {
-        match request {
-            zwlr_data_control_offer_v1::Request::Receive { mime_type, fd } => {
-                state.selection_offer_receive(&offer.id(), &mime_type, fd);
-            }
-            zwlr_data_control_offer_v1::Request::Destroy => {
-                state.selection_remove_offer(&offer.id());
-            }
-            _ => {}
-        }
-    }
-
-    fn destroyed(
-        state: &mut SessionState,
-        _client_id: smithay::reexports::wayland_server::backend::ClientId,
-        resource: &ZwlrDataControlOfferV1,
-        data: &OfferData,
-    ) {
-        state.selection_offer_destroyed(&resource.id(), data.connection);
-        state.refresh_selection_offers();
-    }
-}
-
-impl GlobalDispatch<ExtDataControlManagerV1, (), SessionState> for SessionState {
-    fn can_view(client: Client, _global_data: &()) -> bool {
-        data_control_can_view(client)
-    }
-
-    fn bind(
-        state: &mut SessionState,
-        dh: &DisplayHandle,
-        client: &Client,
-        resource: New<ExtDataControlManagerV1>,
-        _global_data: &(),
-        data_init: &mut DataInit<'_, SessionState>,
-    ) {
-        data_init.init(resource, control_manager_data(state, client, dh));
-    }
-}
-
-impl Dispatch<ExtDataControlManagerV1, ControlManagerData, SessionState> for SessionState {
-    fn request(
-        state: &mut SessionState,
-        _client: &Client,
-        _manager: &ExtDataControlManagerV1,
-        request: ext_data_control_manager_v1::Request,
-        data: &ControlManagerData,
-        _dh: &DisplayHandle,
-        data_init: &mut DataInit<'_, SessionState>,
-    ) {
-        match request {
-            ext_data_control_manager_v1::Request::CreateDataSource { id } => {
-                let source = data_init.init(
-                    id,
-                    ControlSourceData {
-                        authorized: data.authorized,
-                    },
-                );
-                if data.authorized {
-                    state.selection_create_source(
-                        SelectionKind::Clipboard,
-                        source.id(),
-                        SourceHandle::ExtControl(source),
-                        data.connection,
-                    );
-                }
-            }
-            ext_data_control_manager_v1::Request::GetDataDevice { id, seat } => {
-                let device = data_init.init(
-                    id,
-                    ControlDeviceData {
-                        connection: data.connection,
-                        authorized: data.authorized,
-                    },
-                );
-                if data.authorized {
-                    state.selection_track_control_device(
-                        DeviceRef::ExtControl(device),
-                        data.connection,
-                        &seat.id(),
-                    );
-                }
-            }
-            ext_data_control_manager_v1::Request::Destroy => {}
-            _ => {}
-        }
-    }
-}
-
-impl Dispatch<ExtDataControlDeviceV1, ControlDeviceData, SessionState> for SessionState {
-    fn request(
-        state: &mut SessionState,
-        _client: &Client,
-        device: &ExtDataControlDeviceV1,
-        request: ext_data_control_device_v1::Request,
-        data: &ControlDeviceData,
-        _dh: &DisplayHandle,
-        _data_init: &mut DataInit<'_, SessionState>,
-    ) {
-        match request {
-            ext_data_control_device_v1::Request::SetSelection { source } => {
-                if data.authorized {
-                    state.selection_set_owner_control(
-                        SelectionKind::Clipboard,
-                        &device.id(),
-                        data.connection,
-                        source.as_ref().map(|source| source.id()),
-                    );
-                }
-            }
-            ext_data_control_device_v1::Request::SetPrimarySelection { source } => {
-                if data.authorized {
-                    state.selection_set_owner_control(
-                        SelectionKind::Primary,
-                        &device.id(),
-                        data.connection,
-                        source.as_ref().map(|source| source.id()),
-                    );
-                }
-            }
-            ext_data_control_device_v1::Request::Destroy => {
-                state.selection_remove_device(&device.id());
-            }
-            _ => {}
-        }
-    }
-
-    fn destroyed(
-        state: &mut SessionState,
-        _client_id: smithay::reexports::wayland_server::backend::ClientId,
-        resource: &ExtDataControlDeviceV1,
-        _data: &ControlDeviceData,
-    ) {
-        state.selection_remove_device(&resource.id());
-    }
-}
-
-impl Dispatch<ExtDataControlSourceV1, ControlSourceData, SessionState> for SessionState {
-    fn request(
-        state: &mut SessionState,
-        _client: &Client,
-        source: &ExtDataControlSourceV1,
-        request: ext_data_control_source_v1::Request,
-        data: &ControlSourceData,
-        _dh: &DisplayHandle,
-        _data_init: &mut DataInit<'_, SessionState>,
-    ) {
-        match request {
-            ext_data_control_source_v1::Request::Offer { mime_type } => {
-                if data.authorized {
-                    state.selection_source_offer(&source.id(), &mime_type);
-                }
-            }
-            ext_data_control_source_v1::Request::Destroy => {
-                state.selection_remove_source(&source.id(), false, true);
-            }
-            _ => {}
-        }
-    }
-
-    fn destroyed(
-        state: &mut SessionState,
-        _client_id: smithay::reexports::wayland_server::backend::ClientId,
-        resource: &ExtDataControlSourceV1,
-        _data: &ControlSourceData,
-    ) {
-        state.selection_remove_source(&resource.id(), false, true);
-    }
-}
-
-impl Dispatch<ExtDataControlOfferV1, OfferData, SessionState> for SessionState {
-    fn request(
-        state: &mut SessionState,
-        _client: &Client,
-        offer: &ExtDataControlOfferV1,
-        request: ext_data_control_offer_v1::Request,
-        _data: &OfferData,
-        _dh: &DisplayHandle,
-        _data_init: &mut DataInit<'_, SessionState>,
-    ) {
-        match request {
-            ext_data_control_offer_v1::Request::Receive { mime_type, fd } => {
-                state.selection_offer_receive(&offer.id(), &mime_type, fd);
-            }
-            ext_data_control_offer_v1::Request::Destroy => {
-                state.selection_remove_offer(&offer.id());
-            }
-            _ => {}
-        }
-    }
-
-    fn destroyed(
-        state: &mut SessionState,
-        _client_id: smithay::reexports::wayland_server::backend::ClientId,
-        resource: &ExtDataControlOfferV1,
-        data: &OfferData,
-    ) {
-        state.selection_offer_destroyed(&resource.id(), data.connection);
-        state.refresh_selection_offers();
-    }
-}
+data_control_global_dispatch!(ExtDataControlManagerV1);
+control_selection_manager_dispatch!(
+    ExtDataControlManagerV1,
+    ControlManagerData,
+    ext_data_control_manager_v1,
+    ExtControl,
+    ExtControl
+);
+control_selection_device_dispatch!(ExtDataControlDeviceV1, ext_data_control_device_v1, false);
+control_selection_source_dispatch!(ExtDataControlSourceV1, ext_data_control_source_v1);
+selection_offer_dispatch!(ExtDataControlOfferV1, ext_data_control_offer_v1);

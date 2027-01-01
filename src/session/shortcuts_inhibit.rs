@@ -55,7 +55,7 @@ use wayland_protocols::wp::keyboard_shortcuts_inhibit::zv1::server::zwp_keyboard
     self, ZwpKeyboardShortcutsInhibitorV1,
 };
 
-use super::{SessionLockPhase, SessionState};
+use super::SessionState;
 use crate::core::{ConnectionId, SurfaceKey};
 
 pub(super) const KEYBOARD_SHORTCUTS_INHIBIT_MANAGER_VERSION: u32 = 1;
@@ -103,34 +103,6 @@ pub(super) fn create_global(dh: &DisplayHandle) {
 }
 
 impl SessionState {
-    fn shortcuts_surface_valid(
-        &self,
-        surface: &WlSurface,
-        client: &Client,
-        connection: ConnectionId,
-    ) -> Option<SurfaceKey> {
-        if !surface.is_alive()
-            || !surface
-                .client()
-                .is_some_and(|owner| owner.id() == client.id())
-        {
-            return None;
-        }
-        let key = self.surface_keys.get(&surface.id()).copied()?;
-        if key.connection != connection || !self.surfaces.contains_key(&key) {
-            return None;
-        }
-        Some(key)
-    }
-
-    fn shortcuts_seat_valid(&self, seat: &WlSeat, connection: ConnectionId) -> bool {
-        seat.is_alive()
-            && self
-                .seat_bindings
-                .iter()
-                .any(|(id, owner, _)| *id == seat.id() && *owner == connection)
-    }
-
     fn shortcuts_inhibitor_matches_focus(
         &self,
         inhibitor_surface: SurfaceKey,
@@ -150,11 +122,7 @@ impl SessionState {
     /// shortcuts must not be consumed by the compositor. Lock state always
     /// takes precedence.
     pub(super) fn shortcuts_inhibited_for_focus(&self) -> bool {
-        if self.shortcuts_inhibit.inhibitors.is_empty()
-            || self.input.lock_active()
-            || self.core.lock_active()
-            || self.lock_phase != SessionLockPhase::Unlocked
-        {
+        if self.shortcuts_inhibit.inhibitors.is_empty() || self.input_or_session_locked() {
             return false;
         }
         let Some(focus) = self.input.keyboard_focus() else {
@@ -212,9 +180,7 @@ impl SessionState {
         for surface in dead {
             self.forget_shortcuts_inhibit_surface(surface);
         }
-        let locked = self.input.lock_active()
-            || self.core.lock_active()
-            || self.lock_phase != SessionLockPhase::Unlocked;
+        let locked = self.input_or_session_locked();
         let focus = if locked {
             None
         } else {
@@ -260,10 +226,10 @@ impl SessionState {
         if !inhibitor.is_alive() {
             return;
         }
-        let Some(surface_key) = self.shortcuts_surface_valid(surface, client, connection) else {
+        let Some(surface_key) = self.client_surface_key(surface, client, connection) else {
             return;
         };
-        if !self.shortcuts_seat_valid(seat, connection) {
+        if !self.seat_valid_for_connection(seat, connection) {
             return;
         }
         if self

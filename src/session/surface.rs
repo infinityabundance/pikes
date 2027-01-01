@@ -11,6 +11,7 @@ use crate::core::input::{
     HierarchyInputSurface, InputRegionOp, InputRegionRect, LayerPopupInputSurface,
     SurfaceInputRegion,
 };
+use crate::core::sort;
 use crate::core::surface::{
     clamp_window_geometry, popup_geometry, PopupGeometry, Positioner, WindowGeometry,
 };
@@ -574,7 +575,7 @@ impl SurfaceHierarchy {
                 _ => None,
             })
             .collect();
-        list.sort_by_key(|(_, order)| std::cmp::Reverse(*order));
+        sort::sort_surface_order_desc(&mut list);
         list.into_iter().map(|(key, _)| key).collect()
     }
 
@@ -590,7 +591,7 @@ impl SurfaceHierarchy {
                 }
             })
             .collect();
-        list.sort_by_key(|(_, order)| *order);
+        sort::sort_surface_order_asc(&mut list);
         list.into_iter().map(|(key, _)| key).collect()
     }
 }
@@ -1433,7 +1434,7 @@ impl SessionState {
                     keys.push(layer.surface);
                 }
             }
-            keys.sort();
+            sort::sort(&mut keys);
             for key in keys {
                 push_root(key, &mut out);
             }
@@ -1642,8 +1643,13 @@ impl SessionState {
             .into_iter()
             .filter(|desc| *desc != key)
             .collect::<Vec<_>>();
-        keys.sort_by_key(|desc| {
-            std::cmp::Reverse(self.hierarchy.nodes.get(desc).map(|n| n.order).unwrap_or(0))
+        sort::sort_by(&mut keys, |left, right| {
+            self.hierarchy
+                .nodes
+                .get(right)
+                .map(|n| n.order)
+                .unwrap_or(0)
+                > self.hierarchy.nodes.get(left).map(|n| n.order).unwrap_or(0)
         });
         keys.push(key);
         for current in &keys {
@@ -1673,7 +1679,7 @@ impl SessionState {
         if popups.is_empty() {
             return Vec::new();
         }
-        popups.sort_by_key(|(_, order)| std::cmp::Reverse(*order));
+        sort::sort_surface_order_desc(&mut popups);
         let keys: Vec<SurfaceKey> = popups.into_iter().map(|(key, _)| key).collect();
         for key in &keys {
             if let Some(popup) = self.popup_state_mut(*key) {
@@ -1717,8 +1723,13 @@ impl SessionState {
     /// retained so the surface can remap with the same protocol identity.
     pub(super) fn dismiss_layer_popups(&mut self, root: SurfaceKey) -> Vec<SurfaceKey> {
         let mut popups = self.hierarchy.popup_descendants(root);
-        popups.sort_by_key(|key| {
-            std::cmp::Reverse(self.hierarchy.nodes.get(key).map(|n| n.order).unwrap_or(0))
+        sort::sort_by(&mut popups, |left, right| {
+            self.hierarchy
+                .nodes
+                .get(right)
+                .map(|n| n.order)
+                .unwrap_or(0)
+                > self.hierarchy.nodes.get(left).map(|n| n.order).unwrap_or(0)
         });
         let mut removed = Vec::new();
         for popup in &popups {
@@ -1909,7 +1920,10 @@ impl SessionState {
             self.set_last_error("hierarchy refresh deferred: pending scene transaction");
             return;
         }
-        let remove_set: BTreeSet<SurfaceKey> = removals.iter().copied().collect();
+        let mut remove_set = BTreeSet::new();
+        for key in removals {
+            remove_set.insert(*key);
+        }
         let visible = self.build_visible_layers_with(
             &self.wm,
             &self.layer_stack,
@@ -2146,7 +2160,7 @@ impl SessionState {
                 matches!(node.role, NodeRole::Popup(_)).then_some((*candidate, node.order))
             })
             .collect();
-        popups.sort_by_key(|(_, order)| std::cmp::Reverse(*order));
+        sort::sort_surface_order_desc(&mut popups);
         for (popup, _) in &popups {
             if let Some(state) = self.popup_state_mut(*popup) {
                 state.grabbing = false;
@@ -2200,7 +2214,7 @@ impl SessionState {
                 ));
             }
         }
-        if self.core.lock_active() || self.lock_phase != SessionLockPhase::Unlocked {
+        if self.session_locked() {
             self.deny_popup_grab(key);
             return Ok(());
         }
@@ -2360,7 +2374,7 @@ impl SessionState {
                 }
             })
             .collect();
-        popups.sort_by_key(|(_, order)| std::cmp::Reverse(*order));
+        sort::sort_surface_order_desc(&mut popups);
         if dismiss_popups {
             for (popup, _) in &popups {
                 self.send_popup_done(*popup);
@@ -2843,14 +2857,14 @@ impl SessionState {
                     .then_some((*key, node.order))
                 })
                 .collect::<Vec<_>>();
-            popup_desc.sort_by_key(|(_, order)| std::cmp::Reverse(*order));
+            sort::sort_surface_order_desc(&mut popup_desc);
             for (popup_key, _) in popup_desc {
                 popup_done_keys.push(popup_key);
                 remove_keys.push(popup_key);
                 candidate.remove_node(popup_key);
             }
         }
-        remove_keys.sort_unstable();
+        sort::sort(&mut remove_keys);
         remove_keys.dedup();
         if root_unmapped {
             let was_toplevel = matches!(root_node.role, NodeRole::Toplevel);
@@ -2914,7 +2928,10 @@ impl SessionState {
             } else {
                 false
             };
-            let remove_set: BTreeSet<SurfaceKey> = remove_keys.iter().copied().collect();
+            let mut remove_set = BTreeSet::new();
+            for key in &remove_keys {
+                remove_set.insert(*key);
+            }
             let visible = self.build_visible_layers_with(
                 &candidate_wm,
                 &self.layer_stack,
@@ -3103,7 +3120,10 @@ impl SessionState {
                 new_toplevel = true;
             }
         }
-        let remove_set: BTreeSet<SurfaceKey> = remove_keys.iter().copied().collect();
+        let mut remove_set = BTreeSet::new();
+        for key in &remove_keys {
+            remove_set.insert(*key);
+        }
         let visible = self.build_visible_layers_with(
             candidate_wm.as_ref().unwrap_or(&self.wm),
             &self.layer_stack,
@@ -3111,7 +3131,10 @@ impl SessionState {
             &commits,
             &remove_set,
         );
-        let visible_set: BTreeSet<SurfaceKey> = visible.iter().map(|layer| layer.surface).collect();
+        let mut visible_set = BTreeSet::new();
+        for layer in &visible {
+            visible_set.insert(layer.surface);
+        }
         let mut callback_pending = false;
         if !commits.is_empty() {
             if let Some(index) = commits

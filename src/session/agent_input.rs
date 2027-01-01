@@ -259,7 +259,7 @@ impl SessionState {
         if expected_session_id != self.authority_session_id {
             return reject(self, ControlErrorCode::StaleSession);
         }
-        if self.core.lock_active() || self.lock_phase != SessionLockPhase::Unlocked {
+        if self.session_locked() {
             return reject(self, ControlErrorCode::Locked);
         }
         if let Some(expected) = expected_layout_generation {

@@ -25,6 +25,7 @@
 
 use std::collections::BTreeMap;
 
+use super::sort;
 use super::{SurfaceKey, MAX_LAYERS, MAX_SURFACE_DIM};
 
 /// Maximum UTF-8 byte length accepted for a layer-surface namespace.
@@ -545,7 +546,7 @@ impl LayerRegistry {
             .values()
             .filter(|s| s.mapped && s.state.layer == layer)
             .collect();
-        entries.sort_by_key(|s| (s.order, s.key));
+        sort::sort_by_key(&mut entries, |s| (s.order, s.key));
         entries.into_iter().map(|s| s.key).collect()
     }
 

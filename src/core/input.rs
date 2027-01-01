@@ -26,6 +26,7 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use super::layer::{KeyboardInteractivity, LayerKind};
+use super::sort;
 use super::{ConnectionId, SurfaceKey, MAX_LAYERS, OUTPUT_HEIGHT, OUTPUT_WIDTH};
 
 /// Half-open output-space rectangle with its surface-local origin, shared with
@@ -118,13 +119,14 @@ impl InputRegionRect {
         if self.width <= 0 || self.height <= 0 {
             return false;
         }
-        let x = i64::from(x);
-        let y = i64::from(y);
-        let x0 = i64::from(self.x);
-        let y0 = i64::from(self.y);
-        let x1 = x0.saturating_add(i64::from(self.width));
-        let y1 = y0.saturating_add(i64::from(self.height));
-        x >= x0 && x < x1 && y >= y0 && y < y1
+        crate::core::surface::rect_contains(
+            self.x,
+            self.y,
+            self.width as u32,
+            self.height as u32,
+            x,
+            y,
+        )
     }
 }
 
@@ -541,7 +543,7 @@ impl InputState {
     /// affects effective focus when lock mode is active.
     pub fn sync_lock_surfaces(&mut self, mut surfaces: Vec<LockInputSurface>) -> InputDelta {
         surfaces.retain(|surface| surface.rect.width != 0 && surface.rect.height != 0);
-        surfaces.sort_by_key(|surface| {
+        sort::sort_by_key(&mut surfaces, |surface| {
             (
                 surface.output,
                 surface.order,
@@ -613,7 +615,7 @@ impl InputState {
             })
     }
 
-    fn surface_rect(&self, surface: SurfaceKey) -> Option<InputRect> {
+    pub(crate) fn surface_rect(&self, surface: SurfaceKey) -> Option<InputRect> {
         if let Some(grab) = self.grab_focus.as_ref() {
             if grab.surface == surface {
                 return Some(grab.rect);
@@ -1016,25 +1018,7 @@ impl InputState {
 
     /// Surface-local pointer coordinates for a focused surface.
     pub fn pointer_local(&self, surface: SurfaceKey) -> Option<(i32, i32)> {
-        let rect = self
-            .grab_focus
-            .as_ref()
-            .filter(|entry| entry.surface == surface)
-            .map(|entry| entry.rect)
-            .or_else(|| {
-                self.hierarchy_surfaces
-                    .iter()
-                    .find(|entry| entry.surface == surface)
-                    .map(|entry| entry.rect)
-            })
-            .or_else(|| self.toplevels.get(&surface).map(|entry| entry.rect))
-            .or_else(|| self.layer_rect(surface))
-            .or_else(|| {
-                self.lock_surfaces
-                    .iter()
-                    .find(|lock| lock.surface == surface)
-                    .map(|lock| lock.rect)
-            })?;
+        let rect = self.surface_rect(surface)?;
         Some(rect.to_surface_local(self.pointer_x, self.pointer_y))
     }
 
@@ -1668,7 +1652,7 @@ impl InputState {
         mut popups: Vec<LayerPopupInputSurface>,
     ) -> InputDelta {
         layers.retain(|layer| layer.rect.width != 0 && layer.rect.height != 0);
-        layers.sort_by_key(|layer| {
+        sort::sort_by_key(&mut layers, |layer| {
             (
                 layer.layer.as_u32(),
                 layer.order,
@@ -1677,7 +1661,7 @@ impl InputState {
             )
         });
         popups.retain(|popup| popup.rect.width != 0 && popup.rect.height != 0);
-        popups.sort_by_key(|popup| {
+        sort::sort_by_key(&mut popups, |popup| {
             (
                 popup.layer.as_u32(),
                 popup.parent_order,
@@ -1740,13 +1724,18 @@ impl InputState {
         delta
     }
 
-    /// Move the synthetic pointer in output space and recompute pointer focus.
-    pub fn move_pointer(&mut self, x: i32, y: i32) -> Result<InputDelta, InputError> {
+    pub fn validate_pointer(x: i32, y: i32) -> Result<(), InputError> {
         if !(-MAX_POINTER_COORD..=MAX_POINTER_COORD).contains(&x)
             || !(-MAX_POINTER_COORD..=MAX_POINTER_COORD).contains(&y)
         {
             return Err(InputError::PointerOutOfRange);
         }
+        Ok(())
+    }
+
+    /// Move the synthetic pointer in output space and recompute pointer focus.
+    pub fn move_pointer(&mut self, x: i32, y: i32) -> Result<InputDelta, InputError> {
+        Self::validate_pointer(x, y)?;
         let old_pointer = self.pointer_focus;
         let moved = (self.pointer_x, self.pointer_y) != (x, y);
         self.pointer_x = x;

@@ -17,6 +17,7 @@ pub mod layer;
 pub mod lock;
 pub mod presenter;
 pub mod session_supervisor;
+pub(crate) mod sort;
 pub mod surface;
 pub mod theme;
 pub mod wm;
@@ -28,6 +29,13 @@ pub use damage::{full_surface_damage, partial_surface_damage, IpcRect, MAX_DAMAG
 /// Default headless lab output geometry (startup-configurable within bounds).
 pub const OUTPUT_WIDTH: u32 = 320;
 pub const OUTPUT_HEIGHT: u32 = 240;
+
+fn unique_snapshots(layers: &[Layer]) -> Vec<SnapshotId> {
+    let mut snapshots: Vec<SnapshotId> = layers.iter().map(|layer| layer.snapshot).collect();
+    sort::sort(&mut snapshots);
+    snapshots.dedup();
+    snapshots
+}
 
 /// Checked XRGB8888 output frame bytes (`width * height * 4`).
 ///
@@ -985,7 +993,10 @@ impl SessionCore {
     /// Snapshots still referenced by the scene, an in-flight use or an
     /// intervening commit waiting to be presented after restoration.
     pub fn live_snapshots(&self) -> BTreeSet<SnapshotId> {
-        let mut live: BTreeSet<SnapshotId> = self.scene.values().map(|l| l.snapshot).collect();
+        let mut live = BTreeSet::new();
+        for layer in self.scene.values() {
+            live.insert(layer.snapshot);
+        }
         self.for_each_pending_reader(&mut |snapshot| {
             live.insert(snapshot);
         });
@@ -994,6 +1005,22 @@ impl SessionCore {
 
     fn snapshot_referenced(&self, snapshot: SnapshotId) -> bool {
         self.scene.values().any(|l| l.snapshot == snapshot) || self.pending_readers_refer(snapshot)
+    }
+
+    fn release_unreferenced_snapshot(&self, effects: &mut Vec<Effect>, snapshot: SnapshotId) {
+        if !self.snapshot_referenced(snapshot) {
+            effects.push(Effect::ReleaseSnapshot(snapshot));
+        }
+    }
+
+    fn release_unreferenced_snapshots(
+        &self,
+        effects: &mut Vec<Effect>,
+        snapshots: impl IntoIterator<Item = SnapshotId>,
+    ) {
+        for snapshot in snapshots {
+            self.release_unreferenced_snapshot(effects, snapshot);
+        }
     }
 
     fn record_committed_callback(
@@ -1171,8 +1198,8 @@ impl SessionCore {
                     self.restore_removes.retain(|s| *s != layer.surface);
                 }
                 if let Some(old) = old {
-                    if old.snapshot != layer.snapshot && !self.snapshot_referenced(old.snapshot) {
-                        effects.push(Effect::ReleaseSnapshot(old.snapshot));
+                    if old.snapshot != layer.snapshot {
+                        self.release_unreferenced_snapshot(&mut effects, old.snapshot);
                     }
                 }
             }
@@ -1191,9 +1218,7 @@ impl SessionCore {
                             self.restore_removes.push(surface);
                         }
                     }
-                    if !self.snapshot_referenced(old.snapshot) {
-                        effects.push(Effect::ReleaseSnapshot(old.snapshot));
-                    }
+                    self.release_unreferenced_snapshot(&mut effects, old.snapshot);
                 }
             }
             Event::WmTransaction {
@@ -1234,8 +1259,8 @@ impl SessionCore {
                 let old = self.scene.insert(layer.surface, layer);
                 self.commits = self.commits.saturating_add(1);
                 if let Some(old) = old {
-                    if old.snapshot != layer.snapshot && !self.snapshot_referenced(old.snapshot) {
-                        effects.push(Effect::ReleaseSnapshot(old.snapshot));
+                    if old.snapshot != layer.snapshot {
+                        self.release_unreferenced_snapshot(&mut effects, old.snapshot);
                     }
                 }
             }
@@ -1296,11 +1321,7 @@ impl SessionCore {
                         old_snapshots.insert(old.snapshot);
                     }
                 }
-                for snapshot in old_snapshots {
-                    if !self.snapshot_referenced(snapshot) {
-                        effects.push(Effect::ReleaseSnapshot(snapshot));
-                    }
-                }
+                self.release_unreferenced_snapshots(&mut effects, old_snapshots);
             }
             Event::WorkerFence { epoch } => {
                 if epoch != self.epoch {
@@ -1361,11 +1382,7 @@ impl SessionCore {
                     self.phase = WorkerPhase::Recovering;
                     let layers = self.visible_layers_ordered();
                     effects.push(Effect::SendHello { epoch, seq, layers });
-                    for snapshot in superseded {
-                        if !self.snapshot_referenced(snapshot) {
-                            effects.push(Effect::ReleaseSnapshot(snapshot));
-                        }
-                    }
+                    self.release_unreferenced_snapshots(&mut effects, superseded);
                 }
             }
             Event::WorkerPresented { epoch, seq } => {
@@ -1446,13 +1463,7 @@ impl SessionCore {
                         .max(restoration.scene_generation);
                     if let Some(pending) = self.pending_scene.take() {
                         let seq = self.alloc_seq()?;
-                        let snapshots: Vec<SnapshotId> = pending
-                            .layers
-                            .iter()
-                            .map(|l| l.snapshot)
-                            .collect::<BTreeSet<_>>()
-                            .into_iter()
-                            .collect();
+                        let snapshots = unique_snapshots(&pending.layers);
                         self.scene_in_flight.insert(
                             seq,
                             SceneInFlight {
@@ -1475,11 +1486,7 @@ impl SessionCore {
                             effects.push(Effect::CompleteCallbacks { seq: callback });
                         }
                     }
-                    for snapshot in scene_use.snapshots {
-                        if !self.snapshot_referenced(snapshot) {
-                            effects.push(Effect::ReleaseSnapshot(snapshot));
-                        }
-                    }
+                    self.release_unreferenced_snapshots(&mut effects, scene_use.snapshots);
                 } else if let Some(use_) = self.in_flight.remove(&seq) {
                     self.scene_acked_generation =
                         self.scene_acked_generation.max(use_.scene_generation);
@@ -1487,9 +1494,7 @@ impl SessionCore {
                     if self.uncompleted.remove(&seq) {
                         effects.push(Effect::CompleteCallbacks { seq });
                     }
-                    if !self.snapshot_referenced(use_.snapshot) {
-                        effects.push(Effect::ReleaseSnapshot(use_.snapshot));
-                    }
+                    self.release_unreferenced_snapshot(&mut effects, use_.snapshot);
                 } else if self.pending_removes.remove(&seq) {
                     // Removal acknowledgement; no callback is associated with it.
                     // It still advances the worker acknowledgement watermark.
@@ -1742,12 +1747,7 @@ impl SessionCore {
                             effects.push(Effect::Committed { seq });
                             callbacks.push(seq);
                         }
-                        let snapshots: Vec<SnapshotId> = visible
-                            .iter()
-                            .map(|l| l.snapshot)
-                            .collect::<BTreeSet<_>>()
-                            .into_iter()
-                            .collect();
+                        let snapshots = unique_snapshots(&visible);
                         self.scene_in_flight.insert(
                             seq,
                             SceneInFlight {
@@ -1780,11 +1780,7 @@ impl SessionCore {
                 }
             }
         }
-        for snapshot in old_snapshots {
-            if !self.snapshot_referenced(snapshot) {
-                effects.push(Effect::ReleaseSnapshot(snapshot));
-            }
-        }
+        self.release_unreferenced_snapshots(&mut effects, old_snapshots);
         Ok(effects)
     }
 
@@ -1928,12 +1924,7 @@ impl SessionCore {
                             effects.push(Effect::Committed { seq });
                             callbacks.push(seq);
                         }
-                        let snapshots: Vec<SnapshotId> = visible
-                            .iter()
-                            .map(|l| l.snapshot)
-                            .collect::<BTreeSet<_>>()
-                            .into_iter()
-                            .collect();
+                        let snapshots = unique_snapshots(&visible);
                         self.scene_in_flight.insert(
                             seq,
                             SceneInFlight {
@@ -1966,11 +1957,7 @@ impl SessionCore {
                 }
             }
         }
-        for snapshot in candidate_snapshots {
-            if !self.snapshot_referenced(snapshot) {
-                effects.push(Effect::ReleaseSnapshot(snapshot));
-            }
-        }
+        self.release_unreferenced_snapshots(&mut effects, candidate_snapshots);
         Ok(effects)
     }
 
@@ -2058,12 +2045,7 @@ impl SessionCore {
                         );
                     } else {
                         let seq = self.alloc_seq()?;
-                        let snapshots: Vec<SnapshotId> = visible
-                            .iter()
-                            .map(|l| l.snapshot)
-                            .collect::<BTreeSet<_>>()
-                            .into_iter()
-                            .collect();
+                        let snapshots = unique_snapshots(&visible);
                         self.scene_in_flight.insert(
                             seq,
                             SceneInFlight {
@@ -2089,11 +2071,7 @@ impl SessionCore {
             }
             _ => {}
         }
-        for snapshot in candidate_snapshots {
-            if !self.snapshot_referenced(snapshot) {
-                effects.push(Effect::ReleaseSnapshot(snapshot));
-            }
-        }
+        self.release_unreferenced_snapshots(&mut effects, candidate_snapshots);
         Ok(effects)
     }
 
@@ -2108,13 +2086,7 @@ impl SessionCore {
             return Ok(());
         };
         let seq = self.alloc_seq()?;
-        let snapshots: Vec<SnapshotId> = pending
-            .layers
-            .iter()
-            .map(|l| l.snapshot)
-            .collect::<BTreeSet<_>>()
-            .into_iter()
-            .collect();
+        let snapshots = unique_snapshots(&pending.layers);
         self.scene_in_flight.insert(
             seq,
             SceneInFlight {

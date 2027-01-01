@@ -179,11 +179,11 @@ impl SessionState {
             }
         };
         self.bump_state_generation();
-        self.record_journal(JournalEvent::SessionLock {
+        self.record_lock_journal(
             event,
-            connection: connection.0,
-            count: self.lock_rejected_requests.min(u32::MAX as u64) as u32,
-        });
+            connection.0,
+            self.lock_rejected_requests.min(u32::MAX as u64) as u32,
+        );
     }
 
     pub(super) fn control_peer_is_trusted(&self, peer: Option<ControlPeer>) -> Option<ControlPeer> {
@@ -197,11 +197,11 @@ impl SessionState {
 
     fn record_takeover_rejected(&mut self) {
         self.lock_takeover_rejected_auth = self.lock_takeover_rejected_auth.saturating_add(1);
-        self.record_journal(JournalEvent::SessionLock {
-            event: crate::core::journal::LockEventKind::TakeoverRejected,
-            connection: 0,
-            count: self.lock_takeover_rejected_auth.min(u32::MAX as u64) as u32,
-        });
+        self.record_lock_journal(
+            crate::core::journal::LockEventKind::TakeoverRejected,
+            0,
+            self.lock_takeover_rejected_auth.min(u32::MAX as u64) as u32,
+        );
     }
 
     pub(super) fn issue_takeover_challenge(&mut self, peer: Option<ControlPeer>) -> String {
@@ -228,11 +228,11 @@ impl SessionState {
             deadline: now + TAKEOVER_TTL,
         });
         self.lock_takeover_challenge_count = self.lock_takeover_challenge_count.saturating_add(1);
-        self.record_journal(JournalEvent::SessionLock {
-            event: crate::core::journal::LockEventKind::TakeoverChallenge,
-            connection: 0,
-            count: self.lock_takeover_challenges.len() as u32,
-        });
+        self.record_lock_journal(
+            crate::core::journal::LockEventKind::TakeoverChallenge,
+            0,
+            self.lock_takeover_challenges.len() as u32,
+        );
         self.bump_state_generation();
         format!("ok nonce={nonce}\n")
     }
@@ -273,11 +273,11 @@ impl SessionState {
                 deadline: now + TAKEOVER_TTL,
             });
         self.lock_takeover_authorized_count = self.lock_takeover_authorized_count.saturating_add(1);
-        self.record_journal(JournalEvent::SessionLock {
-            event: crate::core::journal::LockEventKind::TakeoverAuthorized,
-            connection: 0,
-            count: self.lock_takeover_authorizations.len() as u32,
-        });
+        self.record_lock_journal(
+            crate::core::journal::LockEventKind::TakeoverAuthorized,
+            0,
+            self.lock_takeover_authorizations.len() as u32,
+        );
         self.bump_state_generation();
         "ok authorized\n".to_string()
     }

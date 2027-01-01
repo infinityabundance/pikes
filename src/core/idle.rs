@@ -472,7 +472,7 @@ impl IdleState {
             .filter(|(_, record)| !record.idle && !record.suspended && record.deadline_ms <= now_ms)
             .map(|(index, _)| index)
             .collect();
-        due.sort_unstable_by_key(|&index| {
+        crate::core::sort::sort_by_key(&mut due, |&index| {
             let record = &self.notifications[index];
             (record.deadline_ms, record.id)
         });

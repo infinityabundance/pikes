@@ -42,6 +42,16 @@ macro_rules! connection_global_dispatch {
     };
 }
 
+macro_rules! debug_data {
+    ($($ty:ty => $name:expr),* $(,)?) => {
+        $(impl std::fmt::Debug for $ty {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str($name)
+            }
+        })*
+    };
+}
+
 mod activation;
 mod adapter_ipc;
 mod admission;
@@ -63,6 +73,7 @@ mod in_process;
 mod input_source;
 mod keymap;
 mod lock_auth;
+mod pointer_constraints;
 mod relative_pointer;
 mod selection;
 mod shortcuts_inhibit;
@@ -107,8 +118,12 @@ use smithay::reexports::wayland_protocols_wlr::layer_shell::v1::server::zwlr_lay
 use smithay::reexports::wayland_server::backend::{
     ClientData, ClientId, DisconnectReason, ObjectId,
 };
-use smithay::reexports::wayland_server::protocol::{wl_buffer, wl_callback, wl_shm, wl_surface};
-use smithay::reexports::wayland_server::{Display, DisplayHandle, ListeningSocket, Resource};
+use smithay::reexports::wayland_server::protocol::{
+    wl_buffer, wl_callback, wl_seat, wl_shm, wl_surface,
+};
+use smithay::reexports::wayland_server::{
+    Client, Display, DisplayHandle, ListeningSocket, Resource,
+};
 use smithay::utils::Transform;
 use smithay::wayland::compositor::{
     get_parent, is_sync_subsurface, BufferAssignment, CompositorClientState, CompositorState,
@@ -1016,7 +1031,10 @@ impl WorkerSceneShadow {
             let op = self.pending.pop_front().expect("front exists");
             match op.kind {
                 WorkerOpKind::Hello(layers) | WorkerOpKind::Scene(layers) => {
-                    self.scene = layers.into_iter().collect();
+                    self.scene.clear();
+                    for (surface, offset) in layers {
+                        self.scene.insert(surface, offset);
+                    }
                 }
                 WorkerOpKind::Present { surface, offset } => {
                     self.scene.insert(surface, offset);
@@ -1187,6 +1205,7 @@ pub struct SessionState {
     pub(crate) selection: selection::SelectionState,
     pub(crate) shortcuts_inhibit: shortcuts_inhibit::ShortcutsInhibitState,
     pub(crate) relative_pointer: relative_pointer::RelativePointerState,
+    pub(crate) pointer_constraints: pointer_constraints::PointerConstraintsState,
     pub(crate) idle: idle::IdleAuthority,
     pub(crate) focus_grab: focus_grab::FocusGrabState,
     pub(crate) foreign_toplevel: foreign_toplevel::ForeignToplevelState,
@@ -1385,12 +1404,101 @@ impl SessionState {
         u64::try_from(ms).unwrap_or(u64::MAX)
     }
 
+    /// Live same-connection authority surface key for a protocol surface.
+    pub(super) fn authority_surface_key(
+        &self,
+        surface: &wl_surface::WlSurface,
+        connection: ConnectionId,
+    ) -> Option<SurfaceKey> {
+        if !surface.is_alive() {
+            return None;
+        }
+        let key = self.surface_keys.get(&surface.id()).copied()?;
+        if key.connection != connection {
+            return None;
+        }
+        self.surfaces
+            .get(&key)
+            .filter(|stored| stored.is_alive() && stored.id() == surface.id())
+            .map(|_| key)
+    }
+
+    /// Same as [`Self::authority_surface_key`] plus client ownership check.
+    pub(super) fn client_surface_key(
+        &self,
+        surface: &wl_surface::WlSurface,
+        client: &Client,
+        connection: ConnectionId,
+    ) -> Option<SurfaceKey> {
+        if !surface
+            .client()
+            .is_some_and(|owner| owner.id() == client.id())
+        {
+            return None;
+        }
+        self.authority_surface_key(surface, connection)
+    }
+
+    /// True when `seat` is this session's seat bound by `connection`.
+    pub(super) fn seat_valid_for_connection(
+        &self,
+        seat: &wl_seat::WlSeat,
+        connection: ConnectionId,
+    ) -> bool {
+        seat.is_alive()
+            && self
+                .seat_bindings
+                .iter()
+                .any(|(id, owner, _)| *id == seat.id() && *owner == connection)
+    }
+
+    /// Core or lock-phase session lock state (ordinary input routing).
+    pub(super) fn session_locked(&self) -> bool {
+        self.core.lock_active() || self.lock_phase != SessionLockPhase::Unlocked
+    }
+
+    /// Lock-input, core or lock-phase session lock state (fail-closed gate).
+    pub(super) fn input_or_session_locked(&self) -> bool {
+        self.input.lock_active() || self.session_locked()
+    }
+
     fn set_last_error(&mut self, msg: impl Into<String>) {
         self.last_worker_error = msg.into();
     }
 
+    fn discard_pending_layer_commit(&mut self, commit: PendingLayerCommit) {
+        if !commit.callbacks.is_empty() {
+            self.complete_callbacks_now(commit.callbacks);
+        }
+        self.release_snapshot(commit.layer.snapshot);
+    }
+
+    fn discard_pending_map(&mut self, pending: PendingMap) {
+        if !pending.callbacks.is_empty() {
+            self.complete_callbacks_now(pending.callbacks);
+        }
+        self.release_snapshot(pending.layer.snapshot);
+    }
+
     fn record_journal(&mut self, event: JournalEvent) {
         self.record_journal_at(self.core.epoch.0, event);
+    }
+
+    fn record_lock_journal(
+        &mut self,
+        event: crate::core::journal::LockEventKind,
+        connection: u64,
+        count: u32,
+    ) {
+        self.record_journal(JournalEvent::SessionLock {
+            event,
+            connection,
+            count,
+        });
+    }
+
+    fn record_seat_journal(&mut self, event: crate::core::journal::SeatEventKind, count: u32) {
+        self.record_journal(JournalEvent::SeatLifecycle { event, count });
     }
 
     fn record_journal_at(&mut self, epoch: u64, event: JournalEvent) {
@@ -1869,7 +1977,10 @@ impl SessionState {
             return;
         }
         let current_epoch = self.core.epoch.0;
-        let retired_epochs: BTreeSet<u64> = self.worker.retired.iter().map(|r| r.epoch).collect();
+        let mut retired_epochs = BTreeSet::new();
+        for record in &self.worker.retired {
+            retired_epochs.insert(record.epoch);
+        }
         let shadow = &self.worker.shadow;
         let mut keep = Vec::new();
         let mut free = Vec::new();
@@ -3348,6 +3459,7 @@ impl SessionState {
             self.forget_focus_grab_connection(connection);
             self.forget_shortcuts_inhibit_connection(connection);
             self.forget_relative_pointer_connection(connection);
+            self.forget_pointer_constraints_connection(connection);
             self.forget_global_shortcuts_connection(connection);
             self.forget_idle_connection(connection);
             self.forget_client_input(connection);
@@ -3369,6 +3481,7 @@ impl SessionState {
         self.on_surface_forgotten(key);
         self.forget_focus_grab_surface(key);
         self.forget_shortcuts_inhibit_surface(key);
+        self.forget_pointer_constraints_surface(key);
         self.forget_idle_surface(key);
         let child_keys = self.retire_child_keys(key, !self.is_layer_key(key));
         self.remove_surface_key_inner(key);
@@ -3646,10 +3759,7 @@ impl SessionState {
     fn cancel_pending_target_for_lock(&mut self) {
         if let Some(target) = self.pending_target.take() {
             if let Some(commit) = target.commit {
-                if !commit.callbacks.is_empty() {
-                    self.complete_callbacks_now(commit.callbacks);
-                }
-                self.release_snapshot(commit.layer.snapshot);
+                self.discard_pending_layer_commit(commit);
             }
         }
     }
@@ -3693,11 +3803,11 @@ impl SessionState {
         }
         self.worker.outstanding_since = None;
         self.worker.last_progress = Instant::now();
-        self.record_journal(JournalEvent::SessionLock {
-            event: crate::core::journal::LockEventKind::WorkerFenced,
-            connection: self.lock_owner_connection.map(|c| c.0).unwrap_or(0),
-            count: 0,
-        });
+        self.record_lock_journal(
+            crate::core::journal::LockEventKind::WorkerFenced,
+            self.lock_owner_connection.map(|c| c.0).unwrap_or(0),
+            0,
+        );
         self.dispatch_event(Event::WorkerFence { epoch }, 0);
     }
 
@@ -3760,11 +3870,11 @@ impl SessionState {
         self.lock_required_generation = self.core.scene_generation;
         self.bump_state_generation();
         self.bump_layout_generation();
-        self.record_journal(JournalEvent::SessionLock {
-            event: crate::core::journal::LockEventKind::Requested,
-            connection: connection.0,
-            count: 0,
-        });
+        self.record_lock_journal(
+            crate::core::journal::LockEventKind::Requested,
+            connection.0,
+            0,
+        );
         self.apply_effects(effects, 0);
         self.maybe_confirm_lock();
     }
@@ -3810,11 +3920,11 @@ impl SessionState {
         lock_surface.configure(serial, self.output_width(), self.output_height());
         self.bump_state_generation();
         self.bump_layout_generation();
-        self.record_journal(JournalEvent::SessionLock {
-            event: crate::core::journal::LockEventKind::SurfaceCreated,
-            connection: connection.0,
-            count: self.lock_surface_records.len() as u32,
-        });
+        self.record_lock_journal(
+            crate::core::journal::LockEventKind::SurfaceCreated,
+            connection.0,
+            self.lock_surface_records.len() as u32,
+        );
         Ok(())
     }
 
@@ -3846,15 +3956,14 @@ impl SessionState {
         if let Some(lock_surface) = lock_surface {
             lock_surface.post_error(code, message);
         }
-        self.record_journal(JournalEvent::SessionLock {
-            event: crate::core::journal::LockEventKind::ProtocolRejected,
-            connection: self
-                .lock_surface_records
+        self.record_lock_journal(
+            crate::core::journal::LockEventKind::ProtocolRejected,
+            self.lock_surface_records
                 .get(surface_id)
                 .map(|record| record.connection.0)
                 .unwrap_or(0),
-            count: 0,
-        });
+            0,
+        );
     }
 
     fn lock_buffer_size(buffer: &wl_buffer::WlBuffer) -> Option<(u32, u32)> {
@@ -3927,11 +4036,11 @@ impl SessionState {
             lock_surface.post_error(code, message);
             Self::release_buffer_assignment(buffer);
             self.complete_callbacks_now(callbacks);
-            self.record_journal(JournalEvent::SessionLock {
-                event: crate::core::journal::LockEventKind::ProtocolRejected,
-                connection: connection.0,
-                count: 0,
-            });
+            self.record_lock_journal(
+                crate::core::journal::LockEventKind::ProtocolRejected,
+                connection.0,
+                0,
+            );
             return;
         }
         if !matches!(
@@ -4013,11 +4122,11 @@ impl SessionState {
                 self.lock_surface_commits = self.lock_surface_commits.saturating_add(1);
                 self.lock_required_generation = self.core.scene_generation;
                 self.bump_state_generation();
-                self.record_journal(JournalEvent::SessionLock {
-                    event: crate::core::journal::LockEventKind::SurfaceCommitted,
-                    connection: connection.0,
-                    count: self.lock_surface_commits as u32,
-                });
+                self.record_lock_journal(
+                    crate::core::journal::LockEventKind::SurfaceCommitted,
+                    connection.0,
+                    self.lock_surface_commits as u32,
+                );
                 if callback_pending {
                     self.track_commit_callbacks(&effects, connection, callbacks);
                 }
@@ -4059,11 +4168,11 @@ impl SessionState {
         self.input.clear_serial_grants();
         self.bump_state_generation();
         self.bump_layout_generation();
-        self.record_journal(JournalEvent::SessionLock {
-            event: crate::core::journal::LockEventKind::LockedSent,
-            connection: self.lock_owner_connection.map(|c| c.0).unwrap_or(0),
-            count: self.lock_surface_commits.min(u32::MAX as u64) as u32,
-        });
+        self.record_lock_journal(
+            crate::core::journal::LockEventKind::LockedSent,
+            self.lock_owner_connection.map(|c| c.0).unwrap_or(0),
+            self.lock_surface_commits.min(u32::MAX as u64) as u32,
+        );
     }
 
     /// Begin an authenticated trusted-locker takeover of a Lost lock. The
@@ -4127,11 +4236,11 @@ impl SessionState {
         self.lock_takeovers = self.lock_takeovers.saturating_add(1);
         self.bump_state_generation();
         self.bump_layout_generation();
-        self.record_journal(JournalEvent::SessionLock {
-            event: crate::core::journal::LockEventKind::TakeoverStarted,
-            connection: connection.0,
-            count: self.lock_takeovers.min(u32::MAX as u64) as u32,
-        });
+        self.record_lock_journal(
+            crate::core::journal::LockEventKind::TakeoverStarted,
+            connection.0,
+            self.lock_takeovers.min(u32::MAX as u64) as u32,
+        );
         self.apply_effects(effects, 0);
         self.maybe_confirm_lock();
     }
@@ -4161,11 +4270,11 @@ impl SessionState {
         self.apply_input_delta(delta);
         self.bump_state_generation();
         self.bump_layout_generation();
-        self.record_journal(JournalEvent::SessionLock {
-            event: crate::core::journal::LockEventKind::ClientLost,
-            connection: connection.0,
-            count: u32::from(retain),
-        });
+        self.record_lock_journal(
+            crate::core::journal::LockEventKind::ClientLost,
+            connection.0,
+            u32::from(retain),
+        );
     }
 
     fn refresh_lock_scene_after_surface_removal(&mut self) {
@@ -4220,11 +4329,11 @@ impl SessionState {
             .retain(|content_key| *content_key != key);
         self.refresh_lock_scene_after_surface_removal();
         self.sync_lock_input();
-        self.record_journal(JournalEvent::SessionLock {
-            event: crate::core::journal::LockEventKind::SurfaceDestroyed,
-            connection: record.connection.0,
-            count: u32::from(retain),
-        });
+        self.record_lock_journal(
+            crate::core::journal::LockEventKind::SurfaceDestroyed,
+            record.connection.0,
+            u32::from(retain),
+        );
         self.maybe_confirm_lock();
         true
     }
@@ -4309,11 +4418,11 @@ impl SessionState {
                         self.lock_unlocks = self.lock_unlocks.saturating_add(1);
                         self.bump_state_generation();
                         self.bump_layout_generation();
-                        self.record_journal(JournalEvent::SessionLock {
-                            event: crate::core::journal::LockEventKind::Unlocked,
-                            connection: connection.0,
-                            count: self.lock_unlocks.min(u32::MAX as u64) as u32,
-                        });
+                        self.record_lock_journal(
+                            crate::core::journal::LockEventKind::Unlocked,
+                            connection.0,
+                            self.lock_unlocks.min(u32::MAX as u64) as u32,
+                        );
                         self.apply_effects(effects, 0);
                         if self.config.wm_enabled {
                             self.wm_sync_input();
@@ -4428,10 +4537,7 @@ impl SessionState {
         if removal {
             if let Some(commit) = target.commit.take() {
                 if commit.layer.surface == key || popup_removals.contains(&commit.layer.surface) {
-                    if !commit.callbacks.is_empty() {
-                        self.complete_callbacks_now(commit.callbacks);
-                    }
-                    self.release_snapshot(commit.layer.snapshot);
+                    self.discard_pending_layer_commit(commit);
                 } else {
                     target.commit = Some(commit);
                 }
@@ -4545,10 +4651,7 @@ impl SessionState {
         let mut dropped_commit = false;
         if let Some(commit) = target.commit.take() {
             if retired.contains(&commit.layer.surface) {
-                if !commit.callbacks.is_empty() {
-                    self.complete_callbacks_now(commit.callbacks);
-                }
-                self.release_snapshot(commit.layer.snapshot);
+                self.discard_pending_layer_commit(commit);
                 dropped_commit = true;
             } else {
                 target.commit = Some(commit);
@@ -4763,6 +4866,7 @@ impl SessionState {
         let Some(key) = self.surface_keys.get(&surface.id()).copied() else {
             return;
         };
+        self.apply_pointer_constraint_commit(key);
         self.committed_surfaces.insert(key);
         let (buffer, callbacks, damage) = damage::take_surface_commit_state(surface);
         let is_layer = self.layer_records.contains_key(&surface.id());
@@ -4962,16 +5066,11 @@ impl SessionState {
                                     self.mark_hierarchy_node_mapped(key, layer_w, layer_h);
                                     self.wm_tx_accepted = self.wm_tx_accepted.saturating_add(1);
                                     self.track_commit_callbacks(&effects, connection, callbacks);
-                                    if self.core.scene_generation != before_generation
-                                        || self.core.scene_coalesced > before_coalesced
-                                    {
-                                        self.bump_state_generation();
-                                        self.wm_note_scene_journal(
-                                            WmSceneOutcome::Accepted,
-                                            before_generation,
-                                            before_coalesced,
-                                        );
-                                    }
+                                    self.wm_note_scene_accepted(
+                                        before_generation,
+                                        before_coalesced,
+                                        true,
+                                    );
                                     self.apply_effects(effects, 0);
                                     self.update_input_after_commit(surface, key, &layer);
                                     self.sync_layer_input();
@@ -5699,6 +5798,7 @@ pub fn run_session(mut config: SessionConfig) -> Result<(), String> {
     global_shortcuts::create_global(&dh);
     shortcuts_inhibit::create_global(&dh);
     relative_pointer::create_global(&dh);
+    pointer_constraints::create_global(&dh);
     idle::create_global(&dh);
     let output_manager_state = OutputManagerState::new_with_xdg_output::<SessionState>(&dh);
 
@@ -5765,6 +5865,7 @@ pub fn run_session(mut config: SessionConfig) -> Result<(), String> {
         selection: selection::SelectionState::default(),
         shortcuts_inhibit: shortcuts_inhibit::ShortcutsInhibitState::default(),
         relative_pointer: relative_pointer::RelativePointerState::default(),
+        pointer_constraints: pointer_constraints::PointerConstraintsState::default(),
         idle: idle::IdleAuthority::default(),
         focus_grab: focus_grab::FocusGrabState::default(),
         foreign_toplevel: foreign_toplevel::ForeignToplevelState::default(),
@@ -6091,6 +6192,7 @@ pub fn run_session(mut config: SessionConfig) -> Result<(), String> {
             state.sync_ext_foreign_toplevels();
             state.sync_focus_grab_state();
             state.sync_shortcuts_inhibitors();
+            state.sync_pointer_constraints();
             state.sync_idle(Instant::now());
             if let Err(e) = display.flush_clients() {
                 state.set_last_error(format!("flush: {e}"));
@@ -6294,6 +6396,7 @@ mod tests {
         let ext_foreign_toplevel_list = ForeignToplevelListState::new::<SessionState>(&dh);
         shortcuts_inhibit::create_global(&dh);
         relative_pointer::create_global(&dh);
+        pointer_constraints::create_global(&dh);
         let output_manager_state = OutputManagerState::new_with_xdg_output::<SessionState>(&dh);
         let output = Output::new(
             "HEADLESS-1".to_string(),
@@ -6345,6 +6448,7 @@ mod tests {
             selection: selection::SelectionState::default(),
             shortcuts_inhibit: shortcuts_inhibit::ShortcutsInhibitState::default(),
             relative_pointer: relative_pointer::RelativePointerState::default(),
+            pointer_constraints: pointer_constraints::PointerConstraintsState::default(),
             idle: idle::IdleAuthority::default(),
             focus_grab: focus_grab::FocusGrabState::default(),
             foreign_toplevel: foreign_toplevel::ForeignToplevelState::default(),

@@ -57,9 +57,7 @@ impl SessionState {
     }
 
     fn wm_unlocked(&self) -> bool {
-        self.config.wm_enabled
-            && self.lock_phase == SessionLockPhase::Unlocked
-            && !self.core.lock_active()
+        self.config.wm_enabled && !self.session_locked()
     }
 
     fn wm_input_ready(&self) -> bool {
@@ -207,6 +205,26 @@ impl SessionState {
 
     pub(super) fn wm_visible_layers_for(&self, wm: &Wm, commits: &[Layer]) -> Vec<Layer> {
         self.visible_layers_for(wm, &self.layer_stack, commits, &BTreeSet::new())
+    }
+
+    pub(super) fn wm_note_scene_accepted(
+        &mut self,
+        before_generation: u64,
+        before_coalesced: u64,
+        bump: bool,
+    ) {
+        if self.core.scene_generation != before_generation
+            || self.core.scene_coalesced > before_coalesced
+        {
+            if bump {
+                self.bump_state_generation();
+            }
+            self.wm_note_scene_journal(
+                WmSceneOutcome::Accepted,
+                before_generation,
+                before_coalesced,
+            );
+        }
     }
 
     pub(super) fn wm_note_scene_journal(
@@ -378,15 +396,7 @@ impl SessionState {
                 if layout_intent_changed {
                     self.bump_layout_generation();
                 }
-                if self.core.scene_generation != before_generation
-                    || self.core.scene_coalesced > before_coalesced
-                {
-                    self.wm_note_scene_journal(
-                        WmSceneOutcome::Accepted,
-                        before_generation,
-                        before_coalesced,
-                    );
-                }
+                self.wm_note_scene_accepted(before_generation, before_coalesced, false);
                 self.apply_effects(effects, 0);
                 self.wm_sync_input();
                 self.wm_sync_configures();
@@ -417,10 +427,7 @@ impl SessionState {
             }
             Err(err) => {
                 if let Some(commit) = target.commit {
-                    if !commit.callbacks.is_empty() {
-                        self.complete_callbacks_now(commit.callbacks);
-                    }
-                    self.release_snapshot(commit.layer.snapshot);
+                    self.discard_pending_layer_commit(commit);
                 }
                 self.set_last_error(format!("{what} rejected: {err:?}"));
                 Err(err)
@@ -1286,6 +1293,19 @@ impl SessionState {
         }
     }
 
+    fn apply_layer_tile(layer: &mut Layer, tile: Option<TileRect>) -> bool {
+        let Some(tile) = tile.filter(|tile| !tile.is_empty()) else {
+            layer.tile_width = layer.width.max(1);
+            layer.tile_height = layer.height.max(1);
+            return false;
+        };
+        layer.x = tile.x;
+        layer.y = tile.y;
+        layer.tile_width = tile.width;
+        layer.tile_height = tile.height;
+        true
+    }
+
     /// Retain one ordinary client commit while the session is locked in WM
     /// mode. Existing-window content updates avoid cloning WM state or running
     /// input/configures; a new hidden window maps atomically and syncs input.
@@ -1309,19 +1329,7 @@ impl SessionState {
             self.wm_apply_pending_mode(key, candidate, output, area);
         }
         let wm_ref = candidate.as_ref().unwrap_or(&self.wm);
-        let tile = wm_ref.rect_for(key, output, area);
-        match tile {
-            Some(tile) if !tile.is_empty() => {
-                layer.x = tile.x;
-                layer.y = tile.y;
-                layer.tile_width = tile.width;
-                layer.tile_height = tile.height;
-            }
-            _ => {
-                layer.tile_width = layer.width.max(1);
-                layer.tile_height = layer.height.max(1);
-            }
-        }
+        Self::apply_layer_tile(&mut layer, wm_ref.rect_for(key, output, area));
         let (layer_w, layer_h) = (layer.width, layer.height);
         match self.core.reduce(Event::RetainCommit { layer }) {
             Ok(effects) => {
@@ -1566,20 +1574,8 @@ impl SessionState {
             }
         }
         let wm_ref = candidate.as_ref().unwrap_or(&self.wm);
-        let tile = wm_ref.rect_for(key, output, area);
-        match tile {
-            Some(tile) if !tile.is_empty() => {
-                layer.x = tile.x;
-                layer.y = tile.y;
-                layer.tile_width = tile.width;
-                layer.tile_height = tile.height;
-            }
-            _ => {
-                layer.tile_width = layer.width.max(1);
-                layer.tile_height = layer.height.max(1);
-            }
-        }
-        let visible = wm_ref.is_visible(key) && tile.is_some_and(|tile| !tile.is_empty());
+        let placed = Self::apply_layer_tile(&mut layer, wm_ref.rect_for(key, output, area));
+        let visible = wm_ref.is_visible(key) && placed;
         let desired = self.wm_visible_layers_for(wm_ref, &[layer]);
         let (layer_w, layer_h) = (layer.width, layer.height);
         let before_generation = self.core.scene_generation;
@@ -1605,16 +1601,7 @@ impl SessionState {
                 // Hidden-workspace commits retain their snapshot but are not
                 // presented; permit client progress without blocking.
                 self.track_commit_callbacks(&effects, connection, callbacks);
-                if self.core.scene_generation != before_generation
-                    || self.core.scene_coalesced > before_coalesced
-                {
-                    self.bump_state_generation();
-                    self.wm_note_scene_journal(
-                        WmSceneOutcome::Accepted,
-                        before_generation,
-                        before_coalesced,
-                    );
-                }
+                self.wm_note_scene_accepted(before_generation, before_coalesced, true);
                 self.apply_effects(effects, 0);
                 if was_new {
                     self.wm_sync_input();
@@ -1637,8 +1624,7 @@ impl SessionState {
         {
             let generation_matches = reply.generation == self.pending_maps[index].generation
                 && reply.generation == self.adapter.bindings_generation();
-            let unlocked =
-                self.lock_phase == SessionLockPhase::Unlocked && !self.core.lock_active();
+            let unlocked = !self.session_locked();
             if !generation_matches || !unlocked || !self.adapter.connection_active() {
                 self.adapter.note_policy_stale();
                 let pending = self.pending_maps.remove(index);
@@ -1675,7 +1661,7 @@ impl SessionState {
         };
         let generation_matches = reply.generation == self.pending_evals[index].generation
             && reply.generation == self.adapter.bindings_generation();
-        let unlocked = self.lock_phase == SessionLockPhase::Unlocked && !self.core.lock_active();
+        let unlocked = !self.session_locked();
         let pending = self.pending_evals.remove(index);
         if !generation_matches
             || !unlocked
@@ -1806,10 +1792,7 @@ impl SessionState {
         for pending in pending {
             self.adapter
                 .note_policy_fallback(adapter_ipc::PolicyFallback::Locked);
-            if !pending.callbacks.is_empty() {
-                self.complete_callbacks_now(pending.callbacks);
-            }
-            self.release_snapshot(pending.layer.snapshot);
+            self.discard_pending_map(pending);
         }
     }
 
@@ -1836,10 +1819,7 @@ impl SessionState {
         let pending = self.pending_maps.remove(index);
         self.adapter
             .note_policy_fallback(adapter_ipc::PolicyFallback::Client);
-        if !pending.callbacks.is_empty() {
-            self.complete_callbacks_now(pending.callbacks);
-        }
-        self.release_snapshot(pending.layer.snapshot);
+        self.discard_pending_map(pending);
     }
 
     fn wm_pending_mode(&self, key: SurfaceKey) -> FullscreenMode {

@@ -32,7 +32,7 @@ use smithay::reexports::wayland_server::{
 };
 
 use super::window_identity::client_connection;
-use super::{SessionLockPhase, SessionState};
+use super::SessionState;
 use crate::core::wm::WmCommand;
 use crate::core::{ConnectionId, SurfaceKey, MAX_LAYERS, MAX_SURFACE_DIM};
 
@@ -114,7 +114,7 @@ fn send_closed(handle: &ZwlrForeignToplevelHandleV1) {
 
 impl SessionState {
     fn foreign_toplevel_locked(&self) -> bool {
-        self.core.lock_active() || self.lock_phase != SessionLockPhase::Unlocked
+        self.session_locked()
     }
 
     fn foreign_toplevel_handle_active(
