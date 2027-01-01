@@ -63,7 +63,7 @@ use smithay::reexports::wayland_protocols_wlr::virtual_pointer::v1::server::zwlr
 use smithay::reexports::wayland_protocols_wlr::virtual_pointer::v1::server::zwlr_virtual_pointer_v1::{
     self, ZwlrVirtualPointerV1,
 };
-use smithay::reexports::wayland_server::backend::{ClientId, ObjectId};
+use smithay::reexports::wayland_server::backend::ObjectId;
 use smithay::reexports::wayland_server::protocol::{wl_output, wl_pointer, wl_seat};
 use smithay::reexports::wayland_server::{
     Client, DataInit, Dispatch, DisplayHandle, GlobalDispatch, New, Resource, WEnum,
@@ -138,18 +138,11 @@ fn pointer_absolute_coordinate(value: u32, extent: u32, dimension: u32) -> Optio
     Some(scaled.min(pointer_max_coordinate(dimension) as u64) as i32)
 }
 
-impl Dispatch<ZwlrVirtualPointerManagerV1, VirtualPointerManagerData, SessionState>
-    for SessionState
-{
-    fn request(
-        state: &mut SessionState,
-        client: &Client,
-        _manager: &ZwlrVirtualPointerManagerV1,
-        request: zwlr_virtual_pointer_manager_v1::Request,
-        data: &VirtualPointerManagerData,
-        _dh: &DisplayHandle,
-        data_init: &mut DataInit<'_, SessionState>,
-    ) {
+dispatch_request!(
+    ZwlrVirtualPointerManagerV1,
+    zwlr_virtual_pointer_manager_v1::Request,
+    VirtualPointerManagerData,
+    |state, client, _manager, request, data, _dh, data_init| {
         match request {
             zwlr_virtual_pointer_manager_v1::Request::Destroy => {}
             zwlr_virtual_pointer_manager_v1::Request::CreateVirtualPointer { seat, id } => {
@@ -179,18 +172,13 @@ impl Dispatch<ZwlrVirtualPointerManagerV1, VirtualPointerManagerData, SessionSta
             _ => {}
         }
     }
-}
+);
 
-impl Dispatch<ZwlrVirtualPointerV1, VirtualPointerData, SessionState> for SessionState {
-    fn request(
-        state: &mut SessionState,
-        _client: &Client,
-        pointer: &ZwlrVirtualPointerV1,
-        request: zwlr_virtual_pointer_v1::Request,
-        data: &VirtualPointerData,
-        _dh: &DisplayHandle,
-        _data_init: &mut DataInit<'_, SessionState>,
-    ) {
+dispatch_request_destroyed!(
+    ZwlrVirtualPointerV1,
+    zwlr_virtual_pointer_v1::Request,
+    VirtualPointerData,
+    |state, _client, pointer, request, data, _dh, _data_init| {
         let live = state.virtual_pointer_live(&pointer.id(), data.connection);
         match request {
             zwlr_virtual_pointer_v1::Request::Destroy => {
@@ -231,17 +219,11 @@ impl Dispatch<ZwlrVirtualPointerV1, VirtualPointerData, SessionState> for Sessio
             }
             _ => {}
         }
-    }
-
-    fn destroyed(
-        state: &mut SessionState,
-        _client_id: ClientId,
-        resource: &ZwlrVirtualPointerV1,
-        data: &VirtualPointerData,
-    ) {
+    },
+    |state, _client_id, resource, data| {
         state.virtual_pointer_removed(&resource.id(), data.connection);
     }
-}
+);
 
 impl SessionState {
     #[allow(clippy::too_many_arguments)]

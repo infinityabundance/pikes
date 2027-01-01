@@ -54,6 +54,7 @@ impl WorkerOutputStats {
     }
 }
 
+#[inline(never)]
 fn bounded_status_text(mut text: String) -> String {
     if text.len() > MAX_WM_STATUS_BYTES {
         // All fields are ASCII digits/separators; find a safe ASCII cut.
@@ -70,10 +71,12 @@ fn bounded_status_text(mut text: String) -> String {
     }
 }
 
+#[inline(never)]
 fn push_hex(out: &mut String, input: &str) {
     crate::hex::encode_into(out, input);
 }
 
+#[inline(never)]
 fn write_focus_field(out: &mut String, name: &str, focus: Option<SurfaceKey>) {
     out.push_str(name);
     out.push('=');
@@ -88,6 +91,7 @@ fn write_focus_field(out: &mut String, name: &str, focus: Option<SurfaceKey>) {
 
 /// Journal kinds that represent worker/recovery lifecycle decisions. Used by
 /// the bounded `diagnose` record to report the latest recovery action/outcome.
+#[inline(never)]
 pub(super) fn is_recovery_journal_kind(kind: crate::core::journal::JournalKind) -> bool {
     use crate::core::journal::JournalKind as K;
     matches!(
@@ -108,6 +112,7 @@ pub(super) fn is_recovery_journal_kind(kind: crate::core::journal::JournalKind) 
     )
 }
 
+#[inline(never)]
 fn push_bounded_ids<I: Iterator<Item = u64>>(out: &mut String, name: &str, ids: I) {
     out.push_str(name);
     out.push('=');
@@ -126,6 +131,7 @@ fn push_bounded_ids<I: Iterator<Item = u64>>(out: &mut String, name: &str, ids: 
 }
 
 impl SessionState {
+    #[inline(never)]
     pub(super) fn wm_layout_status(&self) -> String {
         let actual_focus = self.focused_window();
         let mut text = String::new();
@@ -174,6 +180,7 @@ impl SessionState {
     /// Every value is authority-owned and either numeric, a validated label or
     /// hex-encoded text; untrusted client strings never appear raw. Lines are
     /// key=value and the whole response is capped at `MAX_OMARCHY_STATE_BYTES`.
+    #[inline(never)]
     pub(super) fn omarchy_state_text(&self) -> String {
         let mut out = String::new();
         write_field!(out, "v", 1);
@@ -345,6 +352,7 @@ impl SessionState {
         out
     }
 
+    #[inline(never)]
     pub(super) fn window_labels(&self, key: SurfaceKey) -> (&str, &str) {
         let Some(surface) = self.surfaces.get(&key) else {
             return ("", "");
@@ -355,6 +363,7 @@ impl SessionState {
         (record.app_id.as_str(), record.title.as_str())
     }
 
+    #[inline(never)]
     pub(super) fn journal_text(&self) -> String {
         let snapshot = self.journal.snapshot(MAX_SNAPSHOT_RECORDS);
         let mut out = String::new();
@@ -395,6 +404,7 @@ impl SessionState {
     /// no raw client strings (titles/app_id), input events/keycodes, pixels,
     /// clipboard, paths, credentials, environment or PIDs are ever emitted.
     /// Total payload is bounded by `MAX_DIAGNOSE_BYTES`.
+    #[inline(never)]
     pub(super) fn diagnose_text(&self) -> String {
         let recovery_event = self.journal.last_matching(is_recovery_journal_kind);
         let (event_label, event_seq, event_gen, event_epoch) = match recovery_event {
@@ -529,6 +539,7 @@ impl SessionState {
         out
     }
 
+    #[inline(never)]
     fn layer_layout_status(&self) -> String {
         let mut surfaces: Vec<&crate::core::layer::LayerSurface> =
             self.layer_stack.iter_surfaces().collect();
@@ -594,6 +605,7 @@ impl SessionState {
         bounded_status_text(text)
     }
 
+    #[inline(never)]
     pub(super) fn theme_source_label(&self) -> &'static str {
         if self.theme_background.is_some() {
             "file"
@@ -602,6 +614,7 @@ impl SessionState {
         }
     }
 
+    #[inline(never)]
     pub(super) fn trusted_locker_policy_label(&self) -> &'static str {
         if self.config.trusted_lockers.is_empty() {
             "none"
@@ -610,6 +623,7 @@ impl SessionState {
         }
     }
 
+    #[inline(never)]
     pub(super) fn reader_epoch_entries(&self) -> usize {
         self.snapshots
             .values()
@@ -622,6 +636,7 @@ impl SessionState {
                 .sum::<usize>()
     }
 
+    #[inline(never)]
     pub(super) fn status_text(&self) -> String {
         let mut out = String::new();
         let now_ms = self.monotonic_ms();

@@ -57,7 +57,7 @@ mod generated {
     }
 }
 
-use smithay::reexports::wayland_server::backend::{ClientId, ObjectId};
+use smithay::reexports::wayland_server::backend::ObjectId;
 
 use smithay::reexports::wayland_server::{
     Client, DataInit, Dispatch, DisplayHandle, GlobalDispatch, New, Resource,
@@ -460,16 +460,11 @@ impl GlobalDispatch<HyprlandFocusGrabManagerV1, (), SessionState> for SessionSta
     }
 }
 
-impl Dispatch<HyprlandFocusGrabManagerV1, FocusGrabManagerData, SessionState> for SessionState {
-    fn request(
-        state: &mut SessionState,
-        _client: &Client,
-        manager: &HyprlandFocusGrabManagerV1,
-        request: hyprland_focus_grab_manager_v1::Request,
-        data: &FocusGrabManagerData,
-        _dh: &DisplayHandle,
-        data_init: &mut DataInit<'_, SessionState>,
-    ) {
+dispatch_request_destroyed!(
+    HyprlandFocusGrabManagerV1,
+    hyprland_focus_grab_manager_v1::Request,
+    FocusGrabManagerData,
+    |state, _client, manager, request, data, _dh, data_init| {
         match request {
             hyprland_focus_grab_manager_v1::Request::CreateGrab { grab } => {
                 if !state.focus_grab_capacity_allowed(&manager.id(), data.connection) {
@@ -504,28 +499,17 @@ impl Dispatch<HyprlandFocusGrabManagerV1, FocusGrabManagerData, SessionState> fo
                 state.focus_grab_manager_removed(&manager.id(), data.connection);
             }
         }
-    }
-
-    fn destroyed(
-        state: &mut SessionState,
-        _client_id: ClientId,
-        resource: &HyprlandFocusGrabManagerV1,
-        data: &FocusGrabManagerData,
-    ) {
+    },
+    |state, _client_id, resource, data| {
         state.focus_grab_manager_removed(&resource.id(), data.connection);
     }
-}
+);
 
-impl Dispatch<HyprlandFocusGrabV1, FocusGrabData, SessionState> for SessionState {
-    fn request(
-        state: &mut SessionState,
-        client: &Client,
-        grab: &HyprlandFocusGrabV1,
-        request: hyprland_focus_grab_v1::Request,
-        data: &FocusGrabData,
-        _dh: &DisplayHandle,
-        _data_init: &mut DataInit<'_, SessionState>,
-    ) {
+dispatch_request_destroyed!(
+    HyprlandFocusGrabV1,
+    hyprland_focus_grab_v1::Request,
+    FocusGrabData,
+    |state, client, grab, request, data, _dh, _data_init| {
         match request {
             hyprland_focus_grab_v1::Request::AddSurface { surface } => {
                 let Some(key) = state.client_surface_key(&surface, client, data.connection) else {
@@ -567,14 +551,8 @@ impl Dispatch<HyprlandFocusGrabV1, FocusGrabData, SessionState> for SessionState
                 state.focus_grab_removed(&grab.id(), data.connection);
             }
         }
-    }
-
-    fn destroyed(
-        state: &mut SessionState,
-        _client_id: ClientId,
-        resource: &HyprlandFocusGrabV1,
-        data: &FocusGrabData,
-    ) {
+    },
+    |state, _client_id, resource, data| {
         state.focus_grab_removed(&resource.id(), data.connection);
     }
-}
+);

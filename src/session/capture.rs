@@ -242,6 +242,7 @@ impl SessionState {
         b.u64("presentation_seq", self.core.presented_seq);
     }
 
+    #[inline(never)]
     pub(super) fn capture_error_json(
         &self,
         code: ControlErrorCode,
@@ -271,6 +272,7 @@ impl SessionState {
         })
     }
 
+    #[inline(never)]
     fn capture_success_json(
         &self,
         pending: &PendingCapture,

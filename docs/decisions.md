@@ -22371,3 +22371,57 @@ Omarchy edit, no diagnose schema change (`field_count=76`), no minification.
   request time, no differential/oracle or live `wayland-info` run (D282
   measured 22 interfaces; current code advertises 26 by construction), no
   Verified parity claim; `requirements-v3.tsv`, budgets and adapter untouched.
+
+## D287 — Bounded `wp_content_type_manager_v1` and `wp_tearing_control_manager_v1`
+
+- **Decision.** Implement both staging per-surface hint protocols at version 1
+  with one shared bounded per-surface record (`src/session/surface_hints.rs`)
+  instead of two parallel object stores. They are honest hint/state protocols:
+  Pikes has no content-type-aware scanout or direct scanout and never tears, so
+  committed hints are tracked with exact lifecycle and error semantics without
+  altering rendering or output timing (the tearing protocol explicitly permits
+  ignoring the hint).
+- **Semantics.** Both globals v1 in both constructors. Each manager has
+  `destroy` (no-op; existing objects stay valid) and one constructor that
+  validates a live same-connection `wl_surface`; a second live object for the
+  same surface posts the protocol error on the manager
+  (`already_constructed` 0 / `tearing_control_exists` 0) leaving the existing
+  object attached; invalid/dead/foreign surfaces and over-limit creation (32
+  session-wide, 8 per connection per protocol) leave the new object inert.
+  `set_content_type` (none/photo/video/game) and `set_presentation_hint`
+  (vsync/async) are double-buffered; unknown values are ignored without error
+  and never alter pending state; pending applies on the associated surface's
+  next `wl_surface.commit` at the single client commit point (role-less and
+  bufferless commits included). Object `destroy` removes the association and
+  reverts to the default (`none`/`vsync`) applied on the next commit and allows
+  re-creation. `wl_surface` destroy drops the association (id reuse cannot
+  inherit hints); disconnect silently drops the connection's records. State is
+  authority-owned, worker-independent and survives replacement; no lock
+  special-case (hints have no input or visual effect).
+- **Alternatives.** Adding rendering/scanout behaviour (rejected: no direct
+  scanout exists; claiming content-type-aware presentation or tearing would be
+  false); protocol errors for invalid/dead surfaces (rejected: the protocols
+  define no such error code); applying hints immediately instead of on commit
+  (rejected: both protocols specify double-buffered state); rejecting
+  unknown enum values with a protocol error (rejected: no error code exists;
+  ignoring matches the hint semantics); separate stores per protocol
+  (rejected: duplicates association/bounds/lifecycle logic); editing ceilings
+  or excluding code (rejected: measured consolidation keeps every gate under
+  budget).
+- **Acceptance.** Module unit tests for pending/committed/destroy-revert/
+  duplicate/bounds plus `tests/surface_hints.rs` (7 real-client tests). Fresh
+  orchestrator gates: fmt PASS (`fmt-1798841185`); focused suites 156 passed /
+  1 ignored (`shell-1798841190`); full `./lab/run test` 1,151 passed / 0 failed
+  / 61 ignored (`test-1798841203`); budget PASS (`budget-1798841281`):
+  authority 52,384/52,400 (16 headroom), max module 5,460/6,000,
+  `session/mod.rs` raw 6,873/7,130, renderer 2,367/2,400, adapter Rust
+  13,364/13,450 unchanged, deployment 72,620/72,800, authority stripped
+  4,695,400/4,700,000 B, deployment stripped 6,533,032/6,650,000 B, ready RSS
+  6,328/6,656 KiB, idle CPU 0 ns / 0 context switches; consumer audit PASS
+  (`shell-1798841287`, manifest unchanged).
+- **Non-claims.** No rendering, timing, scanout or tearing effect; no
+  wire-level unknown-enum test (client API cannot serialize unknown enum
+  values; covered by module unit tests); no differential/oracle or live
+  `wayland-info` run (D282 measured 22 interfaces; current code advertises 28
+  by construction); no Verified parity claim; `requirements-v3.tsv`, budgets
+  and adapter untouched.

@@ -129,6 +129,7 @@ struct Config {
     isolated_test_env: bool,
 }
 
+#[inline(never)]
 fn take_value(args: &[String], i: &mut usize, flag: &str) -> Result<String, String> {
     *i += 1;
     args.get(*i)
@@ -136,6 +137,7 @@ fn take_value(args: &[String], i: &mut usize, flag: &str) -> Result<String, Stri
         .ok_or_else(|| format!("missing value for {flag}"))
 }
 
+#[inline(never)]
 fn push_bounded_arg(list: &mut Vec<String>, raw: String, flag: &str) -> Result<(), String> {
     if list.len() >= MAX_CMD_ARGS {
         return Err(format!("too many {flag} entries (max {MAX_CMD_ARGS})"));
@@ -147,6 +149,7 @@ fn push_bounded_arg(list: &mut Vec<String>, raw: String, flag: &str) -> Result<(
     Ok(())
 }
 
+#[inline(never)]
 fn validate_program_path(flag: &str, path: &Path) -> Result<(), String> {
     if path.as_os_str().is_empty() || !path.is_absolute() {
         return Err(format!("{flag} must be an absolute path"));
@@ -154,6 +157,7 @@ fn validate_program_path(flag: &str, path: &Path) -> Result<(), String> {
     Ok(())
 }
 
+#[inline(never)]
 fn validate_ready_file(name: &str) -> Result<(), String> {
     if name.is_empty()
         || name.len() > 128
@@ -448,6 +452,7 @@ fn create_session(
     })
 }
 
+#[inline(never)]
 fn expand_arg(raw: &str, session: &FreshSession) -> Result<String, String> {
     let expanded = raw
         .replace("{runtime-dir}", &session.run_dir.to_string_lossy())
@@ -838,6 +843,7 @@ fn elapsed_ms(start: Instant) -> u64 {
     u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX)
 }
 
+#[inline(never)]
 fn proof_label(r: Option<Retirement>, none: &'static str) -> &'static str {
     match r {
         Some(r) if r.proven => "proven",
@@ -846,6 +852,7 @@ fn proof_label(r: Option<Retirement>, none: &'static str) -> &'static str {
     }
 }
 
+#[inline(never)]
 fn receipt_text(
     sup: &SessionSupervisor,
     config: &Config,

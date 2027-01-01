@@ -102,18 +102,11 @@ authority_global!(
 
 connection_global_dispatch!(ZwpRelativePointerManagerV1, RelativePointerManagerData);
 
-impl Dispatch<ZwpRelativePointerManagerV1, RelativePointerManagerData, SessionState>
-    for SessionState
-{
-    fn request(
-        state: &mut SessionState,
-        client: &Client,
-        _manager: &ZwpRelativePointerManagerV1,
-        request: zwp_relative_pointer_manager_v1::Request,
-        data: &RelativePointerManagerData,
-        _dh: &DisplayHandle,
-        data_init: &mut DataInit<'_, SessionState>,
-    ) {
+dispatch_request!(
+    ZwpRelativePointerManagerV1,
+    zwp_relative_pointer_manager_v1::Request,
+    RelativePointerManagerData,
+    |state, client, _manager, request, data, _dh, data_init| {
         match request {
             zwp_relative_pointer_manager_v1::Request::Destroy => {}
             zwp_relative_pointer_manager_v1::Request::GetRelativePointer { id, pointer } => {
@@ -128,7 +121,7 @@ impl Dispatch<ZwpRelativePointerManagerV1, RelativePointerManagerData, SessionSt
             _ => {}
         }
     }
-}
+);
 
 destroy_dispatch!(
     ZwpRelativePointerV1,

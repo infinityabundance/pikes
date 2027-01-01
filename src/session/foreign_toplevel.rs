@@ -25,7 +25,7 @@ use smithay::reexports::wayland_protocols_wlr::foreign_toplevel::v1::server::zwl
 use smithay::reexports::wayland_protocols_wlr::foreign_toplevel::v1::server::zwlr_foreign_toplevel_manager_v1::{
     self, ZwlrForeignToplevelManagerV1,
 };
-use smithay::reexports::wayland_server::backend::{ClientId, ObjectId};
+use smithay::reexports::wayland_server::backend::ObjectId;
 use smithay::reexports::wayland_server::protocol::wl_output;
 use smithay::reexports::wayland_server::{
     Client, DataInit, Dispatch, DisplayHandle, GlobalDispatch, New, Resource,
@@ -441,18 +441,11 @@ impl GlobalDispatch<ZwlrForeignToplevelManagerV1, (), SessionState> for SessionS
     }
 }
 
-impl Dispatch<ZwlrForeignToplevelManagerV1, ForeignToplevelManagerData, SessionState>
-    for SessionState
-{
-    fn request(
-        state: &mut SessionState,
-        _client: &Client,
-        manager: &ZwlrForeignToplevelManagerV1,
-        request: zwlr_foreign_toplevel_manager_v1::Request,
-        data: &ForeignToplevelManagerData,
-        _dh: &DisplayHandle,
-        _data_init: &mut DataInit<'_, SessionState>,
-    ) {
+dispatch_request_destroyed!(
+    ZwlrForeignToplevelManagerV1,
+    zwlr_foreign_toplevel_manager_v1::Request,
+    ForeignToplevelManagerData,
+    |state, _client, manager, request, data, _dh, _data_init| {
         if let zwlr_foreign_toplevel_manager_v1::Request::Stop = request {
             if data.stopped.swap(true, Ordering::AcqRel) {
                 return;
@@ -460,30 +453,17 @@ impl Dispatch<ZwlrForeignToplevelManagerV1, ForeignToplevelManagerData, SessionS
             state.foreign_toplevel_remove_manager(&manager.id(), data.connection);
             manager.finished();
         }
-    }
-
-    fn destroyed(
-        state: &mut SessionState,
-        _client_id: ClientId,
-        resource: &ZwlrForeignToplevelManagerV1,
-        data: &ForeignToplevelManagerData,
-    ) {
+    },
+    |state, _client_id, resource, data| {
         state.foreign_toplevel_remove_manager(&resource.id(), data.connection);
     }
-}
+);
 
-impl Dispatch<ZwlrForeignToplevelHandleV1, ForeignToplevelHandleData, SessionState>
-    for SessionState
-{
-    fn request(
-        state: &mut SessionState,
-        client: &Client,
-        handle: &ZwlrForeignToplevelHandleV1,
-        request: zwlr_foreign_toplevel_handle_v1::Request,
-        data: &ForeignToplevelHandleData,
-        _dh: &DisplayHandle,
-        _data_init: &mut DataInit<'_, SessionState>,
-    ) {
+dispatch_request_destroyed!(
+    ZwlrForeignToplevelHandleV1,
+    zwlr_foreign_toplevel_handle_v1::Request,
+    ForeignToplevelHandleData,
+    |state, client, handle, request, data, _dh, _data_init| {
         let active = handle.is_alive()
             && !data.closed.load(Ordering::Acquire)
             && state.foreign_toplevel_handle_active(&handle.id(), data);
@@ -607,17 +587,11 @@ impl Dispatch<ZwlrForeignToplevelHandleV1, ForeignToplevelHandleData, SessionSta
             }
             _ => {}
         }
-    }
-
-    fn destroyed(
-        state: &mut SessionState,
-        _client_id: ClientId,
-        resource: &ZwlrForeignToplevelHandleV1,
-        data: &ForeignToplevelHandleData,
-    ) {
+    },
+    |state, _client_id, resource, data| {
         if let Some(data) = resource.data::<ForeignToplevelHandleData>() {
             data.closed.store(true, Ordering::Release);
         }
         state.foreign_toplevel_remove_handle(&resource.id(), data);
     }
-}
+);

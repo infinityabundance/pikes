@@ -18,7 +18,7 @@ use smithay::reexports::wayland_protocols_wlr::data_control::v1::server::{
     zwlr_data_control_offer_v1::{self, ZwlrDataControlOfferV1},
     zwlr_data_control_source_v1::{self, ZwlrDataControlSourceV1},
 };
-use smithay::reexports::wayland_server::backend::{ClientId, ObjectId};
+use smithay::reexports::wayland_server::backend::ObjectId;
 use smithay::reexports::wayland_server::protocol::{
     wl_data_device, wl_data_device_manager, wl_data_offer, wl_data_source, wl_seat,
 };
@@ -1049,16 +1049,11 @@ impl SessionState {
 macro_rules! plain_selection_manager_dispatch {
     ($manager:ty, $data:ty, $module:ident, $create:ident, $get_device:ident, $kind:ident,
      $source_data:ident, $source_handle:ident, $device_data:ident, $device_ref:ident) => {
-        impl Dispatch<$manager, $data, SessionState> for SessionState {
-            fn request(
-                state: &mut SessionState,
-                _client: &Client,
-                _manager: &$manager,
-                request: $module::Request,
-                data: &$data,
-                _dh: &DisplayHandle,
-                data_init: &mut DataInit<'_, SessionState>,
-            ) {
+        dispatch_request!(
+            $manager,
+            $module::Request,
+            $data,
+            |state, _client, _manager, request, data, _dh, data_init| {
                 match request {
                     $module::Request::$create { id } => {
                         let source = data_init.init(id, $source_data);
@@ -1087,22 +1082,17 @@ macro_rules! plain_selection_manager_dispatch {
                     _ => {}
                 }
             }
-        }
+        );
     };
 }
 
 macro_rules! control_selection_manager_dispatch {
     ($manager:ty, $data:ty, $module:ident, $source_handle:ident, $device_ref:ident) => {
-        impl Dispatch<$manager, $data, SessionState> for SessionState {
-            fn request(
-                state: &mut SessionState,
-                _client: &Client,
-                _manager: &$manager,
-                request: $module::Request,
-                data: &$data,
-                _dh: &DisplayHandle,
-                data_init: &mut DataInit<'_, SessionState>,
-            ) {
+        dispatch_request!(
+            $manager,
+            $module::Request,
+            $data,
+            |state, _client, _manager, request, data, _dh, data_init| {
                 match request {
                     $module::Request::CreateDataSource { id } => {
                         let source = data_init.init(
@@ -1140,22 +1130,17 @@ macro_rules! control_selection_manager_dispatch {
                     _ => {}
                 }
             }
-        }
+        );
     };
 }
 
 macro_rules! plain_selection_device_dispatch {
     ($device:ty, $data:ty, $module:ident, $kind:ident, $remove:ident) => {
-        impl Dispatch<$device, $data, SessionState> for SessionState {
-            fn request(
-                state: &mut SessionState,
-                _client: &Client,
-                device: &$device,
-                request: $module::Request,
-                data: &$data,
-                _dh: &DisplayHandle,
-                _data_init: &mut DataInit<'_, SessionState>,
-            ) {
+        dispatch_request_destroyed!(
+            $device,
+            $module::Request,
+            $data,
+            |state, _client, device, request, data, _dh, _data_init| {
                 match request {
                     $module::Request::SetSelection { source, serial } => {
                         state.selection_set_owner(
@@ -1172,32 +1157,21 @@ macro_rules! plain_selection_device_dispatch {
                     }
                     _ => {}
                 }
-            }
-
-            fn destroyed(
-                state: &mut SessionState,
-                _client_id: ClientId,
-                resource: &$device,
-                _data: &$data,
-            ) {
+            },
+            |state, _client_id, resource, _data| {
                 state.selection_remove_device(&resource.id());
             }
-        }
+        );
     };
 }
 
 macro_rules! control_selection_device_dispatch {
     ($device:ty, $module:ident, $require_v2:literal) => {
-        impl Dispatch<$device, ControlDeviceData, SessionState> for SessionState {
-            fn request(
-                state: &mut SessionState,
-                _client: &Client,
-                device: &$device,
-                request: $module::Request,
-                data: &ControlDeviceData,
-                _dh: &DisplayHandle,
-                _data_init: &mut DataInit<'_, SessionState>,
-            ) {
+        dispatch_request_destroyed!(
+            $device,
+            $module::Request,
+            ControlDeviceData,
+            |state, _client, device, request, data, _dh, _data_init| {
                 match request {
                     $module::Request::SetSelection { source, .. } => {
                         if data.authorized {
@@ -1224,32 +1198,21 @@ macro_rules! control_selection_device_dispatch {
                     }
                     _ => {}
                 }
-            }
-
-            fn destroyed(
-                state: &mut SessionState,
-                _client_id: ClientId,
-                resource: &$device,
-                _data: &ControlDeviceData,
-            ) {
+            },
+            |state, _client_id, resource, _data| {
                 state.selection_remove_device(&resource.id());
             }
-        }
+        );
     };
 }
 
 macro_rules! selection_source_dispatch {
     ($source:ty, $data:ty, $module:ident) => {
-        impl Dispatch<$source, $data, SessionState> for SessionState {
-            fn request(
-                state: &mut SessionState,
-                _client: &Client,
-                source: &$source,
-                request: $module::Request,
-                _data: &$data,
-                _dh: &DisplayHandle,
-                _data_init: &mut DataInit<'_, SessionState>,
-            ) {
+        dispatch_request_destroyed!(
+            $source,
+            $module::Request,
+            $data,
+            |state, _client, source, request, _data, _dh, _data_init| {
                 match request {
                     $module::Request::Offer { mime_type } => {
                         state.selection_source_offer(&source.id(), &mime_type);
@@ -1259,32 +1222,21 @@ macro_rules! selection_source_dispatch {
                     }
                     _ => {}
                 }
-            }
-
-            fn destroyed(
-                state: &mut SessionState,
-                _client_id: ClientId,
-                resource: &$source,
-                _data: &$data,
-            ) {
+            },
+            |state, _client_id, resource, _data| {
                 state.selection_remove_source(&resource.id(), false, true);
             }
-        }
+        );
     };
 }
 
 macro_rules! control_selection_source_dispatch {
     ($source:ty, $module:ident) => {
-        impl Dispatch<$source, ControlSourceData, SessionState> for SessionState {
-            fn request(
-                state: &mut SessionState,
-                _client: &Client,
-                source: &$source,
-                request: $module::Request,
-                data: &ControlSourceData,
-                _dh: &DisplayHandle,
-                _data_init: &mut DataInit<'_, SessionState>,
-            ) {
+        dispatch_request_destroyed!(
+            $source,
+            $module::Request,
+            ControlSourceData,
+            |state, _client, source, request, data, _dh, _data_init| {
                 match request {
                     $module::Request::Offer { mime_type } => {
                         if data.authorized {
@@ -1296,32 +1248,21 @@ macro_rules! control_selection_source_dispatch {
                     }
                     _ => {}
                 }
-            }
-
-            fn destroyed(
-                state: &mut SessionState,
-                _client_id: ClientId,
-                resource: &$source,
-                _data: &ControlSourceData,
-            ) {
+            },
+            |state, _client_id, resource, _data| {
                 state.selection_remove_source(&resource.id(), false, true);
             }
-        }
+        );
     };
 }
 
 macro_rules! selection_offer_dispatch {
     ($offer:ty, $module:ident) => {
-        impl Dispatch<$offer, OfferData, SessionState> for SessionState {
-            fn request(
-                state: &mut SessionState,
-                _client: &Client,
-                offer: &$offer,
-                request: $module::Request,
-                _data: &OfferData,
-                _dh: &DisplayHandle,
-                _data_init: &mut DataInit<'_, SessionState>,
-            ) {
+        dispatch_request_destroyed!(
+            $offer,
+            $module::Request,
+            OfferData,
+            |state, _client, offer, request, _data, _dh, _data_init| {
                 match request {
                     $module::Request::Receive { mime_type, fd } => {
                         state.selection_offer_receive(&offer.id(), &mime_type, fd);
@@ -1331,18 +1272,12 @@ macro_rules! selection_offer_dispatch {
                     }
                     _ => {}
                 }
-            }
-
-            fn destroyed(
-                state: &mut SessionState,
-                _client_id: ClientId,
-                resource: &$offer,
-                data: &OfferData,
-            ) {
+            },
+            |state, _client_id, resource, data| {
                 state.selection_offer_destroyed(&resource.id(), data.connection);
                 state.refresh_selection_offers();
             }
-        }
+        );
     };
 }
 
@@ -1395,16 +1330,11 @@ plain_selection_device_dispatch!(
     Release
 );
 
-impl Dispatch<wl_data_source::WlDataSource, DataSourceData, SessionState> for SessionState {
-    fn request(
-        state: &mut SessionState,
-        _client: &Client,
-        source: &wl_data_source::WlDataSource,
-        request: wl_data_source::Request,
-        _data: &DataSourceData,
-        _dh: &DisplayHandle,
-        _data_init: &mut DataInit<'_, SessionState>,
-    ) {
+dispatch_request_destroyed!(
+    wl_data_source::WlDataSource,
+    wl_data_source::Request,
+    DataSourceData,
+    |state, _client, source, request, _data, _dh, _data_init| {
         match request {
             wl_data_source::Request::Offer { mime_type } => {
                 state.selection_source_offer(&source.id(), &mime_type);
@@ -1422,28 +1352,17 @@ impl Dispatch<wl_data_source::WlDataSource, DataSourceData, SessionState> for Se
             }
             _ => {}
         }
-    }
-
-    fn destroyed(
-        state: &mut SessionState,
-        _client_id: ClientId,
-        resource: &wl_data_source::WlDataSource,
-        _data: &DataSourceData,
-    ) {
+    },
+    |state, _client_id, resource, _data| {
         state.selection_remove_source(&resource.id(), false, true);
     }
-}
+);
 
-impl Dispatch<wl_data_offer::WlDataOffer, OfferData, SessionState> for SessionState {
-    fn request(
-        state: &mut SessionState,
-        _client: &Client,
-        offer: &wl_data_offer::WlDataOffer,
-        request: wl_data_offer::Request,
-        _data: &OfferData,
-        _dh: &DisplayHandle,
-        _data_init: &mut DataInit<'_, SessionState>,
-    ) {
+dispatch_request_destroyed!(
+    wl_data_offer::WlDataOffer,
+    wl_data_offer::Request,
+    OfferData,
+    |state, _client, offer, request, _data, _dh, _data_init| {
         match request {
             wl_data_offer::Request::Accept { mime_type, .. } => {
                 state.selection_device_offer_target(&offer.id(), mime_type.as_deref());
@@ -1456,18 +1375,12 @@ impl Dispatch<wl_data_offer::WlDataOffer, OfferData, SessionState> for SessionSt
             }
             _ => {}
         }
-    }
-
-    fn destroyed(
-        state: &mut SessionState,
-        _client_id: ClientId,
-        resource: &wl_data_offer::WlDataOffer,
-        data: &OfferData,
-    ) {
+    },
+    |state, _client_id, resource, data| {
         state.selection_offer_destroyed(&resource.id(), data.connection);
         state.refresh_selection_offers();
     }
-}
+);
 
 connection_global_dispatch!(ZwpPrimarySelectionDeviceManagerV1, PrimaryManagerData);
 plain_selection_manager_dispatch!(

@@ -59,7 +59,7 @@
 //! a subtracted hole with no nearer allowed candidate; the pointer therefore
 //! never leaves the allowed region.
 
-use smithay::reexports::wayland_server::backend::{ClientId, ObjectId};
+use smithay::reexports::wayland_server::backend::ObjectId;
 use smithay::reexports::wayland_server::protocol::{
     wl_pointer::WlPointer, wl_region::WlRegion, wl_surface::WlSurface,
 };
@@ -169,18 +169,11 @@ authority_global!(ZwpPointerConstraintsV1, POINTER_CONSTRAINTS_VERSION);
 
 connection_global_dispatch!(ZwpPointerConstraintsV1, PointerConstraintsManagerData);
 
-impl Dispatch<ZwpPointerConstraintsV1, PointerConstraintsManagerData, SessionState>
-    for SessionState
-{
-    fn request(
-        state: &mut SessionState,
-        client: &Client,
-        manager: &ZwpPointerConstraintsV1,
-        request: zwp_pointer_constraints_v1::Request,
-        data: &PointerConstraintsManagerData,
-        _dh: &DisplayHandle,
-        data_init: &mut DataInit<'_, SessionState>,
-    ) {
+dispatch_request!(
+    ZwpPointerConstraintsV1,
+    zwp_pointer_constraints_v1::Request,
+    PointerConstraintsManagerData,
+    |state, client, manager, request, data, _dh, data_init| {
         match request {
             zwp_pointer_constraints_v1::Request::Destroy => {}
             zwp_pointer_constraints_v1::Request::LockPointer {
@@ -236,18 +229,13 @@ impl Dispatch<ZwpPointerConstraintsV1, PointerConstraintsManagerData, SessionSta
             _ => {}
         }
     }
-}
+);
 
-impl Dispatch<ZwpLockedPointerV1, PointerConstraintData, SessionState> for SessionState {
-    fn request(
-        state: &mut SessionState,
-        client: &Client,
-        locked: &ZwpLockedPointerV1,
-        request: zwp_locked_pointer_v1::Request,
-        data: &PointerConstraintData,
-        _dh: &DisplayHandle,
-        _data_init: &mut DataInit<'_, SessionState>,
-    ) {
+dispatch_request_destroyed!(
+    ZwpLockedPointerV1,
+    zwp_locked_pointer_v1::Request,
+    PointerConstraintData,
+    |state, client, locked, request, data, _dh, _data_init| {
         match request {
             zwp_locked_pointer_v1::Request::Destroy => {
                 state.pointer_constraint_removed(&locked.id(), data.connection);
@@ -273,28 +261,17 @@ impl Dispatch<ZwpLockedPointerV1, PointerConstraintData, SessionState> for Sessi
             }
             _ => {}
         }
-    }
-
-    fn destroyed(
-        state: &mut SessionState,
-        _client_id: ClientId,
-        resource: &ZwpLockedPointerV1,
-        data: &PointerConstraintData,
-    ) {
+    },
+    |state, _client_id, resource, data| {
         state.pointer_constraint_removed(&resource.id(), data.connection);
     }
-}
+);
 
-impl Dispatch<ZwpConfinedPointerV1, PointerConstraintData, SessionState> for SessionState {
-    fn request(
-        state: &mut SessionState,
-        client: &Client,
-        confined: &ZwpConfinedPointerV1,
-        request: zwp_confined_pointer_v1::Request,
-        data: &PointerConstraintData,
-        _dh: &DisplayHandle,
-        _data_init: &mut DataInit<'_, SessionState>,
-    ) {
+dispatch_request_destroyed!(
+    ZwpConfinedPointerV1,
+    zwp_confined_pointer_v1::Request,
+    PointerConstraintData,
+    |state, client, confined, request, data, _dh, _data_init| {
         match request {
             zwp_confined_pointer_v1::Request::Destroy => {
                 state.pointer_constraint_removed(&confined.id(), data.connection);
@@ -309,17 +286,11 @@ impl Dispatch<ZwpConfinedPointerV1, PointerConstraintData, SessionState> for Ses
             }
             _ => {}
         }
-    }
-
-    fn destroyed(
-        state: &mut SessionState,
-        _client_id: ClientId,
-        resource: &ZwpConfinedPointerV1,
-        data: &PointerConstraintData,
-    ) {
+    },
+    |state, _client_id, resource, data| {
         state.pointer_constraint_removed(&resource.id(), data.connection);
     }
-}
+);
 
 fn constraint_region_from_wl(region: &WlRegion, client: &Client) -> Option<SurfaceInputRegion> {
     if !region.is_alive()

@@ -50,7 +50,7 @@
 
 use std::time::{Duration, Instant};
 
-use smithay::reexports::wayland_server::backend::{ClientId, ObjectId};
+use smithay::reexports::wayland_server::backend::ObjectId;
 use smithay::reexports::wayland_server::protocol::wl_seat::WlSeat;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::reexports::wayland_server::{
@@ -514,16 +514,11 @@ impl GlobalDispatch<ExtIdleNotifierV1, (), SessionState> for SessionState {
     }
 }
 
-impl Dispatch<ExtIdleNotifierV1, IdleManagerData, SessionState> for SessionState {
-    fn request(
-        state: &mut SessionState,
-        _client: &Client,
-        manager: &ExtIdleNotifierV1,
-        request: ext_idle_notifier_v1::Request,
-        data: &IdleManagerData,
-        _dh: &DisplayHandle,
-        data_init: &mut DataInit<'_, SessionState>,
-    ) {
+dispatch_request_destroyed!(
+    ExtIdleNotifierV1,
+    ext_idle_notifier_v1::Request,
+    IdleManagerData,
+    |state, _client, manager, request, data, _dh, data_init| {
         match request {
             ext_idle_notifier_v1::Request::Destroy => {
                 state.idle_manager_removed(&manager.id(), data.connection);
@@ -552,42 +547,25 @@ impl Dispatch<ExtIdleNotifierV1, IdleManagerData, SessionState> for SessionState
             }
             _ => {}
         }
-    }
-
-    fn destroyed(
-        state: &mut SessionState,
-        _client_id: ClientId,
-        resource: &ExtIdleNotifierV1,
-        data: &IdleManagerData,
-    ) {
+    },
+    |state, _client_id, resource, data| {
         state.idle_manager_removed(&resource.id(), data.connection);
     }
-}
+);
 
-impl Dispatch<ExtIdleNotificationV1, IdleNotificationData, SessionState> for SessionState {
-    fn request(
-        state: &mut SessionState,
-        _client: &Client,
-        _notification: &ExtIdleNotificationV1,
-        request: ext_idle_notification_v1::Request,
-        data: &IdleNotificationData,
-        _dh: &DisplayHandle,
-        _data_init: &mut DataInit<'_, SessionState>,
-    ) {
+dispatch_request_destroyed!(
+    ExtIdleNotificationV1,
+    ext_idle_notification_v1::Request,
+    IdleNotificationData,
+    |state, _client, _notification, request, data, _dh, _data_init| {
         if let ext_idle_notification_v1::Request::Destroy = request {
             state.idle_notification_removed(data.id, data.connection);
         }
-    }
-
-    fn destroyed(
-        state: &mut SessionState,
-        _client_id: ClientId,
-        _resource: &ExtIdleNotificationV1,
-        data: &IdleNotificationData,
-    ) {
+    },
+    |state, _client_id, _resource, data| {
         state.idle_notification_removed(data.id, data.connection);
     }
-}
+);
 
 impl GlobalDispatch<ZwpIdleInhibitManagerV1, (), SessionState> for SessionState {
     fn bind(
@@ -614,16 +592,11 @@ impl GlobalDispatch<ZwpIdleInhibitManagerV1, (), SessionState> for SessionState 
     }
 }
 
-impl Dispatch<ZwpIdleInhibitManagerV1, IdleInhibitManagerData, SessionState> for SessionState {
-    fn request(
-        state: &mut SessionState,
-        _client: &Client,
-        manager: &ZwpIdleInhibitManagerV1,
-        request: zwp_idle_inhibit_manager_v1::Request,
-        data: &IdleInhibitManagerData,
-        _dh: &DisplayHandle,
-        data_init: &mut DataInit<'_, SessionState>,
-    ) {
+dispatch_request_destroyed!(
+    ZwpIdleInhibitManagerV1,
+    zwp_idle_inhibit_manager_v1::Request,
+    IdleInhibitManagerData,
+    |state, _client, manager, request, data, _dh, data_init| {
         match request {
             zwp_idle_inhibit_manager_v1::Request::Destroy => {
                 state.idle_inhibit_manager_removed(&manager.id(), data.connection);
@@ -634,41 +607,24 @@ impl Dispatch<ZwpIdleInhibitManagerV1, IdleInhibitManagerData, SessionState> for
             }
             _ => {}
         }
-    }
-
-    fn destroyed(
-        state: &mut SessionState,
-        _client_id: ClientId,
-        resource: &ZwpIdleInhibitManagerV1,
-        data: &IdleInhibitManagerData,
-    ) {
+    },
+    |state, _client_id, resource, data| {
         state.idle_inhibit_manager_removed(&resource.id(), data.connection);
     }
-}
+);
 
-impl Dispatch<ZwpIdleInhibitorV1, IdleInhibitorData, SessionState> for SessionState {
-    fn request(
-        state: &mut SessionState,
-        _client: &Client,
-        _inhibitor: &ZwpIdleInhibitorV1,
-        request: zwp_idle_inhibitor_v1::Request,
-        data: &IdleInhibitorData,
-        _dh: &DisplayHandle,
-        _data_init: &mut DataInit<'_, SessionState>,
-    ) {
+dispatch_request_destroyed!(
+    ZwpIdleInhibitorV1,
+    zwp_idle_inhibitor_v1::Request,
+    IdleInhibitorData,
+    |state, _client, _inhibitor, request, data, _dh, _data_init| {
         if let zwp_idle_inhibitor_v1::Request::Destroy = request {
             let now_ms = state.monotonic_ms();
             state.idle_inhibitor_removed(data.id, data.connection, now_ms);
         }
-    }
-
-    fn destroyed(
-        state: &mut SessionState,
-        _client_id: ClientId,
-        _resource: &ZwpIdleInhibitorV1,
-        data: &IdleInhibitorData,
-    ) {
+    },
+    |state, _client_id, _resource, data| {
         let now_ms = state.monotonic_ms();
         state.idle_inhibitor_removed(data.id, data.connection, now_ms);
     }
-}
+);

@@ -1,142 +1,9 @@
 //! Session authority: owns Wayland connections, protocol state, committed
 //! scene snapshots, worker epochs and recovery. Never renders frames.
 
-/// Register a global whose manager object carries only a unit data marker.
-macro_rules! unit_global_dispatch {
-    ($interface:ty, $data:expr) => {
-        impl GlobalDispatch<$interface, (), SessionState> for SessionState {
-            fn bind(
-                _state: &mut SessionState,
-                _dh: &DisplayHandle,
-                _client: &Client,
-                resource: New<$interface>,
-                _global_data: &(),
-                data_init: &mut DataInit<'_, SessionState>,
-            ) {
-                data_init.init(resource, $data);
-            }
-        }
-    };
-}
-
-/// Register a global whose manager object records the binding connection.
-macro_rules! connection_global_dispatch {
-    ($interface:ty, $data:ident) => {
-        impl GlobalDispatch<$interface, (), SessionState> for SessionState {
-            fn bind(
-                _state: &mut SessionState,
-                _dh: &DisplayHandle,
-                client: &Client,
-                resource: New<$interface>,
-                _global_data: &(),
-                data_init: &mut DataInit<'_, SessionState>,
-            ) {
-                data_init.init(
-                    resource,
-                    $data {
-                        connection: $crate::session::window_identity::client_connection(client),
-                    },
-                );
-            }
-        }
-    };
-}
-
-macro_rules! debug_data {
-    ($($ty:ty => $name:expr),* $(,)?) => {
-        $(impl std::fmt::Debug for $ty {
-            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                f.write_str($name)
-            }
-        })*
-    };
-}
-
-/// Dispatch a resource whose only request is `destroy` and whose removal is
-/// keyed by `(object id, connection)`.
-macro_rules! destroy_dispatch {
-    ($interface:ty, $module:ident, $data:ty, $removed:ident) => {
-        impl Dispatch<$interface, $data, SessionState> for SessionState {
-            fn request(
-                state: &mut SessionState,
-                _client: &Client,
-                resource: &$interface,
-                request: $module::Request,
-                data: &$data,
-                _dh: &DisplayHandle,
-                _data_init: &mut DataInit<'_, SessionState>,
-            ) {
-                #[allow(unreachable_patterns)]
-                match request {
-                    $module::Request::Destroy => {
-                        state.$removed(&resource.id(), data.connection);
-                    }
-                    _ => {}
-                }
-            }
-
-            fn destroyed(
-                state: &mut SessionState,
-                _client_id: smithay::reexports::wayland_server::backend::ClientId,
-                resource: &$interface,
-                data: &$data,
-            ) {
-                state.$removed(&resource.id(), data.connection);
-            }
-        }
-    };
-}
-
-/// Register one versioned authority global.
-macro_rules! authority_global {
-    ($interface:ty, $version:expr) => {
-        pub(super) fn create_global(dh: &DisplayHandle) {
-            let _ = dh.create_global::<SessionState, $interface, ()>($version, ());
-        }
-    };
-}
-
-/// Protocol record owned by one accepted client connection.
-pub(super) trait ConnectionOwned {
-    fn connection(&self) -> ConnectionId;
-}
-
-macro_rules! connection_owned {
-    ($($ty:ty),* $(,)?) => {
-        $(impl $crate::session::ConnectionOwned for $ty {
-            fn connection(&self) -> $crate::core::ConnectionId {
-                self.connection
-            }
-        })*
-    };
-}
-
-/// True when `records` is below both the session-wide and per-connection
-/// protocol object bounds.
-pub(super) fn connection_capacity_allowed<'a, T: ConnectionOwned + 'a>(
-    records: impl Iterator<Item = &'a T>,
-    connection: ConnectionId,
-    max_total: usize,
-    max_per_connection: usize,
-) -> bool {
-    let mut total = 0usize;
-    let mut per_connection = 0usize;
-    for record in records {
-        total += 1;
-        if record.connection() == connection {
-            per_connection += 1;
-        }
-    }
-    total < max_total && per_connection < max_per_connection
-}
-
-/// Drop every record owned by `connection` (no-op when none match).
-pub(super) fn retain_other_connections<T: ConnectionOwned>(
-    records: &mut Vec<T>,
-    connection: ConnectionId,
-) {
-    records.retain(|record| record.connection() != connection);
-}
+#[macro_use]
+mod protocol;
+pub(super) use protocol::{connection_capacity_allowed, retain_other_connections, ConnectionOwned};
 
 mod activation;
 mod adapter_ipc;
@@ -168,6 +35,7 @@ mod shortcuts_inhibit;
 mod snapshot;
 mod status;
 mod surface;
+mod surface_hints;
 mod trust;
 mod virtual_pointer;
 mod wayland;
@@ -669,6 +537,7 @@ pub(crate) struct XdgSurfaceRecord {
 /// Bound a client-supplied label for authority storage: drop control
 /// characters (no terminal/log injection) and truncate on a UTF-8 boundary to
 /// at most `max_bytes`.
+#[inline(never)]
 pub(super) fn bounded_label(input: &str, max_bytes: usize) -> String {
     let mut out = String::new();
     for ch in input.chars() {
@@ -1301,6 +1170,7 @@ pub struct SessionState {
     pub(crate) screencopy: screencopy::ScreencopyState,
     pub(crate) virtual_pointer: virtual_pointer::VirtualPointerState,
     presentation: presentation::PresentationState,
+    pub(crate) surface_hints: surface_hints::SurfaceHintsState,
     pub(crate) idle: idle::IdleAuthority,
     pub(crate) focus_grab: focus_grab::FocusGrabState,
     pub(crate) foreign_toplevel: foreign_toplevel::ForeignToplevelState,
@@ -1557,6 +1427,7 @@ impl SessionState {
         self.input.lock_active() || self.session_locked()
     }
 
+    #[inline(never)]
     fn set_last_error(&mut self, msg: impl Into<String>) {
         self.last_worker_error = msg.into();
     }
@@ -2390,6 +2261,7 @@ impl SessionState {
         }
     }
 
+    #[inline(never)]
     fn snapshot_clone_failed(&mut self, error: std::io::Error, what: &str) -> bool {
         self.set_last_error(format!("{what} snapshot clone: {error}"));
         false
@@ -3551,6 +3423,7 @@ impl SessionState {
             self.forget_pointer_constraints_connection(connection);
             self.forget_virtual_pointer_connection(connection);
             self.forget_presentation_connection(connection);
+            self.forget_surface_hints_connection(connection);
             self.forget_global_shortcuts_connection(connection);
             self.forget_idle_connection(connection);
             self.forget_screencopy_connection(connection);
@@ -3577,6 +3450,7 @@ impl SessionState {
         self.forget_focus_grab_surface(key);
         self.forget_shortcuts_inhibit_surface(key);
         self.forget_pointer_constraints_surface(key);
+        self.forget_surface_hints_surface(key);
         self.forget_idle_surface(key);
         let child_keys = self.retire_child_keys(key, !self.is_layer_key(key));
         self.remove_surface_key_inner(key);
@@ -4978,6 +4852,7 @@ impl SessionState {
         pending: &mut Vec<presentation::FeedbackRecord>,
     ) {
         self.apply_pointer_constraint_commit(key);
+        self.apply_surface_hints_commit(key);
         self.committed_surfaces.insert(key);
         let (buffer, callbacks, damage) = damage::take_surface_commit_state(surface);
         let is_layer = self.layer_records.contains_key(&surface.id());
@@ -5895,6 +5770,7 @@ pub fn run_session(mut config: SessionConfig) -> Result<(), String> {
     screencopy::create_global(&dh);
     virtual_pointer::create_global(&dh);
     presentation::create_global(&dh);
+    surface_hints::create_globals(&dh);
     idle::create_global(&dh);
     let output_manager_state = OutputManagerState::new_with_xdg_output::<SessionState>(&dh);
 
@@ -5965,6 +5841,7 @@ pub fn run_session(mut config: SessionConfig) -> Result<(), String> {
         screencopy: screencopy::ScreencopyState::default(),
         virtual_pointer: virtual_pointer::VirtualPointerState::default(),
         presentation: presentation::PresentationState::default(),
+        surface_hints: surface_hints::SurfaceHintsState::default(),
         idle: idle::IdleAuthority::default(),
         focus_grab: focus_grab::FocusGrabState::default(),
         foreign_toplevel: foreign_toplevel::ForeignToplevelState::default(),
@@ -6500,6 +6377,7 @@ mod tests {
         screencopy::create_global(&dh);
         virtual_pointer::create_global(&dh);
         presentation::create_global(&dh);
+        surface_hints::create_globals(&dh);
         let output_manager_state = OutputManagerState::new_with_xdg_output::<SessionState>(&dh);
         let output = Output::new(
             "HEADLESS-1".to_string(),
@@ -6555,6 +6433,7 @@ mod tests {
             screencopy: screencopy::ScreencopyState::default(),
             virtual_pointer: virtual_pointer::VirtualPointerState::default(),
             presentation: presentation::PresentationState::default(),
+            surface_hints: surface_hints::SurfaceHintsState::default(),
             idle: idle::IdleAuthority::default(),
             focus_grab: focus_grab::FocusGrabState::default(),
             foreign_toplevel: foreign_toplevel::ForeignToplevelState::default(),

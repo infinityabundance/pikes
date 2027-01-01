@@ -66,7 +66,7 @@ mod generated {
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use smithay::reexports::wayland_server::backend::{ClientId, ObjectId};
+use smithay::reexports::wayland_server::backend::ObjectId;
 use smithay::reexports::wayland_server::{
     Client, DataInit, Dispatch, DisplayHandle, GlobalDispatch, New, Resource,
 };
@@ -368,18 +368,11 @@ impl GlobalDispatch<HyprlandGlobalShortcutsManagerV1, (), SessionState> for Sess
     }
 }
 
-impl Dispatch<HyprlandGlobalShortcutsManagerV1, GlobalShortcutManagerData, SessionState>
-    for SessionState
-{
-    fn request(
-        state: &mut SessionState,
-        _client: &Client,
-        manager: &HyprlandGlobalShortcutsManagerV1,
-        request: hyprland_global_shortcuts_manager_v1::Request,
-        data: &GlobalShortcutManagerData,
-        _dh: &DisplayHandle,
-        data_init: &mut DataInit<'_, SessionState>,
-    ) {
+dispatch_request_destroyed!(
+    HyprlandGlobalShortcutsManagerV1,
+    hyprland_global_shortcuts_manager_v1::Request,
+    GlobalShortcutManagerData,
+    |state, _client, manager, request, data, _dh, data_init| {
         match request {
             hyprland_global_shortcuts_manager_v1::Request::RegisterShortcut {
                 shortcut,
@@ -437,17 +430,11 @@ impl Dispatch<HyprlandGlobalShortcutsManagerV1, GlobalShortcutManagerData, Sessi
                 state.global_shortcut_manager_removed(&manager.id(), data.connection);
             }
         }
-    }
-
-    fn destroyed(
-        state: &mut SessionState,
-        _client_id: ClientId,
-        resource: &HyprlandGlobalShortcutsManagerV1,
-        data: &GlobalShortcutManagerData,
-    ) {
+    },
+    |state, _client_id, resource, data| {
         state.global_shortcut_manager_removed(&resource.id(), data.connection);
     }
-}
+);
 
 destroy_dispatch!(
     HyprlandGlobalShortcutV1,

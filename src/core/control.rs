@@ -114,80 +114,30 @@ pub struct OperationDef {
     pub transport: &'static str,
 }
 
-pub const OPERATIONS: &[OperationDef] = &[
-    OperationDef {
-        name: "capabilities",
-        permission: "read",
-        read_only: true,
-        requires_expected_layout_generation: false,
-        requires_expected_session: false,
-        response_bound_bytes: MAX_CAPABILITIES_BYTES,
-        transport: "local-unix-ctl-socket",
-    },
-    OperationDef {
-        name: "inspect",
-        permission: "read",
-        read_only: true,
-        requires_expected_layout_generation: false,
-        requires_expected_session: false,
-        response_bound_bytes: MAX_INSPECT_BYTES,
-        transport: "local-unix-ctl-socket",
-    },
-    OperationDef {
-        name: "events",
-        permission: "read",
-        read_only: true,
-        requires_expected_layout_generation: false,
-        requires_expected_session: false,
-        response_bound_bytes: MAX_EVENTS_BYTES,
-        transport: "local-unix-ctl-socket",
-    },
-    OperationDef {
-        name: "validate",
-        permission: "read",
-        read_only: true,
-        requires_expected_layout_generation: false,
-        requires_expected_session: false,
-        response_bound_bytes: MAX_MUTATION_RESPONSE_BYTES,
-        transport: "local-unix-ctl-socket",
-    },
-    OperationDef {
-        name: "apply",
-        permission: "authorize_mutate",
-        read_only: false,
-        requires_expected_layout_generation: true,
-        requires_expected_session: true,
-        response_bound_bytes: MAX_MUTATION_RESPONSE_BYTES,
-        transport: "local-unix-ctl-socket",
-    },
-    OperationDef {
-        name: "rollback",
-        permission: "authorize_mutate",
-        read_only: false,
-        requires_expected_layout_generation: true,
-        requires_expected_session: true,
-        response_bound_bytes: MAX_MUTATION_RESPONSE_BYTES,
-        transport: "local-unix-ctl-socket",
-    },
-    OperationDef {
-        name: "capture",
-        permission: "authorize_capture",
-        read_only: true,
-        requires_expected_layout_generation: false,
-        requires_expected_session: false,
-        response_bound_bytes: MAX_CAPTURE_RESPONSE_BYTES,
-        transport: "local-unix-ctl-socket",
-    },
-    OperationDef {
-        name: "input",
-        permission: "authorize_input",
-        read_only: false,
-        requires_expected_layout_generation: false,
-        requires_expected_session: true,
-        response_bound_bytes: MAX_INPUT_RESPONSE_BYTES,
-        transport: "local-unix-ctl-socket",
-    },
-];
+macro_rules! operations {
+    ($($name:literal, $permission:literal, $read_only:literal, $layout:literal, $session:literal, $bound:expr;)*) => {
+        &[$(OperationDef {
+            name: $name,
+            permission: $permission,
+            read_only: $read_only,
+            requires_expected_layout_generation: $layout,
+            requires_expected_session: $session,
+            response_bound_bytes: $bound,
+            transport: "local-unix-ctl-socket",
+        }),*]
+    };
+}
+
+pub const OPERATIONS: &[OperationDef] = operations!(
+    "capabilities", "read", true, false, false, MAX_CAPABILITIES_BYTES;
+    "inspect", "read", true, false, false, MAX_INSPECT_BYTES;
+    "events", "read", true, false, false, MAX_EVENTS_BYTES;
+    "validate", "read", true, false, false, MAX_MUTATION_RESPONSE_BYTES;
+    "apply", "authorize_mutate", false, true, true, MAX_MUTATION_RESPONSE_BYTES;
+    "rollback", "authorize_mutate", false, true, true, MAX_MUTATION_RESPONSE_BYTES;
+    "capture", "authorize_capture", true, false, false, MAX_CAPTURE_RESPONSE_BYTES;
+    "input", "authorize_input", false, false, true, MAX_INPUT_RESPONSE_BYTES;
+);
 
 coded_label_enum! {
     /// Closed authorized target-bound input action vocabulary. Events and journal
@@ -1754,6 +1704,7 @@ pub struct SchemaBuilder {
 }
 
 impl SchemaBuilder {
+    #[inline(never)]
     pub fn new(schema: &'static SchemaDef) -> Self {
         Self {
             schema,
@@ -1764,6 +1715,7 @@ impl SchemaBuilder {
         }
     }
 
+    #[inline(never)]
     fn begin(&mut self, name: &str, kind: &str) -> bool {
         if self.failed {
             return false;
@@ -1802,6 +1754,7 @@ impl SchemaBuilder {
         true
     }
 
+    #[inline(never)]
     pub fn u64(&mut self, name: &str, value: u64) -> &mut Self {
         if self.begin(name, "u64") {
             push_json_u64(&mut self.out, name, value);
@@ -1809,6 +1762,7 @@ impl SchemaBuilder {
         self
     }
 
+    #[inline(never)]
     pub fn i64(&mut self, name: &str, value: i64) -> &mut Self {
         if self.begin(name, "i64") {
             if value.unsigned_abs() > MAX_SAFE_JSON_INTEGER {
@@ -1820,6 +1774,7 @@ impl SchemaBuilder {
         self
     }
 
+    #[inline(never)]
     pub fn bool(&mut self, name: &str, value: bool) -> &mut Self {
         if self.begin(name, "bool") {
             self.out.push_str(if value { "true" } else { "false" });
@@ -1827,6 +1782,7 @@ impl SchemaBuilder {
         self
     }
 
+    #[inline(never)]
     pub fn label(&mut self, name: &str, value: &str) -> &mut Self {
         if self.begin(name, "label") {
             if !valid_label(value) {
@@ -1838,6 +1794,7 @@ impl SchemaBuilder {
         self
     }
 
+    #[inline(never)]
     pub fn null_label(&mut self, name: &str, value: Option<&str>) -> &mut Self {
         if self.begin(name, "null_label") {
             match value {
@@ -1849,6 +1806,7 @@ impl SchemaBuilder {
         self
     }
 
+    #[inline(never)]
     pub fn text(&mut self, name: &str, value: &str) -> &mut Self {
         if self.begin(name, "text") {
             let max = self
@@ -1867,6 +1825,7 @@ impl SchemaBuilder {
         self
     }
 
+    #[inline(never)]
     pub fn raw(&mut self, name: &str, kind: &str, raw: &str) -> &mut Self {
         if self.begin(name, kind) {
             self.out.push_str(raw);
@@ -1874,6 +1833,7 @@ impl SchemaBuilder {
         self
     }
 
+    #[inline(never)]
     pub fn array_objects(&mut self, name: &str, items: &[String]) -> &mut Self {
         if self.begin(name, "array") {
             self.out.push('[');
@@ -1888,6 +1848,7 @@ impl SchemaBuilder {
         self
     }
 
+    #[inline(never)]
     pub fn array_labels(&mut self, name: &str, items: &[&str]) -> &mut Self {
         if self.begin(name, "array") {
             self.out.push('[');
@@ -1911,6 +1872,7 @@ impl SchemaBuilder {
         self
     }
 
+    #[inline(never)]
     pub fn finish(mut self) -> Result<String, String> {
         reject_if(self.failed, "schema builder failed")?;
         for field in &self.schema.fields[self.cursor..] {
@@ -1929,6 +1891,7 @@ impl SchemaBuilder {
 
 /// Canonical bounded error response.
 #[allow(clippy::too_many_arguments)]
+#[inline(never)]
 pub fn render_error_json(
     op: &str,
     code: ControlErrorCode,

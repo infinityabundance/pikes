@@ -20892,3 +20892,55 @@ no host devices, no Python). Artifacts are fresh under `lab/artifacts/`.
   no Verified parity claim; `requirements-v3.tsv`, budgets and adapter
   untouched; full clippy not run (pre-existing unrelated warnings noted in
   D285).
+
+## D287 — Bounded `wp_content_type_manager_v1` and `wp_tearing_control_manager_v1`
+
+- **Commands run (orchestrator, bounded lab).** `./lab/run fmt`
+  (`fmt-1798841185`, exit 0); focused suites (surface_hints 10,
+  architecture_budget 6, input 12, layer_shell 8, presentation 13, screencopy
+  14, session_lock 22/1 ignored, surface_hierarchy 28, virtual_pointer 12, wm
+  31; `shell-1798841190`, 156 passed / 0 failed / 1 ignored); full `./lab/run
+  test` (`test-1798841203`, exit 0, 1,151 passed / 0 failed / 61 ignored);
+  `./lab/run budget` (`budget-1798841281`, `budget_verdict=PASS`); consumer
+  audit (`shell-1798841287`, `verdict=PASS`, unchanged manifest); no live
+  desktop/oracle/comparison run in this increment.
+- **Budget evidence (`budget-1798841281`).** Authority SLOC 52,384/52,400
+  (16 headroom); max module 5,460/6,000; `session/mod.rs` raw 6,873/7,130;
+  `core/control.rs` 2,794/3,400; `control_presentation.rs` 493/500; renderer
+  2,367/2,400; nested presenter 1,339/1,365; adapter Rust 13,364/13,450; Lua
+  shim 2,201/2,250; client presentation 3,166/3,300; deployment
+  72,620/72,800; authority stripped 4,695,400/4,700,000 B (4,600 B headroom);
+  hypr adapter stripped 695,256/695,800 B; deployment stripped
+  6,533,032/6,650,000 B; authority ready RSS 6,328/6,656 KiB; idle CPU 0 ns /
+  0 context switches.
+- **Behavior-preservation evidence.** Consolidation changed only equivalent
+  code: `dispatch_request!`/`dispatch_request_destroyed!` expand to the exact
+  previous `impl Dispatch` signatures, request parameter names, request bodies
+  and `destroyed` bodies for ~27 protocol dispatchers (every arm, guard and
+  error literal unchanged; `selection.rs`'s own macros were rebuilt on the same
+  macros); protocol plumbing (`authority_global!`, `debug_data!`,
+  `connection_global_dispatch!`, `destroy_dispatch!`, `unit_global_dispatch!`,
+  `ConnectionOwned`, `connection_capacity_allowed`,
+  `retain_other_connections`) moved textually to `src/session/protocol.rs` with
+  identical expansion; `operations!` expands to the same eight `OperationDef`
+  rows in the same order with identical fields; `#[inline(never)]` annotations
+  affect only inlining, never output or ordering; unused imports removed. All
+  existing tests pass unchanged; no wire format, error literal, event order or
+  journal format changed.
+- **Protocol semantics/bounds.** Both globals v1; manager `destroy` no-op;
+  per-surface single live association per protocol with manager protocol
+  errors `already_constructed` (0) / `tearing_control_exists` (0); live
+  same-connection surface validation; inert on invalid surface or over-limit
+  (32 session / 8 per connection per protocol); double-buffered
+  `set_content_type` (0..=3) and `set_presentation_hint` (0..=1) applied at the
+  single client `wl_surface.commit` point; unknown enum values ignored without
+  poisoning pending; object `destroy` reverts to default applied on next commit
+  and allows re-creation; `wl_surface` destroy forgets the association;
+  disconnect drops records; no rendering/scanout/tearing effect.
+- **Non-claims.** No content-type-aware presentation, no asynchronous page
+  flip/tearing, no output timing change, no wire-level unknown-enum test (client
+  cannot serialise unknown enum values; covered by module unit tests), no
+  new status counters, no differential/oracle or live `wayland-info`
+  measurement (D282 measured 22 interfaces; current code advertises 28 by
+  construction); no Verified parity claim; `requirements-v3.tsv`, budgets and
+  adapter untouched.

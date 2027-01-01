@@ -191,6 +191,7 @@ impl DiagnoseBuilder {
         }
     }
 
+    #[inline(never)]
     fn prepare(&mut self, name: &str, kind: DiagnoseFieldKind) -> bool {
         if self.failed {
             return false;
@@ -215,6 +216,7 @@ impl DiagnoseBuilder {
         self.cursor += 1;
     }
 
+    #[inline(never)]
     pub fn label(&mut self, name: &str, value: &str) {
         if !self.prepare(name, Label) {
             return;
@@ -233,6 +235,7 @@ impl DiagnoseBuilder {
 
     /// Finish the record. Checks complete schema coverage and the framed byte
     /// bound; returns the bounded body (without `ok\n`/`end\n`).
+    #[inline(never)]
     pub fn finish(mut self) -> String {
         if self.failed
             || self.cursor != DIAGNOSE_FIELDS.len()
@@ -244,6 +247,7 @@ impl DiagnoseBuilder {
     }
 }
 
+#[inline(never)]
 fn fallback_record() -> String {
     let mut out = String::new();
     let _ = writeln!(out, "diagnose_version={DIAGNOSE_VERSION}");

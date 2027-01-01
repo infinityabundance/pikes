@@ -4188,6 +4188,52 @@ claim without evidence. Keep classifications honest and the authority razor-thin
   composite-metadata claim, no differential/live `wayland-info` run (D282
   measured 22 interfaces; current code advertises 26 by construction); no
   Verified parity claim; `requirements-v3.tsv`, budgets and adapter untouched.
+  **D287 `wp_content_type_manager_v1` and `wp_tearing_control_manager_v1`
+  (v1):** both staging per-surface hint protocols are now advertised at v1
+  from one shared bounded mechanism in `src/session/surface_hints.rs`
+  (`HintRecord` keyed by `SurfaceKey` with separate content/tearing slots;
+  protocol macros moved to `src/session/protocol.rs`). `get_surface_content_type`
+  / `get_tearing_control` validate a live same-connection `wl_surface`; a
+  second live object for the same surface raises the protocol error on the
+  manager (`already_constructed` 0 / `tearing_control_exists` 0) and leaves
+  the existing object attached; invalid/dead/foreign surfaces and over-limit
+  creation (32 session / 8 per connection per protocol) leave the new object
+  inert. `set_content_type` (none/photo/video/game) and
+  `set_presentation_hint` (vsync/async) are double-buffered: unknown values are
+  ignored without error and never poison pending state; pending applies on the
+  associated surface's next `wl_surface.commit` (including role-less and
+  bufferless commits via the single commit point); object `destroy` removes
+  the association and reverts to the default (`none`/`vsync`) applied on the
+  next commit, allowing re-creation; manager `destroy` is a no-op; surface
+  destroy drops the association and reconnect id reuse cannot inherit state;
+  disconnect silently drops records. Honest limitation: Pikes has no
+  content-type-aware scanout and never performs asynchronous page flips/
+  tearing, so committed hints are tracked with exact lifecycle semantics but
+  do not alter rendering or output timing (the tearing protocol explicitly
+  allows ignoring the hint). Tests: module unit tests for double-buffering/
+  destroy revert/bounds plus `tests/surface_hints.rs` (7 real-client tests:
+  binds/manager destroy/rebind, content-type values/duplicate error/destroy/
+  recreate/surface destroy/disconnect/bound, tearing values/duplicate error/
+  destroy/recreate/surface destroy/disconnect/bound, two clients/surfaces,
+  commits on mapped and role-less surfaces). Consolidation: shared
+  `dispatch_request!`/`dispatch_request_destroyed!` macros replace ~27 repeated
+  `impl Dispatch` blocks across the protocol modules (identical arms/names/
+  bindings), protocol plumbing moved to `protocol.rs`, `operations!` table
+  macro for `OPERATIONS`, cold-path `#[inline(never)]` outlining and imports
+  cleanup. Fresh orchestrator verification: fmt PASS (`fmt-1798841185`),
+  focused suites 156 passed / 1 ignored (`shell-1798841190`), full
+  `./lab/run test` 1,151/0/61 (`test-1798841203`), budget PASS
+  (`budget-1798841281`): authority 52,384/52,400 (16 headroom), max module
+  5,460/6,000, `session/mod.rs` raw 6,873/7,130, renderer 2,367/2,400, adapter
+  13,364/13,450 unchanged, deployment 72,620/72,800, stripped authority
+  4,695,400/4,700,000 B (4,600 B headroom), deployment stripped
+  6,533,032/6,650,000 B, RSS 6,328/6,656 KiB, idle CPU 0 ns / 0 context
+  switches; consumer audit PASS (`shell-1798841287`, manifest unchanged). No
+  wire-level unknown-enum test (client API cannot send unknown enum values;
+  covered by unit tests), no rendering/timing effect claimed, no
+  differential/live `wayland-info` run (D282 measured 22 interfaces; current
+  code advertises 28 by construction); no Verified parity claim;
+  `requirements-v3.tsv`, budgets and adapter untouched.
 - [ ] **Full-resolution real applications and capture.** Prove at 1440p, 4K and
   5K with real full-screen GTK, Qt, Chromium, wallpaper layer surfaces and
   multiple tiled/overlapping windows, plus capture, resizing, renderer recovery
@@ -4605,15 +4651,17 @@ claim without evidence. Keep classifications honest and the authority razor-thin
   authority relative-motion semantics, so the current missing list is also
   minus `zwp_relative_pointer_manager_v1`; the 18/71 counts remain the
   historical pre-D276..D279 measurement (no new oracle `wayland-info` run).
-  **D283/D284/D285/D286 note:** `zwp_pointer_constraints_v1` (D283),
+  **D283..D287 note:** `zwp_pointer_constraints_v1` (D283),
   `zwlr_screencopy_manager_v1` v3 (D284, wl_shm Xrgb8888 only, no cursor
   overlay/dmabuf), `zwlr_virtual_pointer_manager_v1` v2 (D285, immediate
-  synthetic pointer application, no fabricated axis metadata events) and
+  synthetic pointer application, no fabricated axis metadata events),
   `wp_presentation` v1 (D286, `presented` only from worker acks, refresh/seq
-  zero, flags zero) are now advertised, so the current missing list is also
-  minus those four; the 18/71 counts remain the historical pre-D276..D286
-  measurement (D282 live `wayland-info` measured 22 interfaces; current code
-  advertises 26 by construction, not live-measured). Still
+  zero, flags zero) and `wp_content_type_manager_v1` + 
+  `wp_tearing_control_manager_v1` v1 (D287, tracked hints without scanout or
+  tearing) are now advertised, so the current missing list is also minus those
+  six; the 18/71 counts remain the historical pre-D276..D287 measurement (D282
+  live `wayland-info` measured 22 interfaces; current code advertises 28 by
+  construction, not live-measured). Still
   open: comparison/harness image builds and live comparison run, the named
   workflow rows, protocol closure, and differential parity claims (none
   claimed).
@@ -4649,9 +4697,10 @@ claim without evidence. Keep classifications honest and the authority razor-thin
   `performance_claim=NO`); single TCG timing observation reference 2242 ms /
   candidate 149 ms is not a certification. D283 subsequently added
   `zwp_pointer_constraints_v1`, D284 added `zwlr_screencopy_manager_v1` v3,
-  D285 added `zwlr_virtual_pointer_manager_v1` v2 and D286 added
-  `wp_presentation` v1 in code (26 interfaces by construction; not
-  live-measured in the comparison).
+  D285 added `zwlr_virtual_pointer_manager_v1` v2, D286 added
+  `wp_presentation` v1 and D287 added `wp_content_type_manager_v1` +
+  `wp_tearing_control_manager_v1` v1 in code (28 interfaces by construction;
+  not live-measured in the comparison).
 - [ ] **Fair timing comparison in the same emulator.** Time menu open, workspace
   switch and wallpaper change on Hyprland and Pikes under identical emulated
   hardware, reporting medians and tail observations honestly (emulator/TCG

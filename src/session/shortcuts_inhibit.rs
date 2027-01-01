@@ -262,18 +262,11 @@ connection_global_dispatch!(
     ShortcutsInhibitManagerData
 );
 
-impl Dispatch<ZwpKeyboardShortcutsInhibitManagerV1, ShortcutsInhibitManagerData, SessionState>
-    for SessionState
-{
-    fn request(
-        state: &mut SessionState,
-        client: &Client,
-        manager: &ZwpKeyboardShortcutsInhibitManagerV1,
-        request: zwp_keyboard_shortcuts_inhibit_manager_v1::Request,
-        data: &ShortcutsInhibitManagerData,
-        _dh: &DisplayHandle,
-        data_init: &mut DataInit<'_, SessionState>,
-    ) {
+dispatch_request!(
+    ZwpKeyboardShortcutsInhibitManagerV1,
+    zwp_keyboard_shortcuts_inhibit_manager_v1::Request,
+    ShortcutsInhibitManagerData,
+    |state, client, manager, request, data, _dh, data_init| {
         match request {
             zwp_keyboard_shortcuts_inhibit_manager_v1::Request::Destroy => {}
             zwp_keyboard_shortcuts_inhibit_manager_v1::Request::InhibitShortcuts {
@@ -294,7 +287,7 @@ impl Dispatch<ZwpKeyboardShortcutsInhibitManagerV1, ShortcutsInhibitManagerData,
             _ => {}
         }
     }
-}
+);
 
 destroy_dispatch!(
     ZwpKeyboardShortcutsInhibitorV1,

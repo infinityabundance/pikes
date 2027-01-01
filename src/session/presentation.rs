@@ -170,16 +170,11 @@ impl GlobalDispatch<WpPresentation, (), SessionState> for SessionState {
     }
 }
 
-impl Dispatch<WpPresentation, PresentationData, SessionState> for SessionState {
-    fn request(
-        state: &mut SessionState,
-        client: &Client,
-        _presentation: &WpPresentation,
-        request: wp_presentation::Request,
-        data: &PresentationData,
-        _dh: &DisplayHandle,
-        data_init: &mut DataInit<'_, SessionState>,
-    ) {
+dispatch_request!(
+    WpPresentation,
+    wp_presentation::Request,
+    PresentationData,
+    |state, client, _presentation, request, data, _dh, data_init| {
         match request {
             wp_presentation::Request::Destroy => {}
             wp_presentation::Request::Feedback { surface, callback } => {
@@ -189,22 +184,17 @@ impl Dispatch<WpPresentation, PresentationData, SessionState> for SessionState {
             _ => {}
         }
     }
-}
+);
 
-impl Dispatch<WpPresentationFeedback, (), SessionState> for SessionState {
-    fn request(
-        _state: &mut SessionState,
-        _client: &Client,
-        _feedback: &WpPresentationFeedback,
-        _request: <WpPresentationFeedback as Resource>::Request,
-        _data: &(),
-        _dh: &DisplayHandle,
-        _data_init: &mut DataInit<'_, SessionState>,
-    ) {
+dispatch_request!(
+    WpPresentationFeedback,
+    <WpPresentationFeedback as Resource>::Request,
+    (),
+    |_state, _client, _feedback, _request, _data, _dh, _data_init| {
         // wp_presentation_feedback v1 has no client requests and no client
         // destructor: records are owned by authority commit/disconnect paths.
     }
-}
+);
 
 impl SessionState {
     fn presentation_feedback(

@@ -324,11 +324,13 @@ fn parse_color(value: &str) -> Result<u32, &'static str> {
     u32::from_str_radix(rgb, 16).map_err(|_| "invalid_config")
 }
 
+#[inline(never)]
 fn parse_bound(value: &str, limit: u32) -> Result<u32, &'static str> {
     let n: u32 = value.parse().map_err(|_| "invalid_config")?;
     (n <= limit).then_some(n).ok_or("invalid_config")
 }
 
+#[inline(never)]
 fn parse_config_bool(value: &str) -> Result<bool, &'static str> {
     match value {
         "true" => Ok(true),
@@ -399,6 +401,7 @@ fn parse_adapter_config(entries: &[(String, String)]) -> Result<ParsedAdapterCon
     })
 }
 
+#[inline(never)]
 fn hex_text(value: &str, max_bytes: usize) -> Option<String> {
     if value.len() > max_bytes || value.chars().any(char::is_control) {
         return None;
@@ -406,6 +409,7 @@ fn hex_text(value: &str, max_bytes: usize) -> Option<String> {
     Some(crate::hex::encode(value))
 }
 
+#[inline(never)]
 fn decode_hex_text(value: &str, max_bytes: usize, dash_empty: bool) -> Option<String> {
     if dash_empty && value == "-" {
         return Some(String::new());
@@ -1028,6 +1032,7 @@ impl AdapterBridge {
         self.finish_rejected(token, reason);
     }
 
+    #[inline(never)]
     fn install_response(&self, token: u64, summary: InstallSummary) -> String {
         format!(
             "ok install token={} gen={} records={} native={} aliases={} defaults={}{}\n",
@@ -2076,6 +2081,7 @@ impl AdapterBridge {
         }
     }
 
+    #[inline(never)]
     pub(super) fn status_text(&self) -> String {
         let mut out = String::new();
         let socket = if self.listener.is_some() {

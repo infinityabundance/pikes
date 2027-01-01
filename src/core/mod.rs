@@ -21,12 +21,14 @@ macro_rules! coded_label_enum {
         }
 
         impl $name {
+            #[inline(never)]
             pub fn label(self) -> &'static str {
                 match self {
                     $(Self::$variant => $label,)*
                 }
             }
 
+            #[inline(never)]
             pub fn from_code(code: u64) -> Option<Self> {
                 match code {
                     $($code => Some(Self::$variant),)*
@@ -52,6 +54,7 @@ macro_rules! string_code_enum {
         }
 
         impl $name {
+            #[inline(never)]
             pub fn code(self) -> &'static str {
                 match self {
                     $(Self::$variant => $label,)*
@@ -84,6 +87,7 @@ macro_rules! label_enum {
         }
 
         impl $name {
+            #[inline(never)]
             pub fn label(self) -> &'static str {
                 match self {
                     $(Self::$variant => $label,)*

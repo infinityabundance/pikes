@@ -55,6 +55,7 @@ pub enum AdapterCommand {
 impl AdapterCommand {
     /// Exact authority control line for this typed command. Never accepts raw
     /// user text: callers parse and bound values before constructing this.
+    #[inline(never)]
     pub fn authority_line(self) -> String {
         match self {
             AdapterCommand::Workspace(n) => format!("omarchy-workspace {n}"),
@@ -93,6 +94,7 @@ pub struct ThemeState {
     pub accent: Option<String>,
 }
 
+#[inline(never)]
 fn css_color(value: &Option<String>, default: &str) -> String {
     value
         .as_ref()
@@ -101,14 +103,17 @@ fn css_color(value: &Option<String>, default: &str) -> String {
 }
 
 impl ThemeState {
+    #[inline(never)]
     fn background_css(&self) -> String {
         css_color(&self.background, DEFAULT_BACKGROUND)
     }
 
+    #[inline(never)]
     fn foreground_css(&self) -> String {
         css_color(&self.foreground, DEFAULT_FOREGROUND)
     }
 
+    #[inline(never)]
     fn accent_css(&self) -> String {
         css_color(&self.accent, DEFAULT_ACCENT)
     }
@@ -164,6 +169,7 @@ fn decode_hex_text(value: &str, max_bytes: usize) -> Result<String, String> {
     Ok(text)
 }
 
+#[inline(never)]
 fn parse_bool01(value: &str, what: &str) -> Result<bool, String> {
     match value {
         "0" => Ok(false),
@@ -172,6 +178,7 @@ fn parse_bool01(value: &str, what: &str) -> Result<bool, String> {
     }
 }
 
+#[inline(never)]
 fn parse_ranged<T: Copy + Ord + std::str::FromStr>(
     value: &str,
     min: T,
@@ -462,6 +469,7 @@ pub fn parse_state_response(response: &str) -> Result<Snapshot, String> {
     })
 }
 
+#[inline(never)]
 fn push_opt_string(out: &mut String, value: Option<&str>) {
     match value {
         Some(value) => push_json_string(out, value),
@@ -470,6 +478,7 @@ fn push_opt_string(out: &mut String, value: Option<&str>) {
 }
 
 /// Render one deterministic shell slice state line (newline-delimited JSON).
+#[inline(never)]
 pub fn format_state_json(snapshot: &Snapshot) -> String {
     let mut out = String::new();
     out.push_str("{\"type\":\"state\"");
@@ -557,6 +566,7 @@ pub fn format_state_json(snapshot: &Snapshot) -> String {
 }
 
 /// Bounded diff events describing a state transition (ordered and closed).
+#[inline(never)]
 pub fn diff_events(previous: &Snapshot, next: &Snapshot) -> Vec<String> {
     let mut events = Vec::new();
     if previous.wm != next.wm {
@@ -683,6 +693,7 @@ fn emit_line(line: &str, log: &mut Option<EventLog>) -> io::Result<()> {
 }
 
 // Keeps the error-line construction bounded and JSON-safe.
+#[inline(never)]
 fn json_escape(value: &str) -> String {
     let mut out = String::new();
     push_json_string(&mut out, value);

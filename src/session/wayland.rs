@@ -291,16 +291,11 @@ impl GlobalDispatch<wl_seat::WlSeat, (), SessionState> for SessionState {
     }
 }
 
-impl Dispatch<wl_seat::WlSeat, SeatBinding, SessionState> for SessionState {
-    fn request(
-        state: &mut SessionState,
-        _client: &Client,
-        seat: &wl_seat::WlSeat,
-        request: wl_seat::Request,
-        data: &SeatBinding,
-        _dh: &DisplayHandle,
-        data_init: &mut DataInit<'_, SessionState>,
-    ) {
+dispatch_request_destroyed!(
+    wl_seat::WlSeat,
+    wl_seat::Request,
+    SeatBinding,
+    |state, _client, seat, request, data, _dh, data_init| {
         match request {
             wl_seat::Request::GetPointer { id } => {
                 let pointer = data_init.init(id, PointerData);
@@ -373,14 +368,8 @@ impl Dispatch<wl_seat::WlSeat, SeatBinding, SessionState> for SessionState {
             wl_seat::Request::Release => {}
             _ => {}
         }
-    }
-
-    fn destroyed(
-        state: &mut SessionState,
-        _client_id: smithay::reexports::wayland_server::backend::ClientId,
-        resource: &wl_seat::WlSeat,
-        _data: &SeatBinding,
-    ) {
+    },
+    |state, _client_id, resource, _data| {
         let seat_id = resource.id();
         if let Some(pos) = state
             .seat_bindings
@@ -393,47 +382,31 @@ impl Dispatch<wl_seat::WlSeat, SeatBinding, SessionState> for SessionState {
         state.seat_objects = state.seat_objects.saturating_sub(1);
         state.record_seat_journal(SeatEventKind::Release, state.seat_objects);
     }
-}
+);
 
-impl Dispatch<wl_keyboard::WlKeyboard, KeyboardData, SessionState> for SessionState {
-    fn request(
-        state: &mut SessionState,
-        _client: &Client,
-        keyboard: &wl_keyboard::WlKeyboard,
-        request: wl_keyboard::Request,
-        _data: &KeyboardData,
-        _dh: &DisplayHandle,
-        _data_init: &mut DataInit<'_, SessionState>,
-    ) {
+dispatch_request_destroyed!(
+    wl_keyboard::WlKeyboard,
+    wl_keyboard::Request,
+    KeyboardData,
+    |state, _client, keyboard, request, _data, _dh, _data_init| {
         if matches!(request, wl_keyboard::Request::Release) {
             let id = keyboard.id();
             state.keyboards.retain(|record| record.id != id);
             state.record_seat_journal(SeatEventKind::KeyboardRelease, state.keyboards.len() as u32);
         }
-    }
-
-    fn destroyed(
-        state: &mut SessionState,
-        _client_id: smithay::reexports::wayland_server::backend::ClientId,
-        resource: &wl_keyboard::WlKeyboard,
-        _data: &KeyboardData,
-    ) {
+    },
+    |state, _client_id, resource, _data| {
         let id = resource.id();
         state.keyboards.retain(|record| record.id != id);
         state.record_seat_journal(SeatEventKind::KeyboardRelease, state.keyboards.len() as u32);
     }
-}
+);
 
-impl Dispatch<wl_pointer::WlPointer, PointerData, SessionState> for SessionState {
-    fn request(
-        state: &mut SessionState,
-        _client: &Client,
-        pointer: &wl_pointer::WlPointer,
-        request: wl_pointer::Request,
-        _data: &PointerData,
-        _dh: &DisplayHandle,
-        _data_init: &mut DataInit<'_, SessionState>,
-    ) {
+dispatch_request_destroyed!(
+    wl_pointer::WlPointer,
+    wl_pointer::Request,
+    PointerData,
+    |state, _client, pointer, request, _data, _dh, _data_init| {
         match request {
             wl_pointer::Request::SetCursor {
                 serial, surface, ..
@@ -465,32 +438,20 @@ impl Dispatch<wl_pointer::WlPointer, PointerData, SessionState> for SessionState
             }
             _ => {}
         }
-    }
-
-    fn destroyed(
-        state: &mut SessionState,
-        _client_id: smithay::reexports::wayland_server::backend::ClientId,
-        resource: &wl_pointer::WlPointer,
-        _data: &PointerData,
-    ) {
+    },
+    |state, _client_id, resource, _data| {
         let id = resource.id();
         state.pointers.retain(|record| record.id != id);
         state.record_seat_journal(SeatEventKind::PointerRelease, state.pointers.len() as u32);
     }
-}
+);
 
-impl Dispatch<wl_touch::WlTouch, (), SessionState> for SessionState {
-    fn request(
-        _state: &mut SessionState,
-        _client: &Client,
-        _touch: &wl_touch::WlTouch,
-        _request: wl_touch::Request,
-        _data: &(),
-        _dh: &DisplayHandle,
-        _data_init: &mut DataInit<'_, SessionState>,
-    ) {
-    }
-}
+dispatch_request!(
+    wl_touch::WlTouch,
+    wl_touch::Request,
+    (),
+    |_state, _client, _touch, _request, _data, _dh, _data_init| {}
+);
 
 enum KeySerialGrant {
     PopupPair,
@@ -1811,16 +1772,11 @@ pub struct ToplevelDecorationData {
 
 unit_global_dispatch!(XdgWmBase, XdgWmBaseData);
 
-impl Dispatch<XdgWmBase, XdgWmBaseData, SessionState> for SessionState {
-    fn request(
-        state: &mut SessionState,
-        _client: &Client,
-        wm_base: &XdgWmBase,
-        request: xdg_wm_base::Request,
-        _data: &XdgWmBaseData,
-        _dh: &DisplayHandle,
-        data_init: &mut DataInit<'_, SessionState>,
-    ) {
+dispatch_request!(
+    XdgWmBase,
+    xdg_wm_base::Request,
+    XdgWmBaseData,
+    |state, _client, wm_base, request, _data, _dh, data_init| {
         match request {
             xdg_wm_base::Request::Destroy => {}
             xdg_wm_base::Request::CreatePositioner { id } => {
@@ -1852,18 +1808,13 @@ impl Dispatch<XdgWmBase, XdgWmBaseData, SessionState> for SessionState {
             _ => {}
         }
     }
-}
+);
 
-impl Dispatch<XdgPositioner, (), SessionState> for SessionState {
-    fn request(
-        state: &mut SessionState,
-        _client: &Client,
-        positioner: &XdgPositioner,
-        request: xdg_positioner::Request,
-        _data: &(),
-        _dh: &DisplayHandle,
-        _data_init: &mut DataInit<'_, SessionState>,
-    ) {
+dispatch_request_destroyed!(
+    XdgPositioner,
+    xdg_positioner::Request,
+    (),
+    |state, _client, positioner, request, _data, _dh, _data_init| {
         if matches!(request, xdg_positioner::Request::Destroy) {
             state.positioners.remove(&positioner.id());
             return;
@@ -1943,28 +1894,17 @@ impl Dispatch<XdgPositioner, (), SessionState> for SessionState {
             }
             _ => {}
         }
-    }
-
-    fn destroyed(
-        state: &mut SessionState,
-        _client_id: smithay::reexports::wayland_server::backend::ClientId,
-        resource: &XdgPositioner,
-        _data: &(),
-    ) {
+    },
+    |state, _client_id, resource, _data| {
         state.positioners.remove(&resource.id());
     }
-}
+);
 
-impl Dispatch<XdgSurface, XdgSurfaceData, SessionState> for SessionState {
-    fn request(
-        state: &mut SessionState,
-        _client: &Client,
-        xdg_surface: &XdgSurface,
-        request: xdg_surface::Request,
-        data: &XdgSurfaceData,
-        _dh: &DisplayHandle,
-        data_init: &mut DataInit<'_, SessionState>,
-    ) {
+dispatch_request_destroyed!(
+    XdgSurface,
+    xdg_surface::Request,
+    XdgSurfaceData,
+    |state, _client, xdg_surface, request, data, _dh, data_init| {
         let surface_id = data.wl_surface.id();
         match request {
             xdg_surface::Request::Destroy => {
@@ -2145,31 +2085,20 @@ impl Dispatch<XdgSurface, XdgSurfaceData, SessionState> for SessionState {
             }
             _ => {}
         }
-    }
-
-    fn destroyed(
-        state: &mut SessionState,
-        _client_id: smithay::reexports::wayland_server::backend::ClientId,
-        resource: &XdgSurface,
-        data: &XdgSurfaceData,
-    ) {
+    },
+    |state, _client_id, resource, data| {
         let surface_id = data.wl_surface.id();
         state.xdg_surface_map.remove(&resource.id());
         state.xdg_records.remove(&surface_id);
         state.on_xdg_surface_gone(&surface_id);
     }
-}
+);
 
-impl Dispatch<XdgToplevel, XdgToplevelData, SessionState> for SessionState {
-    fn request(
-        state: &mut SessionState,
-        _client: &Client,
-        _toplevel: &XdgToplevel,
-        request: wayland_protocols::xdg::shell::server::xdg_toplevel::Request,
-        data: &XdgToplevelData,
-        _dh: &DisplayHandle,
-        _data_init: &mut DataInit<'_, SessionState>,
-    ) {
+dispatch_request_destroyed!(
+    XdgToplevel,
+    wayland_protocols::xdg::shell::server::xdg_toplevel::Request,
+    XdgToplevelData,
+    |state, _client, _toplevel, request, data, _dh, _data_init| {
         // Title and app_id are stored as bounded, control-free labels for the
         // native Omarchy adapter (display only; never executed). Window menu,
         // move/resize and state requests remain accepted but not acted on.
@@ -2231,14 +2160,8 @@ impl Dispatch<XdgToplevel, XdgToplevelData, SessionState> for SessionState {
             }
             _ => {}
         }
-    }
-
-    fn destroyed(
-        state: &mut SessionState,
-        _client_id: smithay::reexports::wayland_server::backend::ClientId,
-        resource: &XdgToplevel,
-        data: &XdgToplevelData,
-    ) {
+    },
+    |state, _client_id, resource, data| {
         state.toplevel_map.remove(&resource.id());
         let surface_id = data.wl_surface.id();
         if state.xdg_records.remove(&surface_id).is_some() {
@@ -2248,18 +2171,13 @@ impl Dispatch<XdgToplevel, XdgToplevelData, SessionState> for SessionState {
             state.on_xdg_surface_gone(&surface_id);
         }
     }
-}
+);
 
-impl Dispatch<XdgPopup, XdgPopupData, SessionState> for SessionState {
-    fn request(
-        state: &mut SessionState,
-        _client: &Client,
-        popup_resource: &XdgPopup,
-        request: xdg_popup::Request,
-        data: &XdgPopupData,
-        _dh: &DisplayHandle,
-        _data_init: &mut DataInit<'_, SessionState>,
-    ) {
+dispatch_request_destroyed!(
+    XdgPopup,
+    xdg_popup::Request,
+    XdgPopupData,
+    |state, _client, popup_resource, request, data, _dh, _data_init| {
         let surface_id = data.wl_surface.id();
         let Some(key) = state.surface_keys.get(&surface_id).copied() else {
             return;
@@ -2312,20 +2230,14 @@ impl Dispatch<XdgPopup, XdgPopupData, SessionState> for SessionState {
             }
             _ => {}
         }
-    }
-
-    fn destroyed(
-        state: &mut SessionState,
-        _client_id: smithay::reexports::wayland_server::backend::ClientId,
-        _resource: &XdgPopup,
-        data: &XdgPopupData,
-    ) {
+    },
+    |state, _client_id, _resource, data| {
         let surface_id = data.wl_surface.id();
         if let Some(record) = state.xdg_records.get_mut(&surface_id) {
             record.popup = None;
         }
     }
-}
+);
 
 unit_global_dispatch!(ZxdgDecorationManagerV1, DecorationManagerData);
 
@@ -2358,16 +2270,11 @@ impl SessionState {
     }
 }
 
-impl Dispatch<ZxdgDecorationManagerV1, DecorationManagerData, SessionState> for SessionState {
-    fn request(
-        state: &mut SessionState,
-        _client: &Client,
-        _manager: &ZxdgDecorationManagerV1,
-        request: zxdg_decoration_manager_v1::Request,
-        _data: &DecorationManagerData,
-        _dh: &DisplayHandle,
-        data_init: &mut DataInit<'_, SessionState>,
-    ) {
+dispatch_request!(
+    ZxdgDecorationManagerV1,
+    zxdg_decoration_manager_v1::Request,
+    DecorationManagerData,
+    |state, _client, _manager, request, _data, _dh, data_init| {
         match request {
             zxdg_decoration_manager_v1::Request::Destroy => {}
             zxdg_decoration_manager_v1::Request::GetToplevelDecoration { id, toplevel } => {
@@ -2421,18 +2328,13 @@ impl Dispatch<ZxdgDecorationManagerV1, DecorationManagerData, SessionState> for 
             _ => {}
         }
     }
-}
+);
 
-impl Dispatch<ZxdgToplevelDecorationV1, ToplevelDecorationData, SessionState> for SessionState {
-    fn request(
-        state: &mut SessionState,
-        _client: &Client,
-        decoration: &ZxdgToplevelDecorationV1,
-        request: zxdg_toplevel_decoration_v1::Request,
-        data: &ToplevelDecorationData,
-        _dh: &DisplayHandle,
-        _data_init: &mut DataInit<'_, SessionState>,
-    ) {
+dispatch_request_destroyed!(
+    ZxdgToplevelDecorationV1,
+    zxdg_toplevel_decoration_v1::Request,
+    ToplevelDecorationData,
+    |state, _client, decoration, request, data, _dh, _data_init| {
         let Some(surface_id) = data.wl_surface.as_ref().map(|surface| surface.id()) else {
             return;
         };
@@ -2482,19 +2384,13 @@ impl Dispatch<ZxdgToplevelDecorationV1, ToplevelDecorationData, SessionState> fo
             }
             _ => {}
         }
-    }
-
-    fn destroyed(
-        state: &mut SessionState,
-        _client_id: smithay::reexports::wayland_server::backend::ClientId,
-        _resource: &ZxdgToplevelDecorationV1,
-        data: &ToplevelDecorationData,
-    ) {
+    },
+    |state, _client_id, _resource, data| {
         if let Some(surface_id) = data.wl_surface.as_ref().map(|surface| surface.id()) {
             state.decoration_records.remove(&surface_id);
         }
     }
-}
+);
 
 /*
  * Minimal zwlr_layer_shell_v1 v4 subset (get_popup with a parent-NULL
@@ -2510,6 +2406,7 @@ pub struct LayerSurfaceData {
 
 unit_global_dispatch!(ZwlrLayerShellV1, LayerShellData);
 
+#[inline(never)]
 fn surface_role_available(surface: &wl_surface::WlSurface, role: &'static str) -> bool {
     get_role(surface).is_none() && give_role(surface, role).is_ok()
 }
@@ -2544,6 +2441,7 @@ fn xdg_surface_record(
     }
 }
 
+#[inline(never)]
 fn layer_from_wenum(value: WEnum<zwlr_layer_shell_v1::Layer>) -> Option<LayerKind> {
     match value {
         WEnum::Value(zwlr_layer_shell_v1::Layer::Background) => Some(LayerKind::Background),
@@ -2554,16 +2452,11 @@ fn layer_from_wenum(value: WEnum<zwlr_layer_shell_v1::Layer>) -> Option<LayerKin
     }
 }
 
-impl Dispatch<ZwlrLayerShellV1, LayerShellData, SessionState> for SessionState {
-    fn request(
-        state: &mut SessionState,
-        _client: &Client,
-        shell: &ZwlrLayerShellV1,
-        request: zwlr_layer_shell_v1::Request,
-        _data: &LayerShellData,
-        _dh: &DisplayHandle,
-        data_init: &mut DataInit<'_, SessionState>,
-    ) {
+dispatch_request!(
+    ZwlrLayerShellV1,
+    zwlr_layer_shell_v1::Request,
+    LayerShellData,
+    |state, _client, shell, request, _data, _dh, data_init| {
         match request {
             zwlr_layer_shell_v1::Request::GetLayerSurface {
                 id,
@@ -2646,18 +2539,13 @@ impl Dispatch<ZwlrLayerShellV1, LayerShellData, SessionState> for SessionState {
             _ => {}
         }
     }
-}
+);
 
-impl Dispatch<ZwlrLayerSurfaceV1, LayerSurfaceData, SessionState> for SessionState {
-    fn request(
-        state: &mut SessionState,
-        _client: &Client,
-        layer_surface: &ZwlrLayerSurfaceV1,
-        request: zwlr_layer_surface_v1::Request,
-        data: &LayerSurfaceData,
-        _dh: &DisplayHandle,
-        _data_init: &mut DataInit<'_, SessionState>,
-    ) {
+dispatch_request_destroyed!(
+    ZwlrLayerSurfaceV1,
+    zwlr_layer_surface_v1::Request,
+    LayerSurfaceData,
+    |state, _client, layer_surface, request, data, _dh, _data_init| {
         let surface_id = data.wl_surface.id();
         match request {
             zwlr_layer_surface_v1::Request::SetSize { width, height } => {
@@ -2899,17 +2787,11 @@ impl Dispatch<ZwlrLayerSurfaceV1, LayerSurfaceData, SessionState> for SessionSta
             }
             _ => {}
         }
-    }
-
-    fn destroyed(
-        state: &mut SessionState,
-        _client_id: smithay::reexports::wayland_server::backend::ClientId,
-        _resource: &ZwlrLayerSurfaceV1,
-        data: &LayerSurfaceData,
-    ) {
+    },
+    |state, _client_id, _resource, data| {
         state.remove_layer_record_by_surface_id(&data.wl_surface.id());
     }
-}
+);
 
 /*
  * Minimal ext-session-lock-v1 (version 1) implementation. All lock state is
@@ -2955,16 +2837,11 @@ pub(super) fn create_session_lock_global(dh: &DisplayHandle) {
 
 unit_global_dispatch!(ExtSessionLockManagerV1, SessionLockManagerData);
 
-impl Dispatch<ExtSessionLockManagerV1, SessionLockManagerData, SessionState> for SessionState {
-    fn request(
-        state: &mut SessionState,
-        client: &Client,
-        _manager: &ExtSessionLockManagerV1,
-        request: wayland_protocols::ext::session_lock::v1::server::ext_session_lock_manager_v1::Request,
-        _data: &SessionLockManagerData,
-        dh: &DisplayHandle,
-        data_init: &mut DataInit<'_, SessionState>,
-    ) {
+dispatch_request!(
+    ExtSessionLockManagerV1,
+    wayland_protocols::ext::session_lock::v1::server::ext_session_lock_manager_v1::Request,
+    SessionLockManagerData,
+    |state, client, _manager, request, _data, dh, data_init| {
         match request {
             wayland_protocols::ext::session_lock::v1::server::ext_session_lock_manager_v1::Request::Destroy => {}
             wayland_protocols::ext::session_lock::v1::server::ext_session_lock_manager_v1::Request::Lock { id } => {
@@ -3009,18 +2886,13 @@ impl Dispatch<ExtSessionLockManagerV1, SessionLockManagerData, SessionState> for
             _ => {}
         }
     }
-}
+);
 
-impl Dispatch<ExtSessionLockV1, SessionLockObjectData, SessionState> for SessionState {
-    fn request(
-        state: &mut SessionState,
-        _client: &Client,
-        lock: &ExtSessionLockV1,
-        request: wayland_protocols::ext::session_lock::v1::server::ext_session_lock_v1::Request,
-        data: &SessionLockObjectData,
-        _dh: &DisplayHandle,
-        data_init: &mut DataInit<'_, SessionState>,
-    ) {
+dispatch_request_destroyed!(
+    ExtSessionLockV1,
+    wayland_protocols::ext::session_lock::v1::server::ext_session_lock_v1::Request,
+    SessionLockObjectData,
+    |state, _client, lock, request, data, _dh, data_init| {
         match request {
             wayland_protocols::ext::session_lock::v1::server::ext_session_lock_v1::Request::Destroy => {
                 if !data.rejected {
@@ -3112,30 +2984,19 @@ impl Dispatch<ExtSessionLockV1, SessionLockObjectData, SessionState> for Session
             }
             _ => {}
         }
-    }
-
-    fn destroyed(
-        state: &mut SessionState,
-        _client_id: smithay::reexports::wayland_server::backend::ClientId,
-        resource: &ExtSessionLockV1,
-        data: &SessionLockObjectData,
-    ) {
+    },
+    |state, _client_id, resource, data| {
         if !data.rejected {
             state.lock_object_destroyed(&resource.id(), data.connection);
         }
     }
-}
+);
 
-impl Dispatch<ExtSessionLockSurfaceV1, SessionLockSurfaceData, SessionState> for SessionState {
-    fn request(
-        state: &mut SessionState,
-        _client: &Client,
-        _lock_surface: &ExtSessionLockSurfaceV1,
-        request: wayland_protocols::ext::session_lock::v1::server::ext_session_lock_surface_v1::Request,
-        data: &SessionLockSurfaceData,
-        _dh: &DisplayHandle,
-        _data_init: &mut DataInit<'_, SessionState>,
-    ) {
+dispatch_request_destroyed!(
+    ExtSessionLockSurfaceV1,
+    wayland_protocols::ext::session_lock::v1::server::ext_session_lock_surface_v1::Request,
+    SessionLockSurfaceData,
+    |state, _client, _lock_surface, request, data, _dh, _data_init| {
         let surface_id = data.wl_surface.id();
         match request {
             wayland_protocols::ext::session_lock::v1::server::ext_session_lock_surface_v1::Request::Destroy => {
@@ -3153,17 +3014,11 @@ impl Dispatch<ExtSessionLockSurfaceV1, SessionLockSurfaceData, SessionState> for
             }
             _ => {}
         }
-    }
-
-    fn destroyed(
-        state: &mut SessionState,
-        _client_id: smithay::reexports::wayland_server::backend::ClientId,
-        _resource: &ExtSessionLockSurfaceV1,
-        data: &SessionLockSurfaceData,
-    ) {
+    },
+    |state, _client_id, _resource, data| {
         state.lock_surface_destroyed(&data.wl_surface.id());
     }
-}
+);
 
 impl SessionState {
     fn subsurface_reorder(
@@ -3198,16 +3053,11 @@ impl SessionState {
     }
 }
 
-impl Dispatch<wl_subcompositor::WlSubcompositor, (), SessionState> for SessionState {
-    fn request(
-        state: &mut SessionState,
-        client: &Client,
-        subcompositor: &wl_subcompositor::WlSubcompositor,
-        request: wl_subcompositor::Request,
-        data: &(),
-        dh: &DisplayHandle,
-        data_init: &mut DataInit<'_, SessionState>,
-    ) {
+dispatch_request!(
+    wl_subcompositor::WlSubcompositor,
+    wl_subcompositor::Request,
+    (),
+    |state, client, subcompositor, request, data, dh, data_init| {
         if let wl_subcompositor::Request::GetSubsurface {
             surface, parent, ..
         } = &request
@@ -3261,18 +3111,13 @@ impl Dispatch<wl_subcompositor::WlSubcompositor, (), SessionState> for SessionSt
             data_init,
         );
     }
-}
+);
 
-impl Dispatch<wl_subsurface::WlSubsurface, SubsurfaceUserData, SessionState> for SessionState {
-    fn request(
-        state: &mut SessionState,
-        client: &Client,
-        subsurface: &wl_subsurface::WlSubsurface,
-        request: wl_subsurface::Request,
-        data: &SubsurfaceUserData,
-        dh: &DisplayHandle,
-        data_init: &mut DataInit<'_, SessionState>,
-    ) {
+dispatch_request_destroyed!(
+    wl_subsurface::WlSubsurface,
+    wl_subsurface::Request,
+    SubsurfaceUserData,
+    |state, client, subsurface, request, data, dh, data_init| {
         match request {
             wl_subsurface::Request::PlaceAbove { sibling } => {
                 state.subsurface_reorder(subsurface, data, &sibling, true);
@@ -3288,14 +3133,8 @@ impl Dispatch<wl_subsurface::WlSubsurface, SubsurfaceUserData, SessionState> for
                 >>::request(state, client, subsurface, other, data, dh, data_init);
             }
         }
-    }
-
-    fn destroyed(
-        state: &mut SessionState,
-        client_id: smithay::reexports::wayland_server::backend::ClientId,
-        resource: &wl_subsurface::WlSubsurface,
-        data: &SubsurfaceUserData,
-    ) {
+    },
+    |state, client_id, resource, data| {
         <CompositorState as Dispatch<
             wl_subsurface::WlSubsurface,
             SubsurfaceUserData,
@@ -3305,18 +3144,13 @@ impl Dispatch<wl_subsurface::WlSubsurface, SubsurfaceUserData, SessionState> for
             state.on_subsurface_gone(key);
         }
     }
-}
+);
 
-impl Dispatch<wl_region::WlRegion, RegionUserData, SessionState> for SessionState {
-    fn request(
-        state: &mut SessionState,
-        client: &Client,
-        region: &wl_region::WlRegion,
-        request: wl_region::Request,
-        data: &RegionUserData,
-        dh: &DisplayHandle,
-        data_init: &mut DataInit<'_, SessionState>,
-    ) {
+dispatch_request!(
+    wl_region::WlRegion,
+    wl_region::Request,
+    RegionUserData,
+    |state, client, region, request, data, dh, data_init| {
         match &request {
             wl_region::Request::Add { width, height, .. }
             | wl_region::Request::Subtract { width, height, .. } => {
@@ -3337,7 +3171,7 @@ impl Dispatch<wl_region::WlRegion, RegionUserData, SessionState> for SessionStat
             state, client, region, request, data, dh, data_init,
         );
     }
-}
+);
 
 smithay::reexports::wayland_server::delegate_global_dispatch!(SessionState: [wl_compositor::WlCompositor: ()] => CompositorState);
 smithay::reexports::wayland_server::delegate_dispatch!(SessionState: [wl_compositor::WlCompositor: ()] => CompositorState);

@@ -59,7 +59,7 @@ mod generated {
 }
 
 use smithay::reexports::wayland_protocols_wlr::foreign_toplevel::v1::server::zwlr_foreign_toplevel_handle_v1::ZwlrForeignToplevelHandleV1;
-use smithay::reexports::wayland_server::backend::{ClientId, ObjectId};
+use smithay::reexports::wayland_server::backend::ObjectId;
 
 use smithay::reexports::wayland_server::{
     Client, DataInit, Dispatch, DisplayHandle, GlobalDispatch, New, Resource,
@@ -249,16 +249,11 @@ impl GlobalDispatch<HyprlandToplevelMappingManagerV1, (), SessionState> for Sess
     }
 }
 
-impl Dispatch<HyprlandToplevelMappingManagerV1, MappingManagerData, SessionState> for SessionState {
-    fn request(
-        state: &mut SessionState,
-        client: &Client,
-        manager: &HyprlandToplevelMappingManagerV1,
-        request: hyprland_toplevel_mapping_manager_v1::Request,
-        data: &MappingManagerData,
-        _dh: &DisplayHandle,
-        data_init: &mut DataInit<'_, SessionState>,
-    ) {
+dispatch_request_destroyed!(
+    HyprlandToplevelMappingManagerV1,
+    hyprland_toplevel_mapping_manager_v1::Request,
+    MappingManagerData,
+    |state, client, manager, request, data, _dh, data_init| {
         match request {
             hyprland_toplevel_mapping_manager_v1::Request::GetWindowForToplevel {
                 handle, ..
@@ -305,30 +300,17 @@ impl Dispatch<HyprlandToplevelMappingManagerV1, MappingManagerData, SessionState
                 state.hyprland_mapping_remove_manager(&manager.id(), data.connection);
             }
         }
-    }
-
-    fn destroyed(
-        state: &mut SessionState,
-        _client_id: ClientId,
-        resource: &HyprlandToplevelMappingManagerV1,
-        data: &MappingManagerData,
-    ) {
+    },
+    |state, _client_id, resource, data| {
         state.hyprland_mapping_remove_manager(&resource.id(), data.connection);
     }
-}
+);
 
-impl Dispatch<HyprlandToplevelWindowMappingHandleV1, MappingHandleData, SessionState>
-    for SessionState
-{
-    fn request(
-        state: &mut SessionState,
-        _client: &Client,
-        handle: &HyprlandToplevelWindowMappingHandleV1,
-        request: hyprland_toplevel_window_mapping_handle_v1::Request,
-        data: &MappingHandleData,
-        _dh: &DisplayHandle,
-        _data_init: &mut DataInit<'_, SessionState>,
-    ) {
+dispatch_request_destroyed!(
+    HyprlandToplevelWindowMappingHandleV1,
+    hyprland_toplevel_window_mapping_handle_v1::Request,
+    MappingHandleData,
+    |state, _client, handle, request, data, _dh, _data_init| {
         match request {
             hyprland_toplevel_window_mapping_handle_v1::Request::Destroy => {
                 state.hyprland_mapping_remove_handle(
@@ -338,14 +320,8 @@ impl Dispatch<HyprlandToplevelWindowMappingHandleV1, MappingHandleData, SessionS
                 );
             }
         }
-    }
-
-    fn destroyed(
-        state: &mut SessionState,
-        _client_id: ClientId,
-        resource: &HyprlandToplevelWindowMappingHandleV1,
-        data: &MappingHandleData,
-    ) {
+    },
+    |state, _client_id, resource, data| {
         state.hyprland_mapping_remove_handle(&data.manager_id, data.connection, &resource.id());
     }
-}
+);

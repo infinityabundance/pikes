@@ -49,12 +49,14 @@ struct Flags {
     positionals: Vec<String>,
 }
 
+#[inline(never)]
 fn parse_u64_arg(flag: &str, value: &str) -> Result<u64, String> {
     value
         .parse::<u64>()
         .map_err(|_| format!("invalid {flag}: expected unsigned integer"))
 }
 
+#[inline(never)]
 fn parse_session_arg(value: &str) -> Result<String, String> {
     if value.is_empty() || value.len() > 64 || !value.bytes().all(|b| b.is_ascii_alphanumeric()) {
         return Err("invalid --session: expected 1..=64 alphanumeric bytes".to_string());
@@ -62,6 +64,7 @@ fn parse_session_arg(value: &str) -> Result<String, String> {
     Ok(value.to_string())
 }
 
+#[inline(never)]
 fn take_value(args: &[String], i: &mut usize, name: &str) -> Result<String, String> {
     *i += 1;
     args.get(*i)
@@ -171,6 +174,7 @@ fn parse_flags(
     Ok(flags)
 }
 
+#[inline(never)]
 fn parse_action_spec(flags: &Flags) -> Result<ControlAction, String> {
     if let Some(json) = flags.action_json.as_deref() {
         if !flags.positionals.is_empty() {
@@ -300,6 +304,7 @@ fn write_compact(value: &JsonValue, out: &mut String) {
     }
 }
 
+#[inline(never)]
 fn scalar_text(value: &JsonValue) -> Option<String> {
     match value {
         JsonValue::Null => Some("null".to_string()),
@@ -358,6 +363,7 @@ fn field_array_join(value: &JsonValue, name: &str) -> String {
         .unwrap_or_default()
 }
 
+#[inline(never)]
 fn human_field(value: &JsonValue, name: &str) -> String {
     match value.field(name) {
         Some(JsonValue::Str(text)) => text.clone(),
@@ -369,6 +375,7 @@ fn human_field(value: &JsonValue, name: &str) -> String {
     }
 }
 
+#[inline(never)]
 fn print_error_human(value: &JsonValue) -> String {
     let mut line = String::from("ok=false error=");
     line.push_str(field_str(value, "error").unwrap_or("unknown"));
@@ -393,6 +400,7 @@ fn print_error_human(value: &JsonValue) -> String {
     line
 }
 
+#[inline(never)]
 fn print_scalars(value: &JsonValue) -> String {
     let mut lines = Vec::new();
     for (key, val) in object_fields(value) {
@@ -403,6 +411,7 @@ fn print_scalars(value: &JsonValue) -> String {
     lines.join("\n")
 }
 
+#[inline(never)]
 fn print_capabilities_human(value: &JsonValue) -> String {
     let mut lines = Vec::new();
     lines.push(format!(
@@ -485,6 +494,7 @@ const EVENT_HUMAN_FIELDS: &str = concat!(
     "window_id width height",
 );
 
+#[inline(never)]
 fn print_events_human(value: &JsonValue) -> String {
     let mut lines = Vec::new();
     lines.push(format!(
@@ -521,6 +531,7 @@ fn print_events_human(value: &JsonValue) -> String {
     lines.join("\n")
 }
 
+#[inline(never)]
 fn print_inspect_human(value: &JsonValue) -> String {
     let mut lines = vec![print_scalars(value)];
     if let Some(windows) = value.field("windows").and_then(JsonValue::as_array) {
@@ -581,6 +592,7 @@ fn print_inspect_human(value: &JsonValue) -> String {
     lines.join("\n")
 }
 
+#[inline(never)]
 fn print_mutation_human(value: &JsonValue, op: &str) -> String {
     let mut lines = Vec::new();
     if op == "validate" {
@@ -642,6 +654,7 @@ fn print_mutation_human(value: &JsonValue, op: &str) -> String {
     lines.join("\n")
 }
 
+#[inline(never)]
 fn format_human(value: &JsonValue, op: &str) -> String {
     if !field_bool(value, "ok") {
         return print_error_human(value);
@@ -663,6 +676,7 @@ const CAPTURE_HUMAN_FIELDS: &str = concat!(
     "geometry_generation worker_epoch fd_mode",
 );
 
+#[inline(never)]
 fn print_capture_human(value: &JsonValue) -> String {
     let mut line = String::from("ok=true op=capture");
     for key in CAPTURE_HUMAN_FIELDS.split_whitespace() {
@@ -719,6 +733,7 @@ fn save_capture_image(fd: OwnedFd, path: &Path, value: &JsonValue) -> Result<(),
         .map_err(|e| format!("flush capture output: {e}"))
 }
 
+#[inline(never)]
 fn print_input_human(value: &JsonValue) -> String {
     let mut line = format!(
         "ok=true op=input window_id={} action={} status={} dispatched={} dispatched_events={} input_seq={} content_generation={} geometry_generation={} hierarchy_generation={} delivery={} acceptance={}",
@@ -767,6 +782,7 @@ fn parse_button_code(value: &str) -> Result<u32, String> {
     }
 }
 
+#[inline(never)]
 fn encode_input_text(text: &str) -> Result<InputAction, String> {
     if text.is_empty() || text.len() > MAX_INPUT_TEXT_BYTES {
         return Err(format!(

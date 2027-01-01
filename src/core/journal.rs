@@ -35,6 +35,7 @@ macro_rules! journal_kinds {
 
         impl JournalKind {
             /// Bounded static label used by the control-socket snapshot formatter.
+            #[inline(never)]
             pub fn label(self) -> &'static str {
                 match self {
                     $(Self::$variant => $label,)*
@@ -268,6 +269,7 @@ pub enum StateErrorCode {
     Locked = 7,
 }
 
+#[inline(never)]
 pub fn failure_code(reason: FailureReason) -> FailureCode {
     match reason {
         FailureReason::Exit => FailureCode::Exit,
@@ -279,6 +281,7 @@ pub fn failure_code(reason: FailureReason) -> FailureCode {
     }
 }
 
+#[inline(never)]
 pub fn state_error_code(err: &StateError) -> StateErrorCode {
     match err {
         StateError::LayerLimit => StateErrorCode::LayerLimit,
@@ -292,21 +295,25 @@ pub fn state_error_code(err: &StateError) -> StateErrorCode {
 }
 
 /// Reverse closed label for a lock event code stored in a journal record.
+#[inline(never)]
 pub fn lock_event_label(code: u64) -> &'static str {
     LockEventKind::from_code(code).map_or("unknown", LockEventKind::label)
 }
 
 /// Reverse closed label for a WM scene transaction outcome code.
+#[inline(never)]
 pub fn wm_scene_outcome_label(code: u64) -> &'static str {
     WmSceneOutcome::from_code(code).map_or("unknown", WmSceneOutcome::label)
 }
 
 /// Reverse closed label for a worker failure code.
+#[inline(never)]
 pub fn failure_code_label(code: u64) -> &'static str {
     FailureCode::from_code(code).map_or("unknown", FailureCode::label)
 }
 
 /// Reverse closed label for a presenter mode code.
+#[inline(never)]
 pub fn presenter_mode_label(code: u64) -> &'static str {
     code.checked_sub(1)
         .and_then(|index| usize::try_from(index).ok())
@@ -315,6 +322,7 @@ pub fn presenter_mode_label(code: u64) -> &'static str {
 }
 
 /// Reverse closed label for a presenter fallback reason code.
+#[inline(never)]
 pub fn fallback_reason_label(code: u64) -> &'static str {
     code.checked_sub(1)
         .and_then(|index| usize::try_from(index).ok())

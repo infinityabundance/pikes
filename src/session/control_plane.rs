@@ -32,6 +32,7 @@ use crate::core::journal::{
 };
 use crate::core::MAX_IN_FLIGHT;
 
+#[inline(never)]
 pub(super) fn presentation_mode_label(in_process: bool) -> &'static str {
     if in_process {
         "in-process"
@@ -40,6 +41,7 @@ pub(super) fn presentation_mode_label(in_process: bool) -> &'static str {
     }
 }
 
+#[inline(never)]
 pub(super) fn worker_phase_label(phase: WorkerPhase) -> &'static str {
     match phase {
         WorkerPhase::Starting => "starting",
@@ -49,6 +51,7 @@ pub(super) fn worker_phase_label(phase: WorkerPhase) -> &'static str {
     }
 }
 
+#[inline(never)]
 pub(super) fn fault_last_class_label(reason: Option<FailureReason>) -> &'static str {
     match reason {
         None => "none",
@@ -61,6 +64,7 @@ pub(super) fn fault_last_class_label(reason: Option<FailureReason>) -> &'static 
     }
 }
 
+#[inline(never)]
 pub(super) fn snapshot_transport_label(transport: SnapshotTransport) -> &'static str {
     match transport {
         SnapshotTransport::Copy => "copy",
@@ -69,10 +73,12 @@ pub(super) fn snapshot_transport_label(transport: SnapshotTransport) -> &'static
     }
 }
 
+#[inline(never)]
 fn surface_key_label(key: SurfaceKey) -> String {
     format!("{}:{}", key.connection.0, key.surface)
 }
 
+#[inline(never)]
 fn layer_kind_label(kind: LayerKind) -> &'static str {
     match kind {
         LayerKind::Background => "background",
@@ -94,6 +100,7 @@ impl SessionState {
         peer.uid == rustix::process::geteuid().as_raw()
     }
 
+    #[inline(never)]
     fn control_common(&self, builder: &mut SchemaBuilder, op: &str) {
         builder.bool("ok", true);
         builder.label("protocol", CONTROL_PROTOCOL);
@@ -105,6 +112,7 @@ impl SessionState {
         builder.u64("presentation_seq", self.core.presented_seq);
     }
 
+    #[inline(never)]
     fn control_inspect_builder(&self, schema: &'static SchemaDef, target: &str) -> SchemaBuilder {
         let mut b = SchemaBuilder::new(schema);
         self.control_common(&mut b, "inspect");
@@ -112,6 +120,7 @@ impl SessionState {
         b
     }
 
+    #[inline(never)]
     fn control_error(
         &self,
         op: &str,
@@ -174,6 +183,7 @@ impl SessionState {
         }
     }
 
+    #[inline(never)]
     fn control_presentation_evidence(&self, b: &mut SchemaBuilder, parent_acknowledged: bool) {
         b.bool("parent_acknowledged", parent_acknowledged);
         b.bool(
@@ -186,6 +196,7 @@ impl SessionState {
         );
     }
 
+    #[inline(never)]
     fn control_build_presenter_fallback_fields(&self, b: &mut SchemaBuilder) {
         b.u64(
             "presenter_transitions",
@@ -202,6 +213,7 @@ impl SessionState {
         );
     }
 
+    #[inline(never)]
     fn control_build_fallback_window_fields(
         &self,
         b: &mut SchemaBuilder,
@@ -225,6 +237,7 @@ impl SessionState {
         );
     }
 
+    #[inline(never)]
     fn control_build_commit_result_fields(
         &self,
         b: &mut SchemaBuilder,
@@ -248,6 +261,7 @@ impl SessionState {
         b.bool("presented_verified", presented_verified);
     }
 
+    #[inline(never)]
     fn control_bound_response(&self, mut response: String, bound: usize, op: &str) -> String {
         if response.len().saturating_add(1) > bound
             || response.len().saturating_add(1) > MAX_CONTROL_RESPONSE_BYTES

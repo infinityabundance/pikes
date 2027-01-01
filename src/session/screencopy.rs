@@ -53,7 +53,7 @@ use smithay::reexports::wayland_protocols_wlr::screencopy::v1::server::zwlr_scre
 use smithay::reexports::wayland_protocols_wlr::screencopy::v1::server::zwlr_screencopy_manager_v1::{
     self as screencopy_manager, ZwlrScreencopyManagerV1,
 };
-use smithay::reexports::wayland_server::backend::{ClientId, ObjectId};
+use smithay::reexports::wayland_server::backend::ObjectId;
 use smithay::reexports::wayland_server::protocol::{wl_buffer, wl_output, wl_shm};
 use smithay::reexports::wayland_server::{
     Client, DataInit, Dispatch, DisplayHandle, GlobalDispatch, New, Resource,
@@ -120,16 +120,11 @@ authority_global!(ZwlrScreencopyManagerV1, SCREENCOPY_MANAGER_VERSION);
 
 connection_global_dispatch!(ZwlrScreencopyManagerV1, ScreencopyManagerData);
 
-impl Dispatch<ZwlrScreencopyManagerV1, ScreencopyManagerData, SessionState> for SessionState {
-    fn request(
-        state: &mut SessionState,
-        client: &Client,
-        manager: &ZwlrScreencopyManagerV1,
-        request: screencopy_manager::Request,
-        data: &ScreencopyManagerData,
-        _dh: &DisplayHandle,
-        data_init: &mut DataInit<'_, SessionState>,
-    ) {
+dispatch_request!(
+    ZwlrScreencopyManagerV1,
+    screencopy_manager::Request,
+    ScreencopyManagerData,
+    |state, client, manager, request, data, _dh, data_init| {
         let (frame, overlay_cursor, output, region) = match request {
             screencopy_manager::Request::Destroy => return,
             screencopy_manager::Request::CaptureOutput {
@@ -159,18 +154,13 @@ impl Dispatch<ZwlrScreencopyManagerV1, ScreencopyManagerData, SessionState> for 
             data_init,
         );
     }
-}
+);
 
-impl Dispatch<ZwlrScreencopyFrameV1, ScreencopyFrameData, SessionState> for SessionState {
-    fn request(
-        state: &mut SessionState,
-        client: &Client,
-        frame: &ZwlrScreencopyFrameV1,
-        request: screencopy_frame::Request,
-        data: &ScreencopyFrameData,
-        _dh: &DisplayHandle,
-        _data_init: &mut DataInit<'_, SessionState>,
-    ) {
+dispatch_request_destroyed!(
+    ZwlrScreencopyFrameV1,
+    screencopy_frame::Request,
+    ScreencopyFrameData,
+    |state, client, frame, request, data, _dh, _data_init| {
         match request {
             screencopy_frame::Request::Destroy => {
                 state.screencopy_frame_gone(&frame.id(), data.connection);
@@ -183,17 +173,11 @@ impl Dispatch<ZwlrScreencopyFrameV1, ScreencopyFrameData, SessionState> for Sess
             }
             _ => {}
         }
-    }
-
-    fn destroyed(
-        state: &mut SessionState,
-        _client_id: ClientId,
-        resource: &ZwlrScreencopyFrameV1,
-        data: &ScreencopyFrameData,
-    ) {
+    },
+    |state, _client_id, resource, data| {
         state.screencopy_frame_gone(&resource.id(), data.connection);
     }
-}
+);
 
 fn screencopy_shm_matches(
     data: BufferData,

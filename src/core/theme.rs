@@ -94,6 +94,7 @@ pub fn parse_omarchy_colors(text: &str) -> Option<ThemeColors> {
 }
 
 /// Format XRGB8888 bytes as six lowercase RGB hex digits (without `#`).
+#[inline(never)]
 pub fn xrgb_bytes_to_hex(color: [u8; 4]) -> String {
     format!("{:02x}{:02x}{:02x}", color[2], color[1], color[0])
 }
