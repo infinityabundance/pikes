@@ -3773,6 +3773,16 @@ claim without evidence. Keep classifications honest and the authority razor-thin
   retirement of old generations and GPU subresource updates/synchronization on
   the accelerated path. Never optimize by weakening lifetime/tearing/stale-pixel
   guarantees.
+  **D262 reconciled evidence:** the real three-window 3840×2160 SHM WM scene
+  test `wm_three_busy_4k_windows_present_damage_only` passes fresh in the
+  bounded lab (`--test wm`, artifact `shell-1798805352`): for each of three
+  busy 4K windows, a 64×32 patch copies exactly 8,192 snapshot bytes with no
+  full snapshot copy and no new snapshot, worker `rchar` and output writes stay
+  below 64 KiB (no full-window read or write), and no full recompose occurs;
+  output publication remains damage-only. Remaining from the review's wording:
+  continuous simultaneous multi-window churn over many frames (not one update
+  per window) and the remaining global gates (captures, pending target/scene/
+  override, pending removes, retired workers, lock) stay open.
   **D257 partial (pending map policy scoped per surface):**
   `snapshot_rewrite_allowed` no longer treats any pending pre-map policy as a
   global rewrite blocker; it blocks only when the pending map names the same

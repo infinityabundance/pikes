@@ -21150,3 +21150,16 @@ Omarchy edit, no diagnose schema change (`field_count=76`), no minification.
   (quantify and derive the bound from the actual pinned configuration, not an
   arbitrary constant), or a protocol transaction limit rejects the larger
   overlay on a slower host.
+
+## D262 — Concurrent 4K WM scene damage evidence reconciliation
+
+- **Decision.** Reconcile the D257 concurrent-damage TODO item with the
+  existing real three-window 4K WM scene test rather than claiming the whole
+  review item done: the per-window damage-only copy/read/write invariant is
+  proved for sequential updates across three busy 4K windows in the real WM
+  path, while continuous simultaneous churn and the remaining global gates
+  stay explicitly open.
+- **Acceptance.** Focused `--test wm wm_three_busy_4k_windows_present_damage_only`
+  PASS (`shell-1798805352`); prior full suite `test-1798805217` 1,028/0/61.
+- **Reverse if:** later concurrent-snapshot changes reintroduce full-window
+  reads/copies for unrelated busy surfaces.

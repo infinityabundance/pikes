@@ -19973,3 +19973,17 @@ no host devices, no Python). Artifacts are fresh under `lab/artifacts/`.
   the single workspace-switch TCG timing is not a paired certification. Protocol
   globals (18 vs 71) and `binds` (0 vs 252) remain open; `compositor_query_ready`
   remains `no` for the candidate (`j/version` query not served).
+
+## D262 — Concurrent 4K WM scene damage evidence reconciliation
+
+- **Validation actually run.** `./lab/run shell -- cargo test --locked --offline
+  --features lab-hooks --test wm wm_three_busy_4k_windows_present_damage_only`
+  PASS (artifact `shell-1798805352`, 1.00 s, peak 522,776,576 B, oom_kill 0):
+  three real 3840×2160 SHM clients in the WM scene each perform a 64×32 patch
+  update; each update copies exactly 8,192 snapshot bytes, creates no new
+  snapshot and no full copy, keeps worker `rchar` and output writes below
+  64 KiB, and causes no full recompose.
+- **Non-claims.** This is one update per window, not continuous simultaneous
+  churn over many frames; remaining global gates (pending captures, pending
+  target/scene/override, pending removes, retired workers, lock) and full
+  accelerated-path concurrency remain open.
