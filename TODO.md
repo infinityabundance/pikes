@@ -3744,11 +3744,25 @@ claim without evidence. Keep classifications honest and the authority razor-thin
   Present sends only the changed layer): w9/w10/w12/w15 reused and fd
   expectations updated to the retained-layer accounting. Full bench 20/0 and
   full `./lab/run test` PASS (1027 passed, 0 failed, 61 ignored).
-- [ ] **Fault-injection court for renderer stall timeout.** Prove a genuinely
+- [x] **Fault-injection court for renderer stall timeout.** Prove a genuinely
   stalled worker is fenced and recovered, a slow-but-progressing worker is not
   unnecessarily fenced, input/authority stay responsive during stalls, and
   recovery preserves frame/window state. Prefer progress-based liveness over
   the 16× deployment timeout relaxation where architecture permits.
+  **D257 status:** `tests/input.rs::renderer_stall_timeout_fences_stalled_worker_but_not_progressing_worker`
+  launches with `worker_stall_ms=600`, commits 11 frames paced 200 ms apart
+  (total elapsed > 2× the stall bound) and proves same epoch/PID/`workers_spawned`,
+  exact output per frame, one callback/release each and input during
+  progression; it then arms `recv_pause`, lets the stall timeout alone fence the
+  worker, and verifies replacement epoch/PID, exact restored frame after
+  overwriting the released client backing, one callback/release, input on the
+  original connection and zero stale/duplicate/pending/in-flight state.
+  Existing `input_dispatch_is_bounded_while_worker_stalled_or_killed` proves
+  input/authority bounds during stalls and `tests/faults_extended.rs` WM
+  retired-worker stalls preserve window state. `--test input` 12/0. Progress
+  liveness is per-frame completion (the worker emits no intermediate heartbeat
+  inside one synchronous composition); the deployment 8 s timeout remains a
+  deployment-specific TCG qualification, not a normal-default change.
 - [ ] **End-to-end latency instrumentation.** Record monotonic timestamps at
   input event → authority input → shortcut dispatch → compatibility adapter →
   Quickshell processing → surface commit → renderer → visible presentation;

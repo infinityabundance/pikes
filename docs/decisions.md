@@ -20871,3 +20871,26 @@ Omarchy edit, no diagnose schema change (`field_count=76`), no minification.
   full `./lab/run test` PASS (1027 passed, 0 failed, 61 ignored).
 - **Reverse if:** any renderer path re-imports an unchanged layer, or the reuse
   counter stops distinguishing retained imports from newly imported layers.
+
+## D257 — renderer stall-timeout fault-injection court
+
+- **Decision.** Add one headless integration court in `tests/input.rs`
+  (`renderer_stall_timeout_fences_stalled_worker_but_not_progressing_worker`)
+  that launches with a 600 ms stall bound, paces 11 exact-output commits
+  200 ms apart over more than twice the stall bound while asserting identical
+  epoch/PID/`workers_spawned`, exactly one callback/release per frame and
+  responsive input, then arms `recv_pause`, lets the stall timeout alone fence
+  the worker, and verifies replacement recovery restores the committed frame
+  exactly after the client overwrote its released backing. Keep the
+  deployment-specific 8 s timeout and normal default 500 ms unchanged.
+- **Alternatives.** Relying only on existing stall tests (rejected: none
+  proved a slow-but-progressing worker is not fenced); adding an intermediate
+  worker heartbeat inside a synchronous composition (rejected: invasive to the
+  hot composition loop and protocol with no current consumer); shrinking the
+  deployment timeout (rejected: TCG emulation requires the qualification).
+- **Acceptance.** `./lab/run shell -- cargo test --locked --offline --features
+  lab-hooks --test input` PASS 12/0 including the new court; `cargo fmt --check`
+  PASS; existing stalled input bound and WM retired-worker fault tests remain.
+- **Reverse if:** progress below the stall bound starts fencing workers, a
+  stalled worker survives its timeout, or recovery alters the restored frame
+  or connection identity.

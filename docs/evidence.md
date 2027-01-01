@@ -19706,3 +19706,21 @@ no host devices, no Python). Artifacts are fresh under `lab/artifacts/`.
 - **Non-claims.** No new differential or latency measurement; remaining
   global snapshot rewrite gates (captures, targets, scene/override, removes,
   retired workers, lock) are unchanged.
+
+## D257 — renderer stall-timeout fault-injection court
+
+- **What changed.** Added
+  `tests/input.rs::renderer_stall_timeout_fences_stalled_worker_but_not_progressing_worker`
+  (no production code change): paced 200 ms exact-output commits over >2× the
+  600 ms stall bound prove the same epoch/PID/`workers_spawned`, one
+  callback/release per frame and responsive input; an armed `recv_pause`
+  worker is then stall-fenced without killing it, and the replacement epoch
+  restores the committed frame exactly after backing overwrite while the
+  original connection receives input.
+- **Validation actually run.** `./lab/run shell -- cargo test --locked
+  --offline --features lab-hooks --test input` PASS 12/0 (`shell-1798798079`,
+  2.71 s test time); `cargo fmt --check` PASS (`shell-1798798075`).
+- **Non-claims.** Progress liveness is frame-completion based (no intermediate
+  heartbeat inside one synchronous composition); the deployment 8 s worker
+  stall qualification and normal 500 ms default are unchanged; this court is
+  headless software-REPLACEMENT only (no GL/DMA-BUF/DRM).

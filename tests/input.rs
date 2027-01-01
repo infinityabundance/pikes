@@ -1368,3 +1368,122 @@ fn implicit_pointer_grab_keeps_release_on_pressed_client() {
         .expect("overlapping client enter after release");
     sess.quit();
 }
+
+#[test]
+fn renderer_stall_timeout_fences_stalled_worker_but_not_progressing_worker() {
+    // D257: progression below `worker_stall_ms` must not fence; a paused
+    // worker must be stall-fenced and restored exactly (WM: faults_extended).
+    const STALL_MS: u64 = 600;
+    const PACE: Duration = Duration::from_millis(200);
+    const FRAMES: u32 = 11;
+    let mut sess = SessionProc::launch(STALL_MS, 3000, None);
+    sess.wait_epoch_running(1, T);
+    let mut client = connect_seat(&sess);
+    client.commit_frame(1, T).expect("commit frame 1");
+    client.wait_keyboard_enter_count(1, T).expect("enter");
+    ctl_ok(&sess, "synthetic-pointer-move 10 10");
+    client
+        .wait_pointer_enter_count(1, T)
+        .expect("pointer enter");
+    let baseline = sess.status();
+    let epoch0 = sess.epoch();
+    let pid0 = sess.worker_pid();
+    let spawned0: u64 = baseline["workers_spawned"].parse().expect("spawns");
+    let (epoch0s, pid0s) = (epoch0.to_string(), pid0.to_string());
+    let spawned0s = spawned0.to_string();
+    let assert_identity = |s: &BTreeMap<String, String>| {
+        for key in ["accepted_connections", "active_connections"] {
+            assert_eq!(s[key], "1", "{key}");
+        }
+        for key in ["active_connection_ids", "keyboard_focus", "pointer_focus"] {
+            assert_eq!(s[key], baseline[key], "{key}");
+        }
+    };
+    let started = Instant::now();
+    let mut last_start = started;
+    for frame in 2..=FRAMES {
+        let gap = last_start.elapsed();
+        if gap < PACE {
+            thread::sleep(PACE - gap);
+        }
+        let now = Instant::now();
+        assert!(
+            now.duration_since(last_start).as_millis() < STALL_MS as u128,
+            "pace"
+        );
+        last_start = now;
+        client.commit_frame(frame, T).expect("progress frame");
+        let (header, _) = sess.wait_output(epoch0, frame, T);
+        assert_eq!((header.epoch, header.pid), (epoch0, pid0));
+        if frame == 5 {
+            timed_ctl_ok(&sess, "synthetic-pointer-move 30 40");
+            client
+                .wait_pointer_motion_count(1, T)
+                .expect("motion during progress");
+        }
+    }
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed > Duration::from_millis(STALL_MS * 2),
+        "short: {elapsed:?}"
+    );
+    client.pump(Duration::from_millis(50)).expect("settle pump");
+    assert_eq!(client.released_count(), FRAMES as u64);
+    for seq in 0..FRAMES as u64 {
+        assert_eq!(client.callback_count(seq), 1, "callback count {seq}");
+    }
+    let after_progress = sess.status();
+    assert_eq!(after_progress["epoch"], epoch0s);
+    assert_eq!(after_progress["worker_pid"], pid0s);
+    assert_eq!(after_progress["workers_spawned"], spawned0s);
+    assert_identity(&after_progress);
+    // Pause the next worker, commit B, then let the stall timeout fence it.
+    sess.arm_fault("recv_pause");
+    sess.kill_worker(Signal::KILL);
+    let paused_epoch = epoch0 + 1;
+    sess.wait_epoch_running(paused_epoch, T);
+    let paused_pid = sess.worker_pid();
+    assert_ne!(paused_pid, pid0);
+    assert_eq!(sess.status()["workers_spawned"], (spawned0 + 1).to_string());
+    let frame_b = FRAMES + 1;
+    let released_before_b = client.released_count();
+    let seq_b = client.begin_frame(frame_b).expect("begin frame B");
+    let _marker = sess.wait_fault_marker(T);
+    client
+        .wait_released(released_before_b + 1, T)
+        .expect("release B");
+    client
+        .overwrite_backing_without_commit(99)
+        .expect("overwrite backing");
+    timed_ctl_ok(&sess, &format!("synthetic-key {KEY_S} pressed"));
+    client.wait_key_count(1, T).expect("key while stalled");
+    timed_ctl_ok(&sess, &format!("synthetic-key {KEY_S} released"));
+    client.wait_key_count(2, T).expect("release while stalled");
+    assert_identity(&sess.status());
+    let recovered_epoch = paused_epoch + 1;
+    let recovered = sess.wait_epoch_running(recovered_epoch, T);
+    let recovered_pid = sess.worker_pid();
+    assert_ne!(recovered_pid, paused_pid, "replacement pid");
+    let recovered_spawned = (spawned0 + 2).to_string();
+    assert_eq!(recovered["workers_spawned"], recovered_spawned);
+    let (header, _) = sess.wait_output(recovered_epoch, frame_b, T);
+    assert_eq!((header.epoch, header.pid), (recovered_epoch, recovered_pid));
+    client
+        .wait_callback(seq_b, T)
+        .expect("callback B after stall fence");
+    assert_eq!(client.callback_count(seq_b), 1);
+    assert_eq!(client.released_count(), released_before_b + 1);
+    ctl_ok(&sess, &format!("synthetic-key {KEY_A} pressed"));
+    client.wait_key_count(3, T).expect("key after recovery");
+    assert_eq!(client.key_events()[2].key, KEY_A);
+    ctl_ok(&sess, &format!("synthetic-key {KEY_A} released"));
+    client.wait_key_count(4, T).expect("release after recovery");
+    let status = sess.status();
+    assert_identity(&status);
+    assert_eq!(status["workers_spawned"], recovered_spawned);
+    assert_eq!(status["stale_rejected"], "0");
+    assert_eq!(status["duplicates_ignored"], "0");
+    assert_eq!(status["pending_callbacks"], "0");
+    assert_eq!(status["in_flight"], "0");
+    sess.quit();
+}
