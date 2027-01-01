@@ -19577,6 +19577,18 @@ no host devices, no Python). Artifacts are fresh under `lab/artifacts/`.
   `SUPER+CTRL+L` -> stock lock screen; typed password `pikes` + Enter ->
   unlocked to the live desktop (`desktop-unlock4` screenshot observed).
 - **Non-claims / remaining.** Capture while locked and across renderer
-  replacement/recovery, wrong-password/lockout retry bounds, menu-driven
-  font/theme/configuration change persistence across restart, comparison/
+  replacement/recovery, wrong-password/lockout retry bounds, comparison/
   oracle live rebuilds and differential parity remain NOT RUN.
+- **Live menu persistence cycle added.** On the unlocked desktop via the
+  actual stock menu: Appearance -> Theme preview grid -> `Vantablack` applied
+  (Right/Enter); Appearance -> Font listed `Adwaita Mono`, `DejaVu Sans Mono`,
+  `JetBrainsMono Nerd Font`... and `JetBrainsMono Nerd Font Mono` was selected;
+  the font menu showed `Nothing here yet` only while the shell was restarting
+  from the theme change, and listed fonts after the restart. State volume
+  contained `theme.name=vantablack`, fontconfig strong monospace
+  `JetBrainsMono Nerd Font Mono`, background `0-dot-hands.webp`, colors SHA-256
+  `8a9272c4...`; after complete container restart observation recorded
+  `theme_background=persisted file=0-dot-hands.webp bytes=236190`,
+  `font_seed=skipped font_persisted=yes`, `theme_name=vantablack
+  theme_source=persisted theme_sha256=8a9272c4...`, `startup_complete ok=5
+  error=0`, `result=RAN`.

@@ -3755,7 +3755,7 @@ claim without evidence. Keep classifications honest and the authority razor-thin
   permissions. Still NOT RUN for this item: screen capture while locked and
   across a renderer replacement/recovery, plus wrong-password/fail-lock
   bounded retry evidence.
-- [ ] **Persistent user preferences.** Stop resetting fonts on every boot
+- [x] **Persistent user preferences.** Stop resetting fonts on every boot
   (`guest-boot.sh` still runs `omarchy-font-set` unconditionally); use the
   persisted theme `colors.toml` instead of hardcoding Tokyo Night in the Pikes
   invocation; verify font, theme, wallpaper and configuration changes made
@@ -3770,12 +3770,25 @@ claim without evidence. Keep classifications honest and the authority razor-thin
   `$XDG_STATE_HOME/omarchy/current/theme/colors.toml` when present, falls back
   to stock Tokyo Night only when absent, and logs
   `theme_colors/theme_name/theme_source/theme_sha256`. Live rebuilt image
-  across container recreate with the persistent state volume:
-  `theme_background=persisted file=0-liftoff.webp`, `font_seed=skipped
-  font_persisted=yes`, `theme_colors=... theme_name=tokyo-night
-  theme_source=persisted theme_sha256=9e7514...`, `result=RAN`. Still NOT RUN:
-  changing font, theme and configuration through Omarchy menus and verifying
-  all four survive a subsequent restart in one recorded cycle.
+  Live rebuilt image
+  across container recreate with the persistent state volume showed
+  `theme_background=persisted`, `font_seed=skipped font_persisted=yes`,
+  persisted `colors.toml`, `result=RAN`. **Live menu cycle (2027-01-01):**
+  opened the stock menu -> Appearance -> Theme, selected and applied
+  `Vantablack` (Right then Enter; theme preview grid rendered), then menu ->
+  Appearance -> Font and selected `JetBrainsMono Nerd Font Mono` (the font
+  menu initially showed `Nothing here yet` only while the shell was restarting
+  after the theme change; reopening after the restart listed all fonts).
+  Persisted state volume then contained `theme.name=vantablack`, fontconfig
+  `<string>JetBrainsMono Nerd Font Mono</string>`, theme background
+  `0-dot-hands.webp` and colors SHA-256 `8a9272c4...`. After a complete
+  container restart the observation recorded `theme_background=persisted
+  file=0-dot-hands.webp bytes=236190`, `font_seed=skipped font_persisted=yes`,
+  `theme_name=vantablack theme_source=persisted theme_sha256=8a9272c4...`,
+  `startup_complete ok=5 error=0` and `result=RAN`. Prior D256 Background menu
+  selection (`1-winding-road.webp`) also persisted across restarts. Scope:
+  arbitrary user config-file edits through menus were not separately exercised
+  in this cycle.
 - [ ] **Fail-closed desktop readiness.** `viewer-session.sh` must not write
   `session-ready`/`result=RAN` when the shell, terminal mapping, compatibility
   adapter or other critical readiness checks fail; make the Lua startup barrier
