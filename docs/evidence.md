@@ -20514,3 +20514,64 @@ no host devices, no Python). Artifacts are fresh under `lab/artifacts/`.
   `wayland-info` re-measurement; historical 18/71 counts remain pre-D276..D280.
   No Verified parity is claimed; `requirements-v3.tsv` and budgets were not
   edited.
+
+## D281 — Live standalone Pikes desktop rebuilt with D256–D280 binaries
+
+- **Scope.** Authorized host Docker Compose phase for the standalone
+  `deploy/pikes` deployment only (the bounded lab still has no Docker socket).
+  Source is HEAD `deabcc6` (D280). No code changed in this increment.
+- **Commands run.**
+  - `sh deploy/pikes/scripts/build-context.sh` → staged bounded-lab release
+    binaries in `deploy/pikes/context/bin` + `context.lock`:
+    `pikes_sha256=f66532a4ad7be91e0015c17094aae3203e6423de1840247e31fa64ad583ca95b`,
+    `pikes-compat-lua_sha256=86ddbeb52964adeb411d8e79c8b472ff8a50dd0459bd6fd9ec11d6720436d9a9`,
+    `pikes-compat-hypr_sha256=fddd3a66ecfe3599ae5c79003afb2a02e08eec490d20896e45381f66e6faa31b`,
+    `cargo_lock_sha256=47da123a07260d1c2372feb94824e5229453a702f83dfd5da004e807af9023eb`,
+    `rust_version=1.100.1` (features `nested-presenter`).
+  - `./lab/run shell -- sh /pikes/deploy/validate.sh` → `PASS=151 FAIL=0`
+    (`shell-1798824671`; static-only, compose runtime not run in lab).
+  - `docker compose -f deploy/pikes/compose.yaml build` → PASS; image
+    `pikes-desktop-omarchy:4.6.3-pikes-d250-arch2026-12-20` rebuilt
+    (`sha256:4f65ff1b230fd895ba3d17c01437effb3be9e6ac9cf8795d9fb25a77f7940fe0`),
+    pinned package/artifact digest verification and initramfs build passed
+    (`linux=7.3.9.arch1-1 busybox=1.36.1-4`).
+  - `docker compose -f deploy/pikes/compose.yaml up -d --no-build` → container
+    `pikes-desktop-desktop-1` recreated and started (named volumes
+    `pikes-desktop-state`/`pikes-desktop-evidence` preserved).
+- **Live verification (from the guest-written evidence volume, read with
+  `docker exec pikes-desktop-desktop-1 ...`).**
+  - Container log: `PIKES-DESKTOP: pikes_binary_sha256=f66532a4ad7be91e0015c17094aae3203e6423de1840247e31fa64ad583ca95b`
+    (matches `context.lock`), stock Omarchy `v4.6.3`
+    `470ba00c2fc246eaa5903863d9a81c48225687e1`, `quickshell_version=Quickshell
+    0.3.2`, `cage_version=0.3.1-1`, `compositor_engine=pikes-nested-presenter-via-cage-viewer`,
+    `reference_compositor_runtime_dependency=none`,
+    `launcher_path=stock_omarchy_launch_shell_via_pikes_session_exec`,
+    `seatd_socket=ready`, `viewer_pid=241 viewer_backend=cage-wlroots-drm-seatd`,
+    `session_ready=yes ctl_socket=yes`, `result=RAN session_ready=yes`.
+  - `observation.txt`: `theme_source=persisted theme_name=vantablack` (the
+    user's previously selected theme survived the restart; D257 persistence
+    confirmed live), `session_bus=ready` with 11 Omarchy/freedesktop services
+    and `notifications=present`, `wireplumber_status=PipeWire 'pipewire-0'
+    [1.6.12, pikes@archlinux]`, `pulse_info=Server String:
+    unix:/run/user/1000/pulse/native`, `portal_gtk_pid`/`portal_pid` started,
+    `shell_launcher=autostart_omarchy_launch_shell main_shell_running=yes`,
+    `shell_pid=377`, `pikes_status_layer_count=5 layer_mapped=5
+    global_shortcuts=46`, `terminal_pid=2398 mapped=yes`,
+    `native_cli=pikes present=yes`, `activity_sampler=disabled
+    opt_in=PIKES_DIAGNOSTIC_SAMPLER=1`,
+    `desktop_capture_shell=ok bytes=153981`, `desktop_capture=ok bytes=78792`,
+    `session_ready=yes status=ready`, `result=RAN`.
+  - `pikes-status.txt`: `phase=running`, `bindings_records=232
+    bindings_generation=1`, `global_shortcuts=46`, `layer_mapped=5`, and the
+    new D278/D279 counters present (`shortcuts_inhibitors=0
+    shortcuts_inhibitors_active=0`, `relative_pointers=0`), confirming the new
+    authority binary is running; `lua-adapter.log` shows
+    `startup_complete ok=5 error=0` and policy/window callbacks ok.
+  - Host VNC listener: `ss -ltn` shows `LISTEN 127.0.0.1:5900`; interactive
+    desktop remains reachable by a local VNC client at `127.0.0.1:5900`.
+- **Non-claims.** Live `wayland-info` interface enumeration was not re-run in
+  the guest (new protocol globals are verified by bounded-lab real-client
+  tests, not a live oracle measurement); no interactive click/type session was
+  performed by the agent in this increment; no lock/unlock PAM exercise, no
+  differential parity, visual, performance or physical DRM claim. Oracle and
+  comparison images were not rebuilt in this increment.

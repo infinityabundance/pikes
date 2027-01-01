@@ -4250,7 +4250,17 @@ claim without evidence. Keep classifications honest and the authority razor-thin
   screen rendered the persisted Vantablack wallpaper through the software
   fallback and unlocked with the real PAM password (`SUPER+CTRL+L` live).
   Coverage is still not an exhaustive per-effect visual comparison against the
-  unmodified oracle.
+  unmodified oracle. **D281 live refresh:** the standalone desktop image was
+  rebuilt from HEAD `deabcc6` (D280 binaries; context hash
+  `pikes_sha256=f66532a4...`) with static `deploy/validate.sh` PASS=151 and
+  recreated over the persisted volumes. Guest evidence shows matching binary
+  hash, `result=RAN`, persisted `theme_source=persisted theme_name=vantablack`,
+  11 session-bus services with notifications present, PipeWire/Pulse/portals
+  up, 5 mapped shell layers, 46 global shortcuts, 232 bindings, terminal
+  mapped, captures OK, new authority counters (`shortcuts_inhibitors`,
+  `relative_pointers`) present and VNC listening on `127.0.0.1:5900`. Oracle
+  and comparison images were not rebuilt; no live `wayland-info`, click/type
+  interaction or parity/performance claim in this increment.
 - [ ] **Pause packaging expansion once the above image fixes are done.** The
   next value is desktop behaviour, not more package scaffolding.
 

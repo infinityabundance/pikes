@@ -22014,3 +22014,25 @@ Omarchy edit, no diagnose schema change (`field_count=76`), no minification.
   hypr adapter stripped 695,256/695,800 B, deployment stripped
   6,529,768/6,650,000 B. No differential/oracle run, no Verified parity claim;
   `requirements-v3.tsv` and budgets untouched.
+
+## D281 — Live standalone Omarchy-on-Pikes deployment refreshed to D280 binaries
+
+- **Decision.** After D278–D280, rebuild the standalone interactive deployment
+  from the current source through the bounded lab build-context path and the
+  authorized host Docker phase, preserving the deployment-owned state/evidence
+  volumes, then verify boot health from guest-written evidence. No source or
+  configuration changed; oracle and comparison deployments were left untouched.
+- **Alternatives.** Rebuilding all three deployments (deferred: each image
+  rebuild invalidates its package layers and the session's priority was
+  updating the user's interactive desktop; comparison refresh remains a
+  separate tracked increment); wiping the state volume for a clean profile
+  (rejected: would discard the user's persisted theme/wallpaper configuration
+  and would not exercise the persistence fix).
+- **Acceptance.** `build-context.sh` staged the D280 release binaries;
+  `deploy/validate.sh` PASS=151; image rebuilt with pinned package/artifact
+  digest verification; container recreated; guest logs and evidence show
+  `result=RAN`, matching binary hash, persisted `vantablack` theme, 11 bus
+  services, PipeWire/Pulse/portals running, 5 mapped shell layers, 46 global
+  shortcuts, 232 bindings, terminal mapped, captures OK, new authority status
+  counters present, and host VNC listener on `127.0.0.1:5900`. See
+  `docs/evidence.md` D281 for exact values.
