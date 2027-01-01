@@ -12,7 +12,7 @@ ARG OMARCHY_REPO=https://github.com/omacom/omarchy.git
 ARG HYPRLAND_VERSION=0.57.2-5
 ARG QUICKSHELL_VERSION=0.3.2-1
 ARG PACKAGES_LOCK_SHA256=a1af9d171f1a242ec81c2429b0d3313e9b6e679d63345fd29d03838d89c92e00
-ARG PACKAGE_ARTIFACTS_LOCK_SHA256=a908ba748480d73c7217602ba4ad1b5fb30ed396b0e1982358e0459f0a8c8266
+ARG PACKAGE_ARTIFACTS_LOCK_SHA256=057b7e6f496c55b436180b5075f91138aad5d46364174a500974e6f85ea393d7
 # Default desktop account password for the disposable guest (documented in
 # README.md; change it with --build-arg. No fake unlock path is provided).
 ARG PIKES_DESKTOP_PASSWORD=pikes
@@ -55,7 +55,9 @@ RUN set -eu; \
     awk -F '\t' '$5 == "omarchy" { print $3 }' /opt/pikes-oracle/package-artifacts.lock | while IFS= read -r b; do \
         [ -f "/var/cache/pacman/pkg/$b" ] || { echo "missing pinned omarchy artifact: $b" >&2; exit 1; }; \
     done; \
-    pacman -Rdd --noconfirm python python3 llvm-lit >/dev/null 2>&1 || true; \
+    for p in python python3 llvm-lit; do \
+        pacman -Rdd --noconfirm "$p" >/dev/null 2>&1 || true; \
+    done; \
     if command -v python3 >/dev/null 2>&1 || command -v python >/dev/null 2>&1; then \
         echo "python present after image assembly" >&2; exit 1; \
     fi; \
@@ -95,7 +97,7 @@ RUN set -eu; \
         /var/lib/pikes-oracle/state /var/lib/pikes-oracle/evidence \
         /mnt/state /mnt/evidence /proc /sys /dev /run /tmp /var/tmp; \
     chmod 755 /opt/pikes-oracle/build-initramfs.sh /opt/pikes-oracle/entrypoint.sh /opt/pikes-oracle/guest-boot.sh; \
-    /opt/pikes-oracle/build-initramfs.sh oracle /opt/pikes-oracle/guest; \
+    /opt/pikes-oracle/build-initramfs.sh pikes-oracle /opt/pikes-oracle/guest; \
     test -s /opt/pikes-oracle/guest/vmlinuz; \
     test -s /opt/pikes-oracle/guest/initramfs.cpio.zst; \
     chown 1000:1000 /opt/pikes-oracle/state /opt/pikes-oracle/evidence \

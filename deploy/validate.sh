@@ -164,7 +164,10 @@ check_artifact_lock() {
             fail "$deploy Dockerfile missing post-install artifact cache verification or omarchy requirement before pacman -Scc ($df_rel)"
         fi
     fi
-    if awk '
+    if awk -v transient="python llvm-lit" '
+        function is_transient(name) {
+            return index(" " transient " ", " " name " ") > 0
+        }
         FNR == NR {
             if ($0 ~ /^#/ || $0 == "") next
             n = split($0, f, "\t")
@@ -191,6 +194,11 @@ check_artifact_lock() {
                 k = order[i]
                 if (!(k in seen)) {
                     split(k, kp, SUBSEP)
+                    # Reference images install a transient Python closure and
+                    # remove it after artifact verification; those artifacts
+                    # stay pinned here even though the final package lock must
+                    # never contain Python.
+                    if (is_transient(kp[1])) continue
                     printf "artifact lock row not in package lock: %s %s\n", kp[1], kp[2] > "/dev/stderr"; bad = 1
                 }
             }

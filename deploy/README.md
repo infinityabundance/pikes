@@ -36,9 +36,9 @@ Every deployment has a package artifact lock alongside its package lock:
 |---|---:|---|---|
 | `pikes/package-artifacts.lock` | 373 | `omarchy-themes-backgrounds` | `dba8a9e0d4f46519816cf2817f0c695b60ef6463dc88bc31c7f865730e128323` |
 | `comparison/candidate-artifacts.lock` | 373 | `omarchy-themes-backgrounds` | `dba8a9e0d4f46519816cf2817f0c695b60ef6463dc88bc31c7f865730e128323` |
-| `comparison/reference-artifacts.lock` | 436 | `omarchy-themes-backgrounds` | `a908ba748480d73c7217602ba4ad1b5fb30ed396b0e1982358e0459f0a8c8266` |
+| `comparison/reference-artifacts.lock` | 437 | `omarchy-themes-backgrounds` | `057b7e6f496c55b436180b5075f91138aad5d46364174a500974e6f85ea393d7` |
 | `comparison/harness-artifacts.lock` | 359 | none | `e6fbc8ac184c426357f320a344efa2012374034e54d8fc7e112ff8c0f5eec722` |
-| `oracle/package-artifacts.lock` | 436 | `omarchy-themes-backgrounds` | `a908ba748480d73c7217602ba4ad1b5fb30ed396b0e1982358e0459f0a8c8266` |
+| `oracle/package-artifacts.lock` | 437 | `omarchy-themes-backgrounds` | `057b7e6f496c55b436180b5075f91138aad5d46364174a500974e6f85ea393d7` |
 
 Each data line is tab-separated
 `<name>\t<version>\t<filename>\t<sha256>\t<repo>`, sorted by name then version.
@@ -47,6 +47,11 @@ core+extra databases and the pinned Omarchy stable database
 (`https://pkgs.omarchy.org/stable/x86_64/omarchy.db`); repository precedence
 matches `pacman.conf` (`core`, then `extra`, then `omarchy`). Pikes and
 candidate artifact locks are identical in content, as are reference and oracle.
+The reference/oracle locks also pin the transient `python` package artifact
+their pinned closure downloads and the Dockerfiles remove before image
+finalisation; `deploy/validate.sh` permits artifact rows absent from the
+package lock only for the explicitly named transient removal set (`python`,
+`llvm-lit`) so the package lock itself can still forbid Python.
 
 Each Dockerfile copies its artifact lock, fixes
 `ARG PACKAGE_ARTIFACTS_LOCK_SHA256=<digest>` and checks the copied lock's

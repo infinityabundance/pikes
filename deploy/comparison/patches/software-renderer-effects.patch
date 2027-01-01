@@ -1,5 +1,5 @@
---- a/shell/plugins/image-picker/ImagePicker.qml	2026-12-31 21:23:50.162401694 +0000
-+++ b/shell/plugins/image-picker/ImagePicker.qml	2026-12-31 21:23:50.165671959 +0000
+--- a/shell/plugins/image-picker/ImagePicker.qml
++++ b/shell/plugins/image-picker/ImagePicker.qml
 @@ -28,6 +28,11 @@
    property bool filterable: false
    property bool layoutSettled: false
@@ -21,8 +21,8 @@
                  layer.smooth: true
                  layer.effect: MultiEffect {
                    maskEnabled: true
---- a/shell/plugins/background/Background.qml	2026-12-31 21:23:50.162758189 +0000
-+++ b/shell/plugins/background/Background.qml	2026-12-31 21:23:50.168047854 +0000
+--- a/shell/plugins/background/Background.qml
++++ b/shell/plugins/background/Background.qml
 @@ -56,6 +56,8 @@
      return true
    }
@@ -41,3 +41,189 @@
          layer.smooth: true
          layer.effect: MultiEffect {
            maskEnabled: true
+--- a/shell/plugins/notifications/Toast.qml
++++ b/shell/plugins/notifications/Toast.qml
+@@ -30,6 +30,10 @@
+   property real minWidth: Style.space(160)
+   property real maxWidth: Style.space(560)
+   property var actions: []                   // what the sender put on the wire
++  // The software scene graph cannot render MultiEffect masks, which would
++  // leave the thumbnail blank; draw the image directly there, GPU sessions
++  // keep the masked and colorized effect.
++  readonly property bool softwareRenderer: Quickshell.env("QT_QUICK_BACKEND") === "software"
+ 
+   // The pointer in the deck's coordinates: the deck owns hover, so cards and
+   // their buttons work out what is under it themselves.
+@@ -393,7 +397,7 @@
+           // rounded like the card, only when the theme rounds at all.
+           readonly property bool rounded: thumb.photo && Style.cornerRadius > 0
+           opacity: thumb.mono ? 0.85 : 1
+-          layer.enabled: visible && (thumb.mono || rounded)
++          layer.enabled: visible && (thumb.mono || rounded) && !card.softwareRenderer
+           layer.effect: MultiEffect {
+             maskEnabled: picture.rounded
+             maskSource: mask
+--- a/shell/plugins/bar/widgets/Tray.qml
++++ b/shell/plugins/bar/widgets/Tray.qml
+@@ -18,6 +18,9 @@
+   property var activeTrayItem: null
+   property var activeTrayAnchor: null
+   readonly property color foreground: bar ? bar.foreground : Commons.Color.foreground
++  // The software scene graph cannot render MultiEffect masks, so symbolic
++  // icons are drawn as-is there; GPU sessions keep the tinted mask.
++  readonly property bool softwareRenderer: Quickshell.env("QT_QUICK_BACKEND") === "software"
+   readonly property string fontFamily: bar ? bar.fontFamily : Style.font.family
+   readonly property var pinnedIds: settings.pinned instanceof Array ? settings.pinned : []
+   readonly property var hiddenIds: settings.hidden instanceof Array ? settings.hidden : []
+@@ -912,8 +915,8 @@
+       sourceSize.height: Math.round(Math.min(width, height) * Screen.devicePixelRatio)
+       source: root.trayIconSource(trayIconRoot.icon)
+       // Kept as a hidden layer so the effect can sample it as a texture.
+-      visible: !trayIconRoot.symbolic
+-      layer.enabled: trayIconRoot.symbolic
++      visible: !trayIconRoot.symbolic || root.softwareRenderer
++      layer.enabled: trayIconRoot.symbolic && !root.softwareRenderer
+     }
+ 
+     // Paint the foreground through the icon's alpha. MultiEffect's colorization
+@@ -921,8 +924,8 @@
+     Rectangle {
+       anchors.fill: trayIconImage
+       color: root.foreground
+-      visible: trayIconRoot.symbolic
+-      layer.enabled: trayIconRoot.symbolic
++      visible: trayIconRoot.symbolic && !root.softwareRenderer
++      layer.enabled: trayIconRoot.symbolic && !root.softwareRenderer
+       layer.effect: MultiEffect {
+         maskEnabled: true
+         maskSource: trayIconImage
+--- a/shell/services/BackgroundIntro.qml
++++ b/shell/services/BackgroundIntro.qml
+@@ -23,6 +23,9 @@
+   property string themeToken: ""
+   property string transitionToken: ""
+   readonly property string startupBackgroundPath: Quickshell.env("OMARCHY_STARTUP_BACKGROUND")
++  // The software scene graph cannot run the cut mask's MultiEffect, so theme
++  // cuts fall back to the plain opacity fade; GPU sessions keep the wipe.
++  readonly property bool softwareRenderer: Quickshell.env("QT_QUICK_BACKEND") === "software"
+   property string themeBackground: sessionConsumed && !Util.isVideoPath(startupBackgroundPath) ? startupBackgroundPath : ""
+   property var themeNativeSize: null
+   property string themeColors: ""
+@@ -186,7 +189,7 @@
+   // short, and the new still may still be decoding then.
+   function finishTheme(token, cut) {
+     if (token !== themeToken) return
+-    themeCut = !!cut
++    themeCut = !!cut && !softwareRenderer
+     if (backgroundReady || !backgroundService) revealTheme()
+     else themeFinishing = true
+   }
+@@ -391,7 +394,7 @@
+         // Fading, the still and its mist go as one picture: faded each on
+         // its own, the mist over them would thin halfway through and thicken
+         // again.
+-        layer.enabled: (root.themeCut && root.themeCutProgress > 0) || (coverMist.visible && root.themeOpacity < 1)
++        layer.enabled: !root.softwareRenderer && ((root.themeCut && root.themeCutProgress > 0) || (coverMist.visible && root.themeOpacity < 1))
+         layer.smooth: true
+         layer.effect: root.themeCut ? cutEffect : null
+ 
+--- a/shell/plugins/lock/LockView.qml
++++ b/shell/plugins/lock/LockView.qml
+@@ -1,4 +1,5 @@
+ import QtQuick
+ import QtQuick.Effects
++import Quickshell
+ import qs.Commons
+ import qs.Commons as Commons
+@@ -22,6 +23,9 @@
+   property string passwordText: ""
+   property bool syncingPasswordText: false
+   property bool viewReady: false
++  // The software scene graph cannot run the wallpaper's blur/contrast effect;
++  // a neutral wash approximates the contrast there without hiding it.
++  readonly property bool softwareRenderer: Quickshell.env("QT_QUICK_BACKEND") === "software"
+ 
+   readonly property string placeholderText: Commons.I18n.t("lock.enterPassword")
+   readonly property int fieldWidth: 381
+@@ -141,6 +145,7 @@
+     MultiEffect {
+       anchors.fill: wallpaper
+       source: wallpaper
++      visible: !root.softwareRenderer
+       autoPaddingEnabled: false
+       blurEnabled: root.loadBackground && wallpaper.ready
+       blur: 1.0
+@@ -149,6 +154,15 @@
+       contrast: -0.08
+     }
+ 
++    // Lower the wallpaper's contrast like the stock -0.08 effect when the
++    // renderer cannot run it.
++    Rectangle {
++      anchors.fill: wallpaper
++      visible: root.softwareRenderer && root.loadBackground && wallpaper.ready
++      color: "#808080"
++      opacity: 0.08
++    }
++
+     MouseArea {
+       anchors.fill: parent
+       hoverEnabled: true
+--- a/shell/plugins/bar/Bar.qml
++++ b/shell/plugins/bar/Bar.qml
+@@ -16,6 +16,9 @@
+ 
+   // The omarchy-shell host injects omarchyPath from OMARCHY_PATH.
+   property string omarchyPath: Quickshell.env("OMARCHY_PATH")
++  // The software scene graph cannot blur the poof cloud; the puffs draw
++  // directly there, GPU sessions keep the effect.
++  readonly property bool softwareRenderer: Quickshell.env("QT_QUICK_BACKEND") === "software"
+   // Injected by the host shell so bar slots can resolve enabled widgets.
+   property var barWidgetRegistry: fallbackBarWidgetRegistry
+   // Read-only registry view for third-party full bars; the built-in bar does
+@@ -2500,7 +2503,7 @@
+         // Built with the ghost's surface rather than at the release, which
+         // would cost the poof its first frames while the effect sets up.
+         // Until the poof plays the cloud holds nothing to draw.
+-        layer.enabled: ghostWindow.visible
++        layer.enabled: ghostWindow.visible && !root.softwareRenderer
+         layer.effect: MultiEffect {
+           blurEnabled: true
+           blur: 0.6
+--- a/shell/plugins/panels/elsewhen/Avatar.qml
++++ b/shell/plugins/panels/elsewhen/Avatar.qml
+@@ -1,5 +1,6 @@
+ import QtQuick
+ import QtQuick.Effects
++import Quickshell
+ import qs.Commons
+ import qs.Commons as Commons
+ import "Model.js" as Model
+@@ -21,6 +22,9 @@
+   property string fontFamily: Style.font.family
+ 
+   readonly property bool pictured: picture.status === Image.Ready
++  // The software scene graph cannot run the circular MultiEffect mask, so the
++  // picture is drawn directly there; GPU sessions keep the masked disc.
++  readonly property bool softwareRenderer: Quickshell.env("QT_QUICK_BACKEND") === "software"
+   readonly property real edge: Math.max(1, Math.round(size / 12))
+ 
+   implicitWidth: size
+@@ -53,7 +57,7 @@
+   Image {
+     id: picture
+     anchors.fill: parent
+-    visible: false
++    visible: avatar.softwareRenderer && avatar.pictured
+     source: avatar.source === "" ? "" : "file://" + avatar.source + "?v=" + avatar.stamp
+     sourceSize.width: Math.ceil(avatar.size * Screen.devicePixelRatio)
+     sourceSize.height: Math.ceil(avatar.size * Screen.devicePixelRatio)
+@@ -81,7 +85,7 @@
+ 
+   MultiEffect {
+     anchors.fill: parent
+-    visible: avatar.pictured
++    visible: avatar.pictured && !avatar.softwareRenderer
+     source: picture
+     maskEnabled: true
+     maskSource: disc

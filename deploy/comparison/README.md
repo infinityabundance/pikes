@@ -34,7 +34,7 @@ builds its own `pikes-comparison-reference`, `pikes-comparison-candidate` and
 - `reference-artifacts.lock`, `candidate-artifacts.lock`,
   `harness-artifacts.lock` — pinned package filenames and SHA-256 digests from
   the pinned Arch snapshot and Omarchy databases (reference
-  `a908ba748480d73c7217602ba4ad1b5fb30ed396b0e1982358e0459f0a8c8266`,
+  `057b7e6f496c55b436180b5075f91138aad5d46364174a500974e6f85ea393d7`,
   candidate
   `dba8a9e0d4f46519816cf2817f0c695b60ef6463dc88bc31c7f865730e128323`,
   harness

@@ -74,7 +74,7 @@ changed.
 
 `package-artifacts.lock` pins every package filename and SHA-256 from the
 pinned Arch snapshot and Omarchy databases (SHA-256
-`a908ba748480d73c7217602ba4ad1b5fb30ed396b0e1982358e0459f0a8c8266`); the
+`057b7e6f496c55b436180b5075f91138aad5d46364174a500974e6f85ea393d7`); the
 Dockerfile checks the lock hash and verifies every cached downloaded
 `.pkg.tar.zst` plus the required pinned `omarchy-themes-backgrounds` artifact
 before `pacman -Scc`. Static validation passes; live image rebuild/download
