@@ -45,10 +45,10 @@ pub const MAX_POLICY_TITLE_BYTES: usize = 128;
 pub const MAX_POLICY_WORKSPACE: u32 = 32;
 pub const MAX_TIMERS: usize = 32;
 pub const MAX_TIMER_MS: u32 = 60_000;
-pub const MAX_ENV_ENTRIES: usize = 64;
+pub const MAX_ENV_ENTRIES: usize = 192;
 pub const MAX_ENV_NAME_BYTES: usize = 64;
 pub const MAX_ENV_VALUE_BYTES: usize = 512;
-pub const MAX_ENV_TOTAL_BYTES: usize = 4096;
+pub const MAX_ENV_TOTAL_BYTES: usize = 16384;
 pub const MAX_ACTION_TOKEN: u32 = 0x7fff_ffff;
 
 pub const MOD_SHIFT: u32 = 1 << 0;

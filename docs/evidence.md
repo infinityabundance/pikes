@@ -19941,3 +19941,35 @@ no host devices, no Python). Artifacts are fresh under `lab/artifacts/`.
   (protocol/binds counts, 800×600 geometry, `hl.env` across reload, workspace
   switch timing) are NOT YET captured against the pinned Hyprland reference.
   `monitoradded*`/`monitorremoved*` event emission remains unimplemented.
+
+## D261 — Live differential row validation and stock env overlay bounds
+
+- **Commands actually run (authorized host Docker phase + bounded lab).**
+  `sh deploy/comparison/scripts/build-context.sh` rebuilt release binaries
+  inside the bounded lab; `docker compose -f deploy/comparison/compose.yaml
+  build` rebuilt all three independent comparison images with pinned digest
+  verification; `docker compose -f deploy/comparison/compose.yaml up` completed
+  reference and candidate (`result=RAN` both) and harness exit 0. First live
+  run: `rows=19 match=14 diff=5 unknown=0`, `env_before_reload`/`env_after_reload`
+  reference=`one` candidate=`unset`, candidate `lua-adapter.log` recorded
+  `event env result=rejected reason=limit name=OMARCHY_COMPARE_ENV source=eval`
+  with `envs=64` (first fix to 128 entries/8 KiB still rejected at `envs=128
+  env_rejected=3`). After raising to 192 entries/16 KiB: `rows=19 match=16
+  diff=3 unknown=0`, `comparison_complete=yes`; `env_before_reload=one` and
+  `env_after_reload=one` MATCH; `floating_800x600_size=800x600` MATCH;
+  `workspace_count_before=1`, `workspace_count_after=2`, `client_count=1`,
+  `layer_namespaces` MATCH. Honest DIFF rows: `protocol_count` 71 vs 18,
+  `protocol_interfaces_sha256` mismatch, `binds_count` 252 vs 0. Timing line:
+  `timing key=workspace_switch_dispatch_ms reference=1189 candidate=166
+  unit=ms note=single-emulated-tcg-observation-not-certification`
+  (earlier repeats observationally varied; not a certification).
+  `pikes-compat-lua` env_overlay unit tests 2/0; two `compat_lua_adapter`
+  boundary tests updated from 65→193 env entries and 8→32 max-value entries;
+  full `./lab/run test` PASS (`test-1798805217`, 67 s, peak 537,653,248 B,
+  oom_kill 0) 1,028/0/61; `./lab/run budget` PASS: authority 52,378/52,400,
+  adapter Rust 13,442/13,450, deployment 72,722/72,800, stripped deployment
+  6,432,288/6,650,000 B.
+- **Non-claims.** Pixel/visual parity is still NOT_RUN; `performance_claim=NO`;
+  the single workspace-switch TCG timing is not a paired certification. Protocol
+  globals (18 vs 71) and `binds` (0 vs 252) remain open; `compositor_query_ready`
+  remains `no` for the candidate (`j/version` query not served).

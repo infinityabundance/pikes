@@ -3620,7 +3620,7 @@ mod tests {
     #[test]
     fn env_overlay_replacement_subtracts_previous_name_and_value() {
         let mut env = BTreeMap::new();
-        for index in 0..8 {
+        for index in 0..32 {
             env.insert(format!("VAR{index:03}"), "x".repeat(506));
         }
         assert_eq!(
@@ -3628,7 +3628,7 @@ mod tests {
             protocol::MAX_ENV_TOTAL_BYTES
         );
         assert!(env_overlay_fits(&env, "VAR000", &"y".repeat(506)));
-        assert!(!env_overlay_fits(&env, "VAR008", "x"));
+        assert!(!env_overlay_fits(&env, "VAR032", "x"));
         assert!(!env_overlay_fits(&env, "VAR000", &"y".repeat(507)));
     }
 
@@ -3646,7 +3646,7 @@ mod tests {
         assert_eq!(merged.get("ADDED").map(String::as_str), Some("two"));
 
         let mut full = BTreeMap::new();
-        for index in 0..8 {
+        for index in 0..32 {
             full.insert(format!("VAR{index:03}"), "x".repeat(506));
         }
         let mut overflow = BTreeMap::new();

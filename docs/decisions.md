@@ -21122,3 +21122,31 @@ Omarchy edit, no diagnose schema change (`field_count=76`), no minification.
   comparison image rebuild/run is NOT claimed here.
 - **Reverse if:** a pinned stock script expects a different lock-file format,
   or the new workload steps make the bounded TCG workload exceed its timeout.
+
+## D261 — Live differential row validation and stock env overlay bounds
+
+- **Decision.** Rebuild the independent comparison deployment with the current
+  candidate binaries and the new differential workload, run it live inside the
+  bounded QEMU TCG lab, and record honest row results. Fix the real compatibility
+  defect the run exposed: the pinned stock configuration accepts roughly 131
+  `hl.env` entries and the previous 64-entry/4 KiB protocol limit rejected
+  runtime `hl.env` eval updates (`event env result=rejected reason=limit`).
+  Raise the bounded env overlay to 192 entries/16 KiB consistently across
+  authority `SessionExec`, adapter protocol and Lua shim, keeping values
+  bounded (64 B names, 512 B values) and all transactions bounded.
+- **Alternatives.** Trimming stock config env entries (rejected: modifies stock
+  behavior); silently dropping runtime eval updates (rejected: breaks
+  `hl.env` after reload/startup); leaving the comparison rows unexecuted
+  (rejected: live differential evidence is required).
+- **Acceptance.** Live comparison: `rows=19 match=16 diff=3 unknown=0`,
+  `comparison_complete=yes`, `result=RAN` both; DIFF rows are exactly
+  `protocol_count` 71 vs 18, `protocol_interfaces_sha256`, `binds_count`
+  252 vs 0; matches include workspace counts 1/2, client count 1, stock layer
+  namespaces, 800×600 floating geometry and `hl.env` before/after reload.
+  Full `./lab/run test` 1,028/0/61, `pikes-compat-lua` env overlay unit tests
+  PASS, architecture budget PASS (authority 52,378/52,400, adapter
+  13,442/13,450, deployment 72,722/72,800).
+- **Reverse if:** a pinned fixture needs a value outside the 192/16 KiB bounds
+  (quantify and derive the bound from the actual pinned configuration, not an
+  arbitrary constant), or a protocol transaction limit rejects the larger
+  overlay on a slower host.

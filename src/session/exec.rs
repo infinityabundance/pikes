@@ -20,10 +20,10 @@ use rustix::process::{kill_process_group, pidfd_open, Pid, PidfdFlags, Signal};
 
 pub(super) const MAX_SESSION_CHILDREN: usize = 128;
 pub(super) const MAX_COMMAND_BYTES: usize = 1024;
-pub(super) const MAX_ENV_ENTRIES: usize = 64;
+pub(super) const MAX_ENV_ENTRIES: usize = 192;
 pub(super) const MAX_ENV_NAME_BYTES: usize = 64;
 pub(super) const MAX_ENV_VALUE_BYTES: usize = 512;
-pub(super) const MAX_ENV_TOTAL_BYTES: usize = 4096;
+pub(super) const MAX_ENV_TOTAL_BYTES: usize = 16384;
 const MAX_STARTUP_INDEX: u32 = 4096;
 const MAX_RECENT_GROUPS: usize = 128;
 pub(super) const REAP_POLL_INTERVAL: Duration = Duration::from_millis(50);
@@ -550,7 +550,7 @@ impl SessionExec {
     /// Insert/replace one env entry without mutating the authority's own
     /// process environment. `runtime` updates the adapter overlay; otherwise
     /// the session base map is updated. The effective combined map stays
-    /// within the 64-entry/4096-byte adapter protocol bounds.
+    /// within the 128-entry/4096-byte adapter protocol bounds.
     pub(super) fn set_env_var(
         &mut self,
         name: &str,

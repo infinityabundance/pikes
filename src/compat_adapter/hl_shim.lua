@@ -74,10 +74,10 @@ local EVENT_ALLOW = {
   ["monitor.added"] = true, ["monitor.removed"] = true,
   ["monitor.layout_changed"] = true, ["monitor.focused"] = true,
 }
-local MAX_ENV_ENTRIES = 64
+local MAX_ENV_ENTRIES = 192
 local MAX_ENV_NAME = 64
 local MAX_ENV_VALUE = 512
-local MAX_ENV_TOTAL = 4096
+local MAX_ENV_TOTAL = 16384
 local env_values = {}
 local env_count = 0
 local env_bytes = 0

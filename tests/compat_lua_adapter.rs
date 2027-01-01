@@ -1634,7 +1634,7 @@ fn authority_rejects_malformed_install_transactions_and_keeps_last_known_good() 
     );
     let many_envs = format!(
         "install 63 0\n{}end 63\n",
-        (0..65)
+        (0..193)
             .map(|index| format!("env V{index} 61\n"))
             .collect::<String>()
     );
@@ -8474,12 +8474,12 @@ fn runtime_exec_cmd_and_env_lines_parse_closed_and_bounded() {
         assert!(parse_shim_output(&malformed).is_err(), "{bad:?}");
     }
     let mut too_many = shim_text(&[]);
-    for index in 0..65 {
+    for index in 0..193 {
         too_many.push_str(&format!("env\tVAR_{index}\t61\n"));
     }
     assert!(parse_shim_output(&too_many).is_err());
     let mut too_large = shim_text(&[]);
-    for index in 0..8 {
+    for index in 0..32 {
         too_large.push_str(&format!("env\tVAR_{index}\t{}\n", "61".repeat(512)));
     }
     assert!(parse_shim_output(&too_large).is_err());

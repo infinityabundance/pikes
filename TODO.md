@@ -3659,9 +3659,14 @@ claim without evidence. Keep classifications honest and the authority razor-thin
   order, focus and atomic rejections plus scrolling before/after width
   preservation; the real three-client SHM test proves horizontal and vertical
   split drops and the existing two-window pointer tests remain exact. (D257)
-- [ ] **Workspace count.** Pikes reports 10 where pinned Hyprland reports 2 in
+- [x] **Workspace count.** Pikes reports 10 where pinned Hyprland reports 2 in
   the stock session; reconcile with pinned Hyprland semantics and add a
   comparison row.
+  **D261 live differential proof:** fresh rebuilt reference/candidate QEMU
+  comparison run reported `workspace_count_before=1` and
+  `workspace_count_after=2` MATCH in both (`rows=19 match=16 diff=3
+  unknown=0`, `comparison_complete=yes`); status shortcut capacity remains 10,
+  while `j/workspaces` active+occupied matches Hyprland.
   **D260:** `deploy/comparison/scripts/workload.sh` now records
   `workspace_count_before`/`workspace_count_after` from `j/workspaces`
   (active+occupied), plus differential rows for `client_count`,
@@ -3669,8 +3674,19 @@ claim without evidence. Keep classifications honest and the authority razor-thin
   `binds_count`, `floating_800x600_size`, `env_before_reload`/`env_after_reload`
   and an honest single-observation `workspace_switch_dispatch_ms` timing line;
   `compare-evidence.sh` compares them (synthetic harness self-test 19 rows
-  PASS). Live comparison deployment was not re-run after these rows were added,
-  so their observed values are NOT YET captured.
+  PASS). **D261 live run:** rebuilt all comparison images and ran
+  `docker compose -f deploy/comparison/compose.yaml up` against the latest
+  candidate binaries; report `rows=19 match=16 diff=3 unknown=0`,
+  `comparison_complete=yes`, `result=RAN` both. Matches include
+  `workspace_count_before=1`, `workspace_count_after=2`, `client_count=1`,
+  `layer_namespaces`, `floating_800x600_size=800x600`, `env_before_reload=one`,
+  `env_after_reload=one`. Honest DIFF rows: `protocol_count` 71 vs 18,
+  `protocol_interfaces_sha256` mismatch, `binds_count` 252 vs 0. Single
+  workspace-switch timing observation recorded (reference ~1189 ms, candidate
+  ~166 ms under TCG; explicitly not a performance certification). The run
+  exposed and fixed the env overlay bound: pinned stock config accepts ~131
+  `hl.env` entries, so the former 64-entry/4 KiB bound rejected runtime eval
+  updates; D261 raised the bounded overlay to 192 entries/16 KiB consistently.
   **D257 partial status:** `ed60f84` changed `lab/compat_court.sh` to measure
   Pikes' active+occupied workspace count like `hyprctl -j workspaces`
   (`workspace_capacity` records the status shortcut capacity 10 separately);
@@ -4144,6 +4160,10 @@ claim without evidence. Keep classifications honest and the authority razor-thin
   photon).
 - [ ] **Direct DRM/KMS/physical presentation validation** remains outstanding
   and must not be claimed from the software/nested lab.
+- [ ] **`hyprctl` version query (D261 observation):** the comparison workload
+  records `compositor_query_ready=no` for the candidate because the adapter
+  does not serve `j/version`/`version`; establish whether any pinned Omarchy
+  consumer requires it and add a truthful bounded query if so.
 - [ ] **Event-socket and runtime-file companion contracts (D259 research):**
   stock `omarchy-hyprland-monitor-watch` subscribes to `monitoradded*`/
   `monitorremoved*` events which Pikes does not emit yet; establish truthful
