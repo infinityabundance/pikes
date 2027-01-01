@@ -668,7 +668,7 @@ impl SessionState {
                 // mutates authority focus state, so it follows the shared
                 // wm-disabled/locked guard rather than bypassing input routing.
                 self.wm_control_ready()?;
-                if self.synthetic_pointer_move(x, y).is_err() {
+                if self.compositor_pointer_warp(x, y).is_err() {
                     return Err("err pointer out of range\n".into());
                 }
                 format!("ok wm-pointer-warp {x} {y}\n")

@@ -214,6 +214,7 @@ impl DiagnoseBuilder {
         true
     }
 
+    #[inline(never)]
     pub fn numeric(&mut self, name: &str, value: u64) {
         if !self.prepare(name, Numeric) {
             return;

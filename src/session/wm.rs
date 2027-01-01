@@ -367,17 +367,7 @@ impl SessionState {
                     self.wm_tx_accepted = self.wm_tx_accepted.saturating_add(1);
                 }
                 if let Some(commit) = target.commit {
-                    if !commit.callbacks.is_empty() {
-                        if let Some(seq) = effects.iter().find_map(|effect| match effect {
-                            Effect::Committed { seq } => Some(*seq),
-                            _ => None,
-                        }) {
-                            self.callbacks
-                                .insert(seq, (commit.connection, commit.callbacks));
-                        } else {
-                            self.complete_callbacks_now(commit.callbacks);
-                        }
-                    }
+                    self.track_commit_callbacks(&effects, commit.connection, commit.callbacks);
                 }
                 // Every accepted WM/layer/scene target is an authoritative
                 // state transition, even when only WM focus/workspace or layer
@@ -1612,18 +1602,9 @@ impl SessionState {
                 if !visible {
                     self.hidden_commits = self.hidden_commits.saturating_add(1);
                 }
-                if let Some(seq) = effects.iter().find_map(|e| match e {
-                    Effect::Committed { seq } => Some(*seq),
-                    _ => None,
-                }) {
-                    if !callbacks.is_empty() {
-                        self.callbacks.insert(seq, (connection, callbacks));
-                    }
-                } else {
-                    // Hidden-workspace commits retain their snapshot but are not
-                    // presented; permit client progress without blocking.
-                    self.complete_callbacks_now(callbacks);
-                }
+                // Hidden-workspace commits retain their snapshot but are not
+                // presented; permit client progress without blocking.
+                self.track_commit_callbacks(&effects, connection, callbacks);
                 if self.core.scene_generation != before_generation
                     || self.core.scene_coalesced > before_coalesced
                 {

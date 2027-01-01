@@ -21839,3 +21839,88 @@ Omarchy edit, no diagnose schema change (`field_count=76`), no minification.
   vs D277), deployment stripped 6,533,624/6,650,000 B. `ipc_consumer_audit.sh`
   and `requirements-v3.tsv` unchanged; no differential/oracle or live
   `wayland-info` re-measurement, no Verified parity claim.
+
+## D279 — Measured authority consolidation and bounded `zwp_relative_pointer_manager_v1` global
+
+- **Decision.** First run a measured behaviour-preserving authority
+  consolidation, then implement the bounded
+  `zwp_relative_pointer_manager_v1` (v1, unstable relative-pointer) authority
+  global with real relative-motion events:
+  - Consolidation (authority 52,309 → 52,059 SLOC, 250 SLOC freed before the
+    feature): shared `track_commit_callbacks` helper replaces three duplicated
+    commit-callback attach/complete blocks in `session/mod.rs` (and reuses the
+    pattern from `surface.rs`/`wm.rs`); `output_establish_failed` centralizes
+    the eight output-establishment failure paths with their exact stage/cleanup
+    order; `agent_input.rs` rejection/restore rejection closures remove
+    repeated multi-line rejection argument blocks; `unit_global_dispatch!` and
+    `connection_global_dispatch!` macros replace identical
+    `GlobalDispatch` bind bodies across `wayland.rs`, `selection.rs`,
+    `shortcuts_inhibit.rs` and `relative_pointer.rs`; `finish_pointer_frame`
+    centralizes the version-gated `wl_pointer.frame()` call sites. No
+    behaviour, literal, validation order, event order, journal format or
+    ceiling changed; existing tests unmodified and passing. During binary
+    budget verification (after feature wiring) a non-inlined
+    `write_field_value(&dyn Display)` status formatter (identical
+    `name=value\n` output) and `#[inline(never)]` on `DiagnoseBuilder::numeric`
+    reduced the stripped authority binary from 4,710,760 to 4,687,888 B
+    without changing diagnostics content or behaviour.
+  - `SessionState` owns `relative_pointer: RelativePointerState` (`Default`);
+    new `src/session/relative_pointer.rs` registers
+    `zwp_relative_pointer_manager_v1` v1 via `create_global(&dh)` in both
+    display-construction sites and the unit-test session constructor, and
+    implements manual `GlobalDispatch`/`Dispatch` for the manager and
+    `zwp_relative_pointer_v1`. No crate, Cargo manifest, `Cargo.lock`,
+    adapter, renderer or IPC change (`wayland-protocols` 0.32.8 server+unstable
+    already provides the interfaces).
+  - Semantics: `get_relative_pointer(id, pointer)` requires a live `wl_pointer`
+    owned by the requesting connection and tracked in the authority pointer
+    records; stale/foreign/untracked pointers leave the new object inert with
+    no protocol error (the protocol defines none). Bounds: 32 relative
+    pointers session-wide / 8 per connection; overflow leaves the new object
+    inert while `destroy` works. Manager destroy is a valid no-op; existing
+    relative pointers remain valid. Relative `destroy`, resource destruction
+    and client disconnect remove the record. `relative_motion` is emitted only
+    when pointer focus exists, with exact integer output-space deltas
+    `(x' - x, y' - y)` from the authority pointer position before/after a
+    genuine move (`dx_unaccel = dx`, `dy_unaccel = dy`; no acceleration or
+    normalization exists, and pointer coordinates are not clamped, so the
+    delta is unclipped), and monotonic session-start microsecond timestamps
+    split into `utime_hi`/`utime_lo`. Events go only to relative pointers on
+    the post-move pointer-focus connection whose associated `wl_pointer` is
+    alive; a focus transfer delivers only to the post-move focused client; no
+    event is sent with no pointer focus; target-bound agent pointer moves emit
+    only when the target equals the post-move focus connection. Compositor
+    pointer warps (`omarchy-pointer-warp` / `hl.dsp.cursor.move`) use the new
+    non-emitting `compositor_pointer_warp` path and emit no relative motion
+    while keeping identical absolute `wl_pointer` behaviour. Truthful status
+    counter `relative_pointers=<n>` added. State is authority-owned and survives
+    worker replacement.
+- **Alternatives.** Implementing relative motion in the adapter or renderer
+  (rejected: it is authority pointer-input protocol state); emitting relative
+  motion for compositor warps (rejected: protocol semantics tie relative
+  motion to pointer motion, not compositor cursor warps); adding pointer
+  constraints, acceleration, raw deltas or a pointer-lock grab (rejected:
+  separate protocol/feature not implemented here and not silently faked);
+  revising ceilings (rejected: final authority 52,274/52,400 and stripped
+  authority 4,687,888/4,700,000 B fit existing headroom after measured
+  consolidation and non-behavioural binary-size control).
+- **Acceptance.** New `tests/relative_pointer.rs` (6 real `wayland-client`
+  tests): registry advertises v1 exactly and binds, manager destroy keeps the
+  relative pointer valid; exact accumulated integer deltas with equal
+  unaccelerated deltas and advancing nonzero monotonic microsecond timestamps;
+  only the focused client's relative pointer receives events, focus transfer
+  delivers to the post-move client, empty-output motion emits nothing and
+  re-entry resumes; relative-pointer destroy, client disconnect cleanup and
+  authority reuse; releasing the associated `wl_pointer` leaves the relative
+  pointer inert with no protocol error; compositor warp emits no relative
+  motion while later genuine motion does. Fresh orchestrator verification:
+  `./lab/run fmt` PASS (`fmt-1798821990`); focused suites (relative_pointer,
+  input, wm, keyboard_shortcuts_inhibit, session_lock, architecture_budget)
+  PASS (`shell-1798821998`); full `./lab/run test` PASS 1,080 passed / 0 failed
+  / 61 ignored (`test-1798822007`); budget PASS (`budget-1798822078`): authority
+  52,274/52,400 (126 headroom), max module 5,386/6,000, `session/mod.rs` raw
+  6,784/7,130, adapter Rust 13,449/13,450 unchanged, renderer 2,397/2,400,
+  deployment 72,625/72,800, authority stripped 4,687,888/4,700,000 B,
+  deployment stripped 6,546,104/6,650,000 B. `ipc_consumer_audit.sh` and
+  `requirements-v3.tsv` unchanged; no differential/oracle or live
+  `wayland-info` re-measurement, no Verified parity claim.

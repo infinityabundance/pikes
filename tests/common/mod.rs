@@ -38,6 +38,11 @@ use wayland_protocols::wp::keyboard_shortcuts_inhibit::zv1::client::{
 };
 use wayland_protocols::wp::keyboard_shortcuts_inhibit::zv1::client::zwp_keyboard_shortcuts_inhibit_manager_v1::ZwpKeyboardShortcutsInhibitManagerV1;
 use wayland_protocols::wp::keyboard_shortcuts_inhibit::zv1::client::zwp_keyboard_shortcuts_inhibitor_v1::ZwpKeyboardShortcutsInhibitorV1;
+use wayland_protocols::wp::relative_pointer::zv1::client::{
+    zwp_relative_pointer_manager_v1, zwp_relative_pointer_v1,
+};
+use wayland_protocols::wp::relative_pointer::zv1::client::zwp_relative_pointer_manager_v1::ZwpRelativePointerManagerV1;
+use wayland_protocols::wp::relative_pointer::zv1::client::zwp_relative_pointer_v1::ZwpRelativePointerV1;
 use wayland_protocols::xdg::shell::client::{
     xdg_popup, xdg_positioner, xdg_surface, xdg_toplevel, xdg_wm_base,
 };
@@ -1918,6 +1923,22 @@ pub struct PointerAxisRecord {
     pub value: f64,
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub struct RelativeMotionRecord {
+    pub utime_hi: u32,
+    pub utime_lo: u32,
+    pub dx: f64,
+    pub dy: f64,
+    pub dx_unaccel: f64,
+    pub dy_unaccel: f64,
+}
+
+impl RelativeMotionRecord {
+    pub fn utime(&self) -> u64 {
+        (u64::from(self.utime_hi) << 32) | u64::from(self.utime_lo)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ToplevelConfigureRecord {
     pub width: i32,
@@ -1958,6 +1979,7 @@ struct ClientState {
     activation_tokens: Vec<String>,
     activation_syncs: u64,
     shortcuts_inhibitor_events: BTreeMap<u32, Vec<bool>>,
+    relative_motions: BTreeMap<u32, Vec<RelativeMotionRecord>>,
 }
 
 impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for ClientState {
@@ -2220,6 +2242,52 @@ impl Dispatch<ZwpKeyboardShortcutsInhibitorV1, ()> for ClientState {
             .entry(proxy.id().protocol_id())
             .or_default()
             .push(active);
+    }
+}
+
+impl Dispatch<ZwpRelativePointerManagerV1, ()> for ClientState {
+    fn event(
+        _state: &mut Self,
+        _proxy: &ZwpRelativePointerManagerV1,
+        _event: zwp_relative_pointer_manager_v1::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<ZwpRelativePointerV1, ()> for ClientState {
+    fn event(
+        state: &mut Self,
+        proxy: &ZwpRelativePointerV1,
+        event: zwp_relative_pointer_v1::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        if let zwp_relative_pointer_v1::Event::RelativeMotion {
+            utime_hi,
+            utime_lo,
+            dx,
+            dy,
+            dx_unaccel,
+            dy_unaccel,
+        } = event
+        {
+            state
+                .relative_motions
+                .entry(proxy.id().protocol_id())
+                .or_default()
+                .push(RelativeMotionRecord {
+                    utime_hi,
+                    utime_lo,
+                    dx,
+                    dy,
+                    dx_unaccel,
+                    dy_unaccel,
+                });
+        }
     }
 }
 
@@ -3109,6 +3177,9 @@ pub struct WmFixtureClient {
     shortcuts_managers: Vec<ZwpKeyboardShortcutsInhibitManagerV1>,
     shortcuts_inhibitors: BTreeMap<usize, ZwpKeyboardShortcutsInhibitorV1>,
     shortcuts_inhibitor_ids: BTreeMap<usize, u32>,
+    relative_managers: Vec<ZwpRelativePointerManagerV1>,
+    relative_pointers: BTreeMap<usize, ZwpRelativePointerV1>,
+    relative_pointer_ids: BTreeMap<usize, u32>,
 }
 
 impl WmFixtureClient {
@@ -3200,6 +3271,9 @@ impl WmFixtureClient {
             shortcuts_managers: Vec::new(),
             shortcuts_inhibitors: BTreeMap::new(),
             shortcuts_inhibitor_ids: BTreeMap::new(),
+            relative_managers: Vec::new(),
+            relative_pointers: BTreeMap::new(),
+            relative_pointer_ids: BTreeMap::new(),
         })
     }
 
@@ -3291,6 +3365,94 @@ impl WmFixtureClient {
             },
             timeout,
             &format!("shortcuts inhibitor {label} event count {count}"),
+        )
+    }
+
+    pub fn bind_relative_pointer_manager(&mut self) -> Result<usize, String> {
+        let manager: ZwpRelativePointerManagerV1 = self
+            .globals
+            .bind(&self.qh, 1..=1, ())
+            .map_err(|e| format!("bind relative pointer manager: {e:?}"))?;
+        self.relative_managers.push(manager);
+        self.conn.flush().map_err(|e| format!("flush: {e:?}"))?;
+        Ok(self.relative_managers.len() - 1)
+    }
+
+    pub fn get_relative_pointer(&mut self, manager: usize, label: usize) -> Result<(), String> {
+        let manager = self
+            .relative_managers
+            .get(manager)
+            .cloned()
+            .ok_or_else(|| format!("relative pointer manager {manager} missing"))?;
+        let pointer = self
+            .pointer
+            .clone()
+            .ok_or_else(|| "client has no pointer".to_string())?;
+        let relative = manager.get_relative_pointer(&pointer, &self.qh, ());
+        let id = relative.id().protocol_id();
+        self.relative_pointers.insert(label, relative);
+        self.relative_pointer_ids.insert(label, id);
+        self.state.relative_motions.remove(&id);
+        self.conn.flush().map_err(|e| format!("flush: {e:?}"))
+    }
+
+    pub fn destroy_relative_pointer(&mut self, label: usize) -> Result<(), String> {
+        let relative = self
+            .relative_pointers
+            .remove(&label)
+            .ok_or_else(|| format!("relative pointer {label} missing"))?;
+        relative.destroy();
+        self.conn.flush().map_err(|e| format!("flush: {e:?}"))
+    }
+
+    pub fn destroy_relative_pointer_manager(&mut self, manager: usize) -> Result<(), String> {
+        let manager = self
+            .relative_managers
+            .get(manager)
+            .cloned()
+            .ok_or_else(|| format!("relative pointer manager {manager} missing"))?;
+        manager.destroy();
+        self.conn.flush().map_err(|e| format!("flush: {e:?}"))
+    }
+
+    pub fn release_pointer(&mut self) -> Result<(), String> {
+        let pointer = self
+            .pointer
+            .take()
+            .ok_or_else(|| "client has no pointer".to_string())?;
+        pointer.release();
+        self.conn.flush().map_err(|e| format!("flush: {e:?}"))
+    }
+
+    pub fn relative_motions(&self, label: usize) -> Vec<RelativeMotionRecord> {
+        self.relative_pointer_ids
+            .get(&label)
+            .and_then(|id| self.state.relative_motions.get(id))
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    pub fn wait_relative_motion_count(
+        &mut self,
+        label: usize,
+        count: usize,
+        timeout: Duration,
+    ) -> Result<(), String> {
+        let id = *self
+            .relative_pointer_ids
+            .get(&label)
+            .ok_or_else(|| format!("relative pointer {label} id missing"))?;
+        pump_until(
+            &self.conn,
+            &mut self.event_queue,
+            &mut self.state,
+            |s| {
+                s.relative_motions
+                    .get(&id)
+                    .is_some_and(|events| events.len() >= count)
+            },
+            timeout,
+            &format!("relative motion count {count}"),
         )
     }
 

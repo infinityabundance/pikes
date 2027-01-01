@@ -3945,6 +3945,51 @@ claim without evidence. Keep classifications honest and the authority razor-thin
   `ext_foreign_toplevel_image_capture_source_manager_v1`,
   `ext_output_image_capture_source_manager_v1`,
   `hyprland_toplevel_export_manager_v1` and
+  `wp_single_pixel_buffer_manager_v1` rows. **D279
+  `zwp_relative_pointer_manager_v1` (v1):** the authority now advertises the
+  relative-pointer manager at v1 and owns its state in
+  `src/session/relative_pointer.rs`. `get_relative_pointer` accepts only a live
+  `wl_pointer` owned by the requesting connection and tracked in authority
+  pointer records (stale/foreign pointers leave the object inert with no
+  protocol error); bounds are 32 session-wide / 8 per connection (overflow
+  inert, `destroy` works); manager destroy is a no-op while existing relative
+  pointers stay valid; relative destroy, resource destruction and client
+  disconnect clean up. `relative_motion` is sent only while pointer focus
+  exists, with exact integer output-space deltas (`dx_unaccel = dx`,
+  `dy_unaccel = dy`, no acceleration/normalization, unclipped), monotonic
+  session-start microsecond timestamps split `utime_hi`/`utime_lo`, to alive
+  relative pointers on the post-move pointer-focus connection with live
+  associated pointers; focus transfers deliver only to the post-move client;
+  target-bound agent moves emit only when the target equals post-move focus.
+  Compositor warps (`omarchy-pointer-warp` / `hl.dsp.cursor.move`) use a new
+  non-emitting `compositor_pointer_warp` path and emit no relative motion while
+  absolute pointer events are unchanged. Status exposes `relative_pointers`.
+  Measured authority consolidation freed 250 SLOC before the feature
+  (52,309 -> 52,059) through shared commit-callback tracking, output-
+  establishment failure handling, agent rejection closures, global-dispatch
+  bind macros and a pointer-frame helper; a non-inlined status field formatter
+  and `DiagnoseBuilder::numeric` kept the stripped binary at 4,687,888 B without
+  changing diagnostics output. Tests: `tests/relative_pointer.rs` (6 real
+  `wayland-client` tests: v1 advertisement/bind/manager-destroy persistence;
+  exact accumulated deltas and advancing microsecond timestamps; focus-only
+  delivery, transfer, empty-output silence and re-entry; destroy/disconnect
+  cleanup and reuse; released-pointer inertness; warp emits no relative
+  motion). Fresh orchestrator verification: fmt PASS (`fmt-1798821990`),
+  focused `shell-1798821998` PASS, full `./lab/run test` 1,080/0/61
+  (`test-1798822007`), budget PASS (`budget-1798822078`): authority
+  52,274/52,400 (126 headroom), adapter Rust 13,449/13,450 unchanged,
+  deployment 72,625/72,800, authority stripped 4,687,888/4,700,000 B. No
+  pointer constraints/acceleration/raw deltas are implemented or claimed; no
+  differential/compat-court, live `wayland-info` re-measurement or Verified
+  parity is claimed; historical 18/71 counts remain pre-D276..D279 and
+  `requirements-v3.tsv` was not edited. Remaining missing required app-interop
+  protocols are the D276 historical list minus `xdg_activation_v1`,
+  `ext_foreign_toplevel_list_v1`,
+  `zwp_keyboard_shortcuts_inhibit_manager_v1` and
+  `zwp_relative_pointer_manager_v1`, plus the manifest's
+  `ext_foreign_toplevel_image_capture_source_manager_v1`,
+  `ext_output_image_capture_source_manager_v1`,
+  `hyprland_toplevel_export_manager_v1` and
   `wp_single_pixel_buffer_manager_v1` rows.
 - [ ] **Full-resolution real applications and capture.** Prove at 1440p, 4K and
   5K with real full-screen GTK, Qt, Chromium, wallpaper layer surfaces and
@@ -4348,7 +4393,12 @@ claim without evidence. Keep classifications honest and the authority razor-thin
   with bounded authority shortcut-suppression semantics, so the current
   missing list is also minus `zwp_keyboard_shortcuts_inhibit_manager_v1`; the
   18/71 counts remain the historical pre-D276/D277/D278 measurement (no new
-  oracle `wayland-info` run). Still
+  oracle `wayland-info` run). **D279 note:**
+  `zwp_relative_pointer_manager_v1` is now advertised at v1 with bounded
+  authority relative-motion semantics, so the current missing list is also
+  minus `zwp_relative_pointer_manager_v1`; the 18/71 counts remain the
+  historical pre-D276..D279 measurement (no new oracle `wayland-info` run).
+  Still
   open: comparison/harness image builds and live comparison run, the named
   workflow rows, protocol closure, and differential parity claims (none
   claimed).

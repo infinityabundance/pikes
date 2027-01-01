@@ -20383,3 +20383,72 @@ no host devices, no Python). Artifacts are fresh under `lab/artifacts/`.
   `ext_output_image_capture_source_manager_v1`,
   `hyprland_toplevel_export_manager_v1` and
   `wp_single_pixel_buffer_manager_v1` rows.
+
+## D279 — Bounded `zwp_relative_pointer_manager_v1` (v1) authority global
+
+- **Commands (all inside the bounded Docker lab).** Fresh orchestrator
+  verification after the subagent's implementation:
+  - `./lab/run fmt` → PASS (`fmt-1798821990`).
+  - `./lab/run shell -- sh -c 'cd /pikes && cargo test --locked --offline
+    --features lab-hooks -j 2 --test relative_pointer --test input --test wm
+    --test keyboard_shortcuts_inhibit --test session_lock --test
+    architecture_budget -- --test-threads=2'` → exit 0 (`shell-1798821998`;
+    relative_pointer 6/0, input 12/0, wm 31/0, keyboard_shortcuts_inhibit 6/0,
+    architecture_budget 6/0, session_lock 22/0/1 ignored, plus shared perf
+    tests).
+  - `./lab/run test` → PASS, 75 suites, **1,080 passed / 0 failed / 61
+    ignored** (`test-1798822007`, 68 s, peak 541,470,720 B, oom_kill 0).
+  - `./lab/run budget` → PASS (`budget-1798822078`): authority
+    **52,274/52,400** SLOC (126 headroom; max module 5,386/6,000;
+    `session/mod.rs` raw 6,784/7,130), adapter Rust **13,449/13,450**, Lua
+    shim 2,201/2,250, renderer 2,397/2,400, nested presenter 1,339/1,365,
+    client presentation 3,166/3,300, deployment **72,625/72,800**, authority
+    stripped **4,687,888/4,700,000 B** (12,112 B headroom), deployment
+    stripped 6,546,104/6,650,000 B, `budget_verdict=PASS`; the pre-existing
+    informational `bench: split_cpu_budget_5pct=FAIL` line is unchanged and
+    perf court `budget=PASS`.
+  - Subagent artifacts before independent re-run: focused
+    `shell-1798821930` (12 suites, 264 passed / 0 failed / 1 ignored),
+    `test-1798821721` (1,080/0/61), `budget-1798821856` PASS, fmt
+    `fmt-1798821713` PASS.
+- **Behavior-preservation evidence.** Consolidation replaced only structurally
+  equivalent patterns documented in D279: shared commit-callback attach /
+  immediate-complete helper (empty callback lists remain a no-op and were
+  never observably stored before), output-establishment failure helper with
+  identical cleanup/removal and journal stage order, agent rejection-argument
+  closures, global-dispatch bind macros with identical `data_init` payloads,
+  and a version-gated pointer-frame helper. Status formatting and diagnostics
+  output are byte-identical for the same values (`write_field_value` emits
+  `name=value\n`; `DiagnoseBuilder::numeric` keeps the same logic, only
+  non-inlined).
+- **Protocol semantics/bounds.** Global v1 in both constructors; live
+  same-connection `wl_pointer` association only (inert otherwise, no
+  protocol error); 32 session-wide / 8 per connection bounds; manager destroy
+  no-op; relative destroy/destroyed/client disconnect cleanup; exact unclipped
+  integer deltas, equal unaccelerated deltas, monotonic session-start
+  microsecond timestamps split `utime_hi`/`utime_lo`; delivered only to alive
+  relative pointers on the post-move pointer-focus connection with a live
+  associated pointer; target-bound agent motion only to the matching post-move
+  focus; compositor warps emit no relative motion; `relative_pointers=<n>`
+  status counter; state authority-owned and worker-replacement safe.
+- **Non-claims.** No pointer constraints/lock/confine, acceleration, raw
+  device deltas, clipping tricks or follow-up cursor work; no
+  differential/oracle/compat-court run, real shell/browser consumer run or
+  live `wayland-info` re-measurement; historical 18/71 counts remain
+  pre-D276/D277/D278/D279 and `lab/compat-requirements/requirements-v3.tsv`
+  was not edited. No Verified parity is claimed. Associating a foreign or
+  already-destroyed `wl_pointer` cannot be constructed cleanly with a real
+  `wayland-client`; the tested equivalent is releasing the associated pointer
+  (relative pointer becomes inert, records stay bounded until destroy/
+  disconnect and never receive events). Full clippy still reports the
+  pre-existing unrelated `unusual_byte_groupings` errors in
+  `src/session/adapter_ipc.rs` test literals; lib clippy reported clean by the
+  subagent (not re-run by orchestrator). Remaining missing required
+  app-interop protocols are the D276 historical list minus `xdg_activation_v1`,
+  `ext_foreign_toplevel_list_v1`,
+  `zwp_keyboard_shortcuts_inhibit_manager_v1` and
+  `zwp_relative_pointer_manager_v1`, plus the manifest's
+  `ext_foreign_toplevel_image_capture_source_manager_v1`,
+  `ext_output_image_capture_source_manager_v1`,
+  `hyprland_toplevel_export_manager_v1` and
+  `wp_single_pixel_buffer_manager_v1` rows.

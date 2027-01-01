@@ -626,6 +626,12 @@ impl SessionState {
             .collect()
     }
 
+    fn finish_pointer_frame(pointer: &wl_pointer::WlPointer) {
+        if pointer.version() >= 5 {
+            pointer.frame();
+        }
+    }
+
     fn pointer_targets(
         &self,
         connection: ConnectionId,
@@ -776,9 +782,7 @@ impl SessionState {
         if let Some(record) = self.pointers.iter_mut().find(|record| record.id == id) {
             record.enter_serial = serial;
         }
-        if pointer.version() >= 5 {
-            pointer.frame();
-        }
+        Self::finish_pointer_frame(pointer);
     }
 
     /// Emit protocol leave/enter/motion events for a pure input-state delta.
@@ -849,9 +853,7 @@ impl SessionState {
             }
             if sent_leave {
                 for (_, _, pointer) in &targets {
-                    if pointer.version() >= 5 {
-                        pointer.frame();
-                    }
+                    Self::finish_pointer_frame(pointer);
                 }
             }
             for (id, _, _) in &targets {
@@ -873,9 +875,7 @@ impl SessionState {
                         {
                             record.enter_serial = serial;
                         }
-                        if pointer.version() >= 5 {
-                            pointer.frame();
-                        }
+                        Self::finish_pointer_frame(pointer);
                         if target.is_none_or(|conn| conn == new.connection) {
                             count = count.saturating_add(1);
                         }
@@ -891,9 +891,7 @@ impl SessionState {
                     if let Some((x, y)) = self.input.pointer_local(focus) {
                         for (_, _, pointer) in &targets {
                             pointer.motion(time, f64::from(x), f64::from(y));
-                            if pointer.version() >= 5 {
-                                pointer.frame();
-                            }
+                            Self::finish_pointer_frame(pointer);
                             if target.is_none_or(|conn| conn == focus.connection) {
                                 count = count.saturating_add(1);
                             }
@@ -1141,17 +1139,22 @@ impl SessionState {
         x: i32,
         y: i32,
         target: Option<ConnectionId>,
+        relative: bool,
     ) -> Result<u64, String> {
         let before = self.input.pointer_position();
         let delta = self
             .input
             .move_pointer(x, y)
             .map_err(|err| err.to_string())?;
-        if self.input.pointer_position() != before {
+        let after = self.input.pointer_position();
+        if after != before {
             self.bump_state_generation();
         }
         let mut count = self.apply_input_delta_for(delta, target);
         count = count.saturating_add(self.sync_hierarchy_pointer_input_for(target));
+        if relative && after != before {
+            self.emit_relative_motion(after.0 - before.0, after.1 - before.1, target);
+        }
         if target.is_none() {
             self.pointer_interaction_motion(x, y);
             self.follow_pointer_focus();
@@ -1217,7 +1220,14 @@ impl SessionState {
     }
 
     pub(super) fn synthetic_pointer_move(&mut self, x: i32, y: i32) -> Result<(), String> {
-        self.pointer_move_internal(x, y, None).map(|_| ())
+        self.pointer_move_internal(x, y, None, true).map(|_| ())
+    }
+
+    /// Compositor-initiated cursor warp. Unlike physical/synthetic pointer
+    /// motion it is not relative pointer motion, so it never emits
+    /// `zwp_relative_pointer_v1.relative_motion`.
+    pub(super) fn compositor_pointer_warp(&mut self, x: i32, y: i32) -> Result<(), String> {
+        self.pointer_move_internal(x, y, None, false).map(|_| ())
     }
 
     /// Target-bound pointer move for the authorized input primitive. Returns
@@ -1228,7 +1238,7 @@ impl SessionState {
         y: i32,
         connection: ConnectionId,
     ) -> Result<u64, String> {
-        self.pointer_move_internal(x, y, Some(connection))
+        self.pointer_move_internal(x, y, Some(connection), true)
     }
 
     fn pointer_button_internal(
@@ -1324,9 +1334,7 @@ impl SessionState {
                         wl_pointer::ButtonState::Released
                     };
                     pointer.button(serial, time, button, state);
-                    if pointer.version() >= 5 {
-                        pointer.frame();
-                    }
+                    Self::finish_pointer_frame(&pointer);
                     if target.is_none_or(|conn| conn == focus.connection) {
                         count = count.saturating_add(1);
                     }
@@ -1401,9 +1409,7 @@ impl SessionState {
                 wl_pointer::Axis::VerticalScroll
             };
             pointer.axis(time, wl_axis, value);
-            if pointer.version() >= 5 {
-                pointer.frame();
-            }
+            Self::finish_pointer_frame(&pointer);
             if target.is_none_or(|conn| conn == focus.connection) {
                 count = count.saturating_add(1);
             }
@@ -1813,18 +1819,7 @@ pub struct ToplevelDecorationData {
     pub wl_surface: Option<wl_surface::WlSurface>,
 }
 
-impl GlobalDispatch<XdgWmBase, (), SessionState> for SessionState {
-    fn bind(
-        _state: &mut SessionState,
-        _dh: &DisplayHandle,
-        _client: &Client,
-        resource: New<XdgWmBase>,
-        _global_data: &(),
-        data_init: &mut DataInit<'_, SessionState>,
-    ) {
-        data_init.init(resource, XdgWmBaseData);
-    }
-}
+unit_global_dispatch!(XdgWmBase, XdgWmBaseData);
 
 impl Dispatch<XdgWmBase, XdgWmBaseData, SessionState> for SessionState {
     fn request(
@@ -2342,18 +2337,7 @@ impl Dispatch<XdgPopup, XdgPopupData, SessionState> for SessionState {
     }
 }
 
-impl GlobalDispatch<ZxdgDecorationManagerV1, (), SessionState> for SessionState {
-    fn bind(
-        _state: &mut SessionState,
-        _dh: &DisplayHandle,
-        _client: &Client,
-        resource: New<ZxdgDecorationManagerV1>,
-        _global_data: &(),
-        data_init: &mut DataInit<'_, SessionState>,
-    ) {
-        data_init.init(resource, DecorationManagerData);
-    }
-}
+unit_global_dispatch!(ZxdgDecorationManagerV1, DecorationManagerData);
 
 impl SessionState {
     fn send_decoration_mode(&mut self, surface_id: &ObjectId, mode: u32) {
@@ -2534,18 +2518,7 @@ pub struct LayerSurfaceData {
     pub shell: ZwlrLayerShellV1,
 }
 
-impl GlobalDispatch<ZwlrLayerShellV1, (), SessionState> for SessionState {
-    fn bind(
-        _state: &mut SessionState,
-        _dh: &DisplayHandle,
-        _client: &Client,
-        resource: New<ZwlrLayerShellV1>,
-        _global_data: &(),
-        data_init: &mut DataInit<'_, SessionState>,
-    ) {
-        data_init.init(resource, LayerShellData);
-    }
-}
+unit_global_dispatch!(ZwlrLayerShellV1, LayerShellData);
 
 fn surface_role_available(surface: &wl_surface::WlSurface, role: &'static str) -> bool {
     get_role(surface).is_none() && give_role(surface, role).is_ok()
@@ -2990,18 +2963,7 @@ pub(super) fn create_session_lock_global(dh: &DisplayHandle) {
     let _ = dh.create_global::<SessionState, ExtSessionLockManagerV1, ()>(1, ());
 }
 
-impl GlobalDispatch<ExtSessionLockManagerV1, (), SessionState> for SessionState {
-    fn bind(
-        _state: &mut SessionState,
-        _dh: &DisplayHandle,
-        _client: &Client,
-        resource: New<ExtSessionLockManagerV1>,
-        _global_data: &(),
-        data_init: &mut DataInit<'_, SessionState>,
-    ) {
-        data_init.init(resource, SessionLockManagerData);
-    }
-}
+unit_global_dispatch!(ExtSessionLockManagerV1, SessionLockManagerData);
 
 impl Dispatch<ExtSessionLockManagerV1, SessionLockManagerData, SessionState> for SessionState {
     fn request(

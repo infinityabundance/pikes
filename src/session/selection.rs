@@ -1159,25 +1159,10 @@ impl SessionState {
     }
 }
 
-impl GlobalDispatch<wl_data_device_manager::WlDataDeviceManager, (), SessionState>
-    for SessionState
-{
-    fn bind(
-        _state: &mut SessionState,
-        _dh: &DisplayHandle,
-        client: &Client,
-        resource: New<wl_data_device_manager::WlDataDeviceManager>,
-        _global_data: &(),
-        data_init: &mut DataInit<'_, SessionState>,
-    ) {
-        data_init.init(
-            resource,
-            DataDeviceManagerData {
-                connection: client_connection(client),
-            },
-        );
-    }
-}
+connection_global_dispatch!(
+    wl_data_device_manager::WlDataDeviceManager,
+    DataDeviceManagerData
+);
 
 impl Dispatch<wl_data_device_manager::WlDataDeviceManager, DataDeviceManagerData, SessionState>
     for SessionState
@@ -1338,23 +1323,7 @@ impl Dispatch<wl_data_offer::WlDataOffer, OfferData, SessionState> for SessionSt
     }
 }
 
-impl GlobalDispatch<ZwpPrimarySelectionDeviceManagerV1, (), SessionState> for SessionState {
-    fn bind(
-        _state: &mut SessionState,
-        _dh: &DisplayHandle,
-        client: &Client,
-        resource: New<ZwpPrimarySelectionDeviceManagerV1>,
-        _global_data: &(),
-        data_init: &mut DataInit<'_, SessionState>,
-    ) {
-        data_init.init(
-            resource,
-            PrimaryManagerData {
-                connection: client_connection(client),
-            },
-        );
-    }
-}
+connection_global_dispatch!(ZwpPrimarySelectionDeviceManagerV1, PrimaryManagerData);
 
 impl Dispatch<ZwpPrimarySelectionDeviceManagerV1, PrimaryManagerData, SessionState>
     for SessionState

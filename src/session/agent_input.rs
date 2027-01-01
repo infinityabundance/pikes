@@ -237,71 +237,47 @@ impl SessionState {
         peer: Option<ControlPeer>,
     ) -> String {
         let action = &action;
-        if !peer.is_some_and(|peer| peer.input) {
-            return self.input_reject(
-                ControlErrorCode::Unauthorized,
+        let reject = |state: &mut Self, code: ControlErrorCode| {
+            state.input_reject(code, action, window_id, expected_layout_generation)
+        };
+        let reject_restore = |state: &mut Self,
+                              previous: (i32, i32),
+                              connection: ConnectionId,
+                              code: ControlErrorCode| {
+            state.input_reject_restore_pointer(
+                previous,
+                connection,
+                code,
                 action,
                 window_id,
                 expected_layout_generation,
-            );
+            )
+        };
+        if !peer.is_some_and(|peer| peer.input) {
+            return reject(self, ControlErrorCode::Unauthorized);
         }
         if expected_session_id != self.authority_session_id {
-            return self.input_reject(
-                ControlErrorCode::StaleSession,
-                action,
-                window_id,
-                expected_layout_generation,
-            );
+            return reject(self, ControlErrorCode::StaleSession);
         }
         if self.core.lock_active() || self.lock_phase != SessionLockPhase::Unlocked {
-            return self.input_reject(
-                ControlErrorCode::Locked,
-                action,
-                window_id,
-                expected_layout_generation,
-            );
+            return reject(self, ControlErrorCode::Locked);
         }
         if let Some(expected) = expected_layout_generation {
             if expected != self.layout_generation {
-                return self.input_reject(
-                    ControlErrorCode::StaleLayoutGeneration,
-                    action,
-                    window_id,
-                    Some(expected),
-                );
+                return reject(self, ControlErrorCode::StaleLayoutGeneration);
             }
         }
         let Some(root) = self.resolve_window_id(window_id) else {
-            return self.input_reject(
-                ControlErrorCode::UnknownWindow,
-                action,
-                window_id,
-                expected_layout_generation,
-            );
+            return reject(self, ControlErrorCode::UnknownWindow);
         };
         if !self.hierarchy.is_toplevel(root) {
-            return self.input_reject(
-                ControlErrorCode::InvalidTarget,
-                action,
-                window_id,
-                expected_layout_generation,
-            );
+            return reject(self, ControlErrorCode::InvalidTarget);
         }
         if !self.core.scene.contains_key(&root) {
-            return self.input_reject(
-                ControlErrorCode::WindowGone,
-                action,
-                window_id,
-                expected_layout_generation,
-            );
+            return reject(self, ControlErrorCode::WindowGone);
         }
         let Some(hierarchy) = self.capture_hierarchy_layers(root) else {
-            return self.input_reject(
-                ControlErrorCode::WindowGone,
-                action,
-                window_id,
-                expected_layout_generation,
-            );
+            return reject(self, ControlErrorCode::WindowGone);
         };
         let content_generation = capture_content_generation(&hierarchy.layers);
         let geometry_generation = self.layout_generation;
@@ -326,31 +302,14 @@ impl SessionState {
         match action {
             InputAction::Text(input) => {
                 if self.focused_window() != Some(root) {
-                    return self.input_reject(
-                        ControlErrorCode::NotFocused,
-                        action,
-                        window_id,
-                        expected_layout_generation,
-                    );
+                    return reject(self, ControlErrorCode::NotFocused);
                 }
                 if !self.connection_has_keyboard(root.connection) {
-                    return self.input_reject(
-                        ControlErrorCode::NoTarget,
-                        action,
-                        window_id,
-                        expected_layout_generation,
-                    );
+                    return reject(self, ControlErrorCode::NoTarget);
                 }
                 let plan = match super::keymap::text_keymap_plan(input.keys(), input.sequence()) {
                     Ok(plan) => plan,
-                    Err(_) => {
-                        return self.input_reject(
-                            ControlErrorCode::StateRejected,
-                            action,
-                            window_id,
-                            expected_layout_generation,
-                        )
-                    }
+                    Err(_) => return reject(self, ControlErrorCode::StateRejected),
                 };
                 match self.agent_text_inject(root, &plan) {
                     Ok(count) => {
@@ -358,63 +317,33 @@ impl SessionState {
                         let status = Self::input_status(count, false);
                         self.input_success_for_target(window_id, action, status, count, generations)
                     }
-                    Err(_) => self.input_reject(
-                        ControlErrorCode::StateRejected,
-                        action,
-                        window_id,
-                        expected_layout_generation,
-                    ),
+                    Err(_) => reject(self, ControlErrorCode::StateRejected),
                 }
             }
             InputAction::Key { keycode, modifiers } => {
                 let (keycode, modifiers) = (*keycode, *modifiers);
                 let Some(focus) = self.input.keyboard_focus() else {
-                    return self.input_reject(
-                        ControlErrorCode::NotFocused,
-                        action,
-                        window_id,
-                        expected_layout_generation,
-                    );
+                    return reject(self, ControlErrorCode::NotFocused);
                 };
                 if focus.connection != root.connection
                     || self.hierarchy.root_of(focus) != Some(root)
                 {
-                    return self.input_reject(
-                        ControlErrorCode::NotFocused,
-                        action,
-                        window_id,
-                        expected_layout_generation,
-                    );
+                    return reject(self, ControlErrorCode::NotFocused);
                 }
                 if !self.connection_has_keyboard(root.connection) {
-                    return self.input_reject(
-                        ControlErrorCode::NoTarget,
-                        action,
-                        window_id,
-                        expected_layout_generation,
-                    );
+                    return reject(self, ControlErrorCode::NoTarget);
                 }
                 if self.input.keys_down().contains(&keycode)
                     || self.input.keys_down().len() >= MAX_KEYS_DOWN
                 {
-                    return self.input_reject(
-                        ControlErrorCode::StateRejected,
-                        action,
-                        window_id,
-                        expected_layout_generation,
-                    );
+                    return reject(self, ControlErrorCode::StateRejected);
                 }
                 match self.agent_key_tap(focus, keycode, modifiers) {
                     Ok(count) => {
                         let status = Self::input_status(count, false);
                         self.input_success_for_target(window_id, action, status, count, generations)
                     }
-                    Err(_) => self.input_reject(
-                        ControlErrorCode::StateRejected,
-                        action,
-                        window_id,
-                        expected_layout_generation,
-                    ),
+                    Err(_) => reject(self, ControlErrorCode::StateRejected),
                 }
             }
             InputAction::PointerMove { x, y }
@@ -422,93 +351,51 @@ impl SessionState {
             | InputAction::PointerAxis { x, y, .. } => {
                 let (x, y) = (*x, *y);
                 let Some((placed_x, placed_y, _, _)) = self.placed_toplevel_rect(root) else {
-                    return self.input_reject(
-                        ControlErrorCode::WindowGone,
-                        action,
-                        window_id,
-                        expected_layout_generation,
-                    );
+                    return reject(self, ControlErrorCode::WindowGone);
                 };
                 if self.config.wm_enabled && !self.wm.is_visible(root) {
-                    return self.input_reject(
-                        ControlErrorCode::NoTarget,
-                        action,
-                        window_id,
-                        expected_layout_generation,
-                    );
+                    return reject(self, ControlErrorCode::NoTarget);
                 }
                 let min_x = i64::from(hierarchy.origin_x);
                 let min_y = i64::from(hierarchy.origin_y);
                 let Some(max_x) = min_x.checked_add(i64::from(hierarchy.width)) else {
-                    return self.input_reject(
-                        ControlErrorCode::InvalidTarget,
-                        action,
-                        window_id,
-                        expected_layout_generation,
-                    );
+                    return reject(self, ControlErrorCode::InvalidTarget);
                 };
                 let Some(max_y) = min_y.checked_add(i64::from(hierarchy.height)) else {
-                    return self.input_reject(
-                        ControlErrorCode::InvalidTarget,
-                        action,
-                        window_id,
-                        expected_layout_generation,
-                    );
+                    return reject(self, ControlErrorCode::InvalidTarget);
                 };
                 let x64 = i64::from(x);
                 let y64 = i64::from(y);
                 if x64 < min_x || x64 >= max_x || y64 < min_y || y64 >= max_y {
-                    return self.input_reject(
-                        ControlErrorCode::InvalidTarget,
-                        action,
-                        window_id,
-                        expected_layout_generation,
-                    );
+                    return reject(self, ControlErrorCode::InvalidTarget);
                 }
                 let (Some(dx), Some(dy)) = (
                     i64::from(placed_x).checked_add(x64),
                     i64::from(placed_y).checked_add(y64),
                 ) else {
-                    return self.input_reject(
-                        ControlErrorCode::InvalidTarget,
-                        action,
-                        window_id,
-                        expected_layout_generation,
-                    );
+                    return reject(self, ControlErrorCode::InvalidTarget);
                 };
                 let bound = i64::from(MAX_POINTER_COORD);
                 let (Ok(dx), Ok(dy)) = (i32::try_from(dx), i32::try_from(dy)) else {
-                    return self.input_reject(
-                        ControlErrorCode::InvalidTarget,
-                        action,
-                        window_id,
-                        expected_layout_generation,
-                    );
+                    return reject(self, ControlErrorCode::InvalidTarget);
                 };
                 if !(-bound..=bound).contains(&i64::from(dx))
                     || !(-bound..=bound).contains(&i64::from(dy))
                 {
-                    return self.input_reject(
-                        ControlErrorCode::InvalidTarget,
-                        action,
-                        window_id,
-                        expected_layout_generation,
-                    );
+                    return reject(self, ControlErrorCode::InvalidTarget);
                 }
                 if let Err(code) = self.agent_pointer_target_ok(root, dx, dy) {
-                    return self.input_reject(code, action, window_id, expected_layout_generation);
+                    return reject(self, code);
                 }
                 let previous = self.input.pointer_position();
                 let move_count = match self.agent_pointer_move(dx, dy, root.connection) {
                     Ok(count) => count,
                     Err(_) => {
-                        return self.input_reject_restore_pointer(
+                        return reject_restore(
+                            self,
                             previous,
                             root.connection,
                             ControlErrorCode::StateRejected,
-                            action,
-                            window_id,
-                            expected_layout_generation,
                         )
                     }
                 };
@@ -517,13 +404,11 @@ impl SessionState {
                         && self.hierarchy.root_of(focus) == Some(root)
                 });
                 if !focus_ok {
-                    return self.input_reject_restore_pointer(
+                    return reject_restore(
+                        self,
                         previous,
                         root.connection,
                         ControlErrorCode::NoTarget,
-                        action,
-                        window_id,
-                        expected_layout_generation,
                     );
                 }
                 match action {
@@ -543,13 +428,11 @@ impl SessionState {
                             match self.agent_pointer_button(button, true, root.connection) {
                                 Ok(value) => value,
                                 Err(_) => {
-                                    return self.input_reject_restore_pointer(
+                                    return reject_restore(
+                                        self,
                                         previous,
                                         root.connection,
                                         ControlErrorCode::StateRejected,
-                                        action,
-                                        window_id,
-                                        expected_layout_generation,
                                     );
                                 }
                             };
@@ -576,12 +459,7 @@ impl SessionState {
                                     release_result,
                                     InputResult::Applied | InputResult::NoFocus
                                 ) {
-                                    return self.input_reject(
-                                        ControlErrorCode::StateRejected,
-                                        action,
-                                        window_id,
-                                        expected_layout_generation,
-                                    );
+                                    return reject(self, ControlErrorCode::StateRejected);
                                 }
                                 let total = move_count
                                     .saturating_add(press_count)
@@ -595,13 +473,11 @@ impl SessionState {
                                     generations,
                                 )
                             }
-                            _ => self.input_reject_restore_pointer(
+                            _ => reject_restore(
+                                self,
                                 previous,
                                 root.connection,
                                 ControlErrorCode::StateRejected,
-                                action,
-                                window_id,
-                                expected_layout_generation,
                             ),
                         }
                     }
@@ -615,24 +491,20 @@ impl SessionState {
                             {
                                 Ok(value) => value,
                                 Err(_) => {
-                                    return self.input_reject_restore_pointer(
+                                    return reject_restore(
+                                        self,
                                         previous,
                                         root.connection,
                                         ControlErrorCode::StateRejected,
-                                        action,
-                                        window_id,
-                                        expected_layout_generation,
                                     );
                                 }
                             };
                         if !matches!(result, InputResult::Applied | InputResult::NoFocus) {
-                            return self.input_reject_restore_pointer(
+                            return reject_restore(
+                                self,
                                 previous,
                                 root.connection,
                                 ControlErrorCode::StateRejected,
-                                action,
-                                window_id,
-                                expected_layout_generation,
                             );
                         }
                         let total = move_count.saturating_add(axis_count);

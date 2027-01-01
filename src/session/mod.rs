@@ -1,6 +1,47 @@
 //! Session authority: owns Wayland connections, protocol state, committed
 //! scene snapshots, worker epochs and recovery. Never renders frames.
 
+/// Register a global whose manager object carries only a unit data marker.
+macro_rules! unit_global_dispatch {
+    ($interface:ty, $data:expr) => {
+        impl GlobalDispatch<$interface, (), SessionState> for SessionState {
+            fn bind(
+                _state: &mut SessionState,
+                _dh: &DisplayHandle,
+                _client: &Client,
+                resource: New<$interface>,
+                _global_data: &(),
+                data_init: &mut DataInit<'_, SessionState>,
+            ) {
+                data_init.init(resource, $data);
+            }
+        }
+    };
+}
+
+/// Register a global whose manager object records the binding connection.
+macro_rules! connection_global_dispatch {
+    ($interface:ty, $data:ident) => {
+        impl GlobalDispatch<$interface, (), SessionState> for SessionState {
+            fn bind(
+                _state: &mut SessionState,
+                _dh: &DisplayHandle,
+                client: &Client,
+                resource: New<$interface>,
+                _global_data: &(),
+                data_init: &mut DataInit<'_, SessionState>,
+            ) {
+                data_init.init(
+                    resource,
+                    $data {
+                        connection: $crate::session::window_identity::client_connection(client),
+                    },
+                );
+            }
+        }
+    };
+}
+
 mod activation;
 mod adapter_ipc;
 mod admission;
@@ -22,6 +63,7 @@ mod in_process;
 mod input_source;
 mod keymap;
 mod lock_auth;
+mod relative_pointer;
 mod selection;
 mod shortcuts_inhibit;
 mod snapshot;
@@ -1144,6 +1186,7 @@ pub struct SessionState {
     pub(crate) decoration_records: std::collections::HashMap<ObjectId, DecorationRecord>,
     pub(crate) selection: selection::SelectionState,
     pub(crate) shortcuts_inhibit: shortcuts_inhibit::ShortcutsInhibitState,
+    pub(crate) relative_pointer: relative_pointer::RelativePointerState,
     pub(crate) idle: idle::IdleAuthority,
     pub(crate) focus_grab: focus_grab::FocusGrabState,
     pub(crate) foreign_toplevel: foreign_toplevel::ForeignToplevelState,
@@ -2420,99 +2463,92 @@ impl SessionState {
     /// the previous output file, symlink and `output_epoch` remain unchanged
     /// (or `output_epoch` is cleared by the caller), so no worker can inherit a
     /// generation belonging to a different epoch.
+    fn output_establish_failed(
+        &mut self,
+        epoch: u64,
+        stage: OutputFailureStage,
+        path: Option<&Path>,
+        message: String,
+    ) -> Result<(), String> {
+        if let Some(path) = path {
+            let _ = fs::remove_file(path);
+        }
+        self.record_journal_at(epoch, JournalEvent::OutputEstablishFailed { stage, epoch });
+        Err(message)
+    }
+
     fn rotate_epoch_output(&mut self, epoch: u64) -> Result<(), String> {
         let new_path = epoch_output_path(&self.runtime_dir, epoch);
         #[cfg(feature = "lab-hooks")]
         if self.take_output_fault(OutputFaultStage::Create) {
-            self.record_journal_at(
+            return self.output_establish_failed(
                 epoch,
-                JournalEvent::OutputEstablishFailed {
-                    stage: OutputFailureStage::CreateFault,
-                    epoch,
-                },
+                OutputFailureStage::CreateFault,
+                None,
+                format!("injected output create failure for epoch {epoch}"),
             );
-            return Err(format!("injected output create failure for epoch {epoch}"));
         }
         let file = match create_output_file(&new_path, self.output_width(), self.output_height()) {
             Ok(file) => file,
             Err(e) => {
-                self.record_journal_at(
+                return self.output_establish_failed(
                     epoch,
-                    JournalEvent::OutputEstablishFailed {
-                        stage: OutputFailureStage::CreateIo,
-                        epoch,
-                    },
+                    OutputFailureStage::CreateIo,
+                    None,
+                    format!("create epoch output: {e}"),
                 );
-                return Err(format!("create epoch output: {e}"));
             }
         };
         #[cfg(feature = "lab-hooks")]
         if self.take_output_fault(OutputFaultStage::Invalidate) {
-            let _ = fs::remove_file(&new_path);
-            self.record_journal_at(
+            return self.output_establish_failed(
                 epoch,
-                JournalEvent::OutputEstablishFailed {
-                    stage: OutputFailureStage::InvalidateFault,
-                    epoch,
-                },
+                OutputFailureStage::InvalidateFault,
+                Some(&new_path),
+                format!("injected output invalidate failure for epoch {epoch}"),
             );
-            return Err(format!(
-                "injected output invalidate failure for epoch {epoch}"
-            ));
         }
         if let Err(e) = invalidate_output(&file, epoch, self.output_width(), self.output_height()) {
             drop(file);
-            let _ = fs::remove_file(&new_path);
-            self.record_journal_at(
+            return self.output_establish_failed(
                 epoch,
-                JournalEvent::OutputEstablishFailed {
-                    stage: OutputFailureStage::InvalidateIo,
-                    epoch,
-                },
+                OutputFailureStage::InvalidateIo,
+                Some(&new_path),
+                format!("invalidate epoch output: {e}"),
             );
-            return Err(format!("invalidate epoch output: {e}"));
         }
         let writer = match FrameWriterState::new(&file, self.output_width(), self.output_height()) {
             Ok(writer) => writer,
             Err(e) => {
                 drop(file);
-                let _ = fs::remove_file(&new_path);
-                self.record_journal_at(
+                return self.output_establish_failed(
                     epoch,
-                    JournalEvent::OutputEstablishFailed {
-                        stage: OutputFailureStage::InvalidateIo,
-                        epoch,
-                    },
+                    OutputFailureStage::InvalidateIo,
+                    Some(&new_path),
+                    format!("output writer state: {e}"),
                 );
-                return Err(format!("output writer state: {e}"));
             }
         };
         #[cfg(feature = "lab-hooks")]
         if self.take_output_fault(OutputFaultStage::Publish) {
             drop(file);
-            let _ = fs::remove_file(&new_path);
-            self.record_journal_at(
+            return self.output_establish_failed(
                 epoch,
-                JournalEvent::OutputEstablishFailed {
-                    stage: OutputFailureStage::PublishFault,
-                    epoch,
-                },
+                OutputFailureStage::PublishFault,
+                Some(&new_path),
+                format!("injected output publish failure for epoch {epoch}"),
             );
-            return Err(format!("injected output publish failure for epoch {epoch}"));
         }
         if let Err(e) =
             publish_output_symlink(&self.runtime_dir, &self.output_path, &new_path, epoch)
         {
             drop(file);
-            let _ = fs::remove_file(&new_path);
-            self.record_journal_at(
+            return self.output_establish_failed(
                 epoch,
-                JournalEvent::OutputEstablishFailed {
-                    stage: OutputFailureStage::PublishIo,
-                    epoch,
-                },
+                OutputFailureStage::PublishIo,
+                Some(&new_path),
+                e,
             );
-            return Err(e);
         }
         let old_path = std::mem::replace(&mut self.epoch_output_path, new_path);
         self.output_file = file;
@@ -3311,6 +3347,7 @@ impl SessionState {
             self.forget_hyprland_mapping_connection(connection);
             self.forget_focus_grab_connection(connection);
             self.forget_shortcuts_inhibit_connection(connection);
+            self.forget_relative_pointer_connection(connection);
             self.forget_global_shortcuts_connection(connection);
             self.forget_idle_connection(connection);
             self.forget_client_input(connection);
@@ -3982,14 +4019,7 @@ impl SessionState {
                     count: self.lock_surface_commits as u32,
                 });
                 if callback_pending {
-                    if let Some(seq) = effects.iter().find_map(|effect| match effect {
-                        Effect::Committed { seq } => Some(*seq),
-                        _ => None,
-                    }) {
-                        self.callbacks.insert(seq, (connection, callbacks));
-                    } else {
-                        self.complete_callbacks_now(callbacks);
-                    }
+                    self.track_commit_callbacks(&effects, connection, callbacks);
                 }
                 self.apply_effects(effects, 0);
                 self.maybe_confirm_lock();
@@ -4931,16 +4961,7 @@ impl SessionState {
                                 Ok(effects) => {
                                     self.mark_hierarchy_node_mapped(key, layer_w, layer_h);
                                     self.wm_tx_accepted = self.wm_tx_accepted.saturating_add(1);
-                                    if let Some(seq) = effects.iter().find_map(|e| match e {
-                                        Effect::Committed { seq } => Some(*seq),
-                                        _ => None,
-                                    }) {
-                                        if !callbacks.is_empty() {
-                                            self.callbacks.insert(seq, (connection, callbacks));
-                                        }
-                                    } else {
-                                        self.complete_callbacks_now(callbacks);
-                                    }
+                                    self.track_commit_callbacks(&effects, connection, callbacks);
                                     if self.core.scene_generation != before_generation
                                         || self.core.scene_coalesced > before_coalesced
                                     {
@@ -4974,20 +4995,7 @@ impl SessionState {
                                 let has_committed = effects
                                     .iter()
                                     .any(|e| matches!(e, Effect::Committed { .. }));
-                                if has_committed {
-                                    if callbacks.is_empty() {
-                                        // no callbacks to track
-                                    } else {
-                                        if let Some(seq) = effects.iter().find_map(|e| match e {
-                                            Effect::Committed { seq } => Some(*seq),
-                                            _ => None,
-                                        }) {
-                                            self.callbacks.insert(seq, (connection, callbacks));
-                                        }
-                                    }
-                                } else {
-                                    self.complete_callbacks_now(callbacks);
-                                }
+                                self.track_commit_callbacks(&effects, connection, callbacks);
                                 self.apply_effects(effects, 0);
                                 if has_committed {
                                     self.update_input_after_commit(surface, key, &layer);
@@ -5009,6 +5017,28 @@ impl SessionState {
                     }
                 }
             }
+        }
+    }
+
+    /// Track a client's frame callbacks against a commit effect batch: when
+    /// the batch allocated a commit sequence with callbacks pending, attach
+    /// them to that sequence, otherwise complete them immediately. Empty
+    /// callback lists are a no-op (never stored).
+    fn track_commit_callbacks(
+        &mut self,
+        effects: &[Effect],
+        connection: ConnectionId,
+        callbacks: Vec<wl_callback::WlCallback>,
+    ) {
+        let Some(seq) = effects.iter().find_map(|effect| match effect {
+            Effect::Committed { seq } => Some(*seq),
+            _ => None,
+        }) else {
+            self.complete_callbacks_now(callbacks);
+            return;
+        };
+        if !callbacks.is_empty() {
+            self.callbacks.insert(seq, (connection, callbacks));
         }
     }
 
@@ -5668,6 +5698,7 @@ pub fn run_session(mut config: SessionConfig) -> Result<(), String> {
     focus_grab::create_global(&dh);
     global_shortcuts::create_global(&dh);
     shortcuts_inhibit::create_global(&dh);
+    relative_pointer::create_global(&dh);
     idle::create_global(&dh);
     let output_manager_state = OutputManagerState::new_with_xdg_output::<SessionState>(&dh);
 
@@ -5733,6 +5764,7 @@ pub fn run_session(mut config: SessionConfig) -> Result<(), String> {
         decoration_records: std::collections::HashMap::new(),
         selection: selection::SelectionState::default(),
         shortcuts_inhibit: shortcuts_inhibit::ShortcutsInhibitState::default(),
+        relative_pointer: relative_pointer::RelativePointerState::default(),
         idle: idle::IdleAuthority::default(),
         focus_grab: focus_grab::FocusGrabState::default(),
         foreign_toplevel: foreign_toplevel::ForeignToplevelState::default(),
@@ -6261,6 +6293,7 @@ mod tests {
         let activation = XdgActivationState::new::<SessionState>(&dh);
         let ext_foreign_toplevel_list = ForeignToplevelListState::new::<SessionState>(&dh);
         shortcuts_inhibit::create_global(&dh);
+        relative_pointer::create_global(&dh);
         let output_manager_state = OutputManagerState::new_with_xdg_output::<SessionState>(&dh);
         let output = Output::new(
             "HEADLESS-1".to_string(),
@@ -6311,6 +6344,7 @@ mod tests {
             decoration_records: std::collections::HashMap::new(),
             selection: selection::SelectionState::default(),
             shortcuts_inhibit: shortcuts_inhibit::ShortcutsInhibitState::default(),
+            relative_pointer: relative_pointer::RelativePointerState::default(),
             idle: idle::IdleAuthority::default(),
             focus_grab: focus_grab::FocusGrabState::default(),
             foreign_toplevel: foreign_toplevel::ForeignToplevelState::default(),

@@ -8,9 +8,17 @@ use super::control_plane::{
 use super::*;
 use std::fmt::Write as _;
 
+#[inline(never)]
+fn write_field_value(out: &mut String, name: &str, value: &dyn std::fmt::Display) {
+    out.push_str(name);
+    out.push('=');
+    let _ = write!(out, "{value}");
+    out.push('\n');
+}
+
 macro_rules! write_field {
     ($out:expr, $name:literal, $value:expr) => {
-        let _ = writeln!($out, concat!($name, "={}"), $value);
+        write_field_value(&mut $out, $name, &$value);
     };
 }
 
@@ -828,6 +836,7 @@ impl SessionState {
             "shortcuts_inhibitors_active",
             self.shortcuts_inhibit.active_count()
         );
+        write_field!(out, "relative_pointers", self.relative_pointer.count());
         write_field!(
             out,
             "global_shortcut_managers",

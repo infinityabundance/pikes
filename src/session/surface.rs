@@ -2630,19 +2630,7 @@ impl SessionState {
                         if !callback_pending {
                             self.hidden_commits = self.hidden_commits.saturating_add(1);
                         }
-                        if callback_pending && !root_callbacks.is_empty() {
-                            if let Some(seq) = effects.iter().find_map(|effect| match effect {
-                                Effect::Committed { seq } => Some(*seq),
-                                _ => None,
-                            }) {
-                                self.callbacks
-                                    .insert(seq, (root_key.connection, root_callbacks));
-                            } else {
-                                self.complete_callbacks_now(root_callbacks);
-                            }
-                        } else {
-                            self.complete_callbacks_now(root_callbacks);
-                        }
+                        self.track_commit_callbacks(&effects, root_key.connection, root_callbacks);
                         if self.core.scene_generation != before_generation
                             || self.core.scene_coalesced > before_coalesced
                         {
@@ -3160,20 +3148,7 @@ impl SessionState {
                 self.pending_target = None;
                 self.hierarchy = candidate;
                 self.commit_hierarchy_geometry(&root_sid, committed_geometry);
-                if callback_pending {
-                    if !callbacks.is_empty() {
-                        if let Some(seq) = effects.iter().find_map(|effect| match effect {
-                            Effect::Committed { seq } => Some(*seq),
-                            _ => None,
-                        }) {
-                            self.callbacks.insert(seq, (connection, callbacks));
-                        } else {
-                            self.complete_callbacks_now(callbacks);
-                        }
-                    }
-                } else {
-                    self.complete_callbacks_now(callbacks);
-                }
+                self.track_commit_callbacks(&effects, connection, callbacks);
                 self.complete_callbacks_now(complete_now);
                 if self.core.scene_generation != before_generation
                     || self.core.scene_coalesced > before_coalesced

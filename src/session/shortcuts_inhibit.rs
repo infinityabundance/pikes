@@ -55,7 +55,6 @@ use wayland_protocols::wp::keyboard_shortcuts_inhibit::zv1::server::zwp_keyboard
     self, ZwpKeyboardShortcutsInhibitorV1,
 };
 
-use super::window_identity::client_connection;
 use super::{SessionLockPhase, SessionState};
 use crate::core::{ConnectionId, SurfaceKey};
 
@@ -301,23 +300,10 @@ impl SessionState {
     }
 }
 
-impl GlobalDispatch<ZwpKeyboardShortcutsInhibitManagerV1, (), SessionState> for SessionState {
-    fn bind(
-        _state: &mut SessionState,
-        _dh: &DisplayHandle,
-        client: &Client,
-        resource: New<ZwpKeyboardShortcutsInhibitManagerV1>,
-        _global_data: &(),
-        data_init: &mut DataInit<'_, SessionState>,
-    ) {
-        data_init.init(
-            resource,
-            ShortcutsInhibitManagerData {
-                connection: client_connection(client),
-            },
-        );
-    }
-}
+connection_global_dispatch!(
+    ZwpKeyboardShortcutsInhibitManagerV1,
+    ShortcutsInhibitManagerData
+);
 
 impl Dispatch<ZwpKeyboardShortcutsInhibitManagerV1, ShortcutsInhibitManagerData, SessionState>
     for SessionState
