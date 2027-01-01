@@ -3692,6 +3692,17 @@ claim without evidence. Keep classifications honest and the authority razor-thin
   retirement of old generations and GPU subresource updates/synchronization on
   the accelerated path. Never optimize by weakening lifetime/tearing/stale-pixel
   guarantees.
+  **D257 partial (pending map policy scoped per surface):**
+  `snapshot_rewrite_allowed` no longer treats any pending pre-map policy as a
+  global rewrite blocker; it blocks only when the pending map names the same
+  surface key or snapshot id, so an unrelated window's partial update stays
+  incremental (exact patch bytes, no full copy, no new snapshot, one
+  incremental update) while another window's map policy is unanswered. Real
+  policy-test proof `unrelated_pending_map_policy_keeps_other_window_snapshot_incremental`
+  passes; `snapshot_incremental` 11/0, `wm` 30/0, `compat_lua_adapter` 91/0;
+  budget PASS with deployment 72,600/72,600 (funded by simplifying the
+  snapshot byte-length computation). Remaining global gates: captures,
+  pending_target/scene/override, pending removes, retired workers and lock.
 - [ ] **Fault-injection court for renderer stall timeout.** Prove a genuinely
   stalled worker is fenced and recovered, a slow-but-progressing worker is not
   unnecessarily fenced, input/authority stay responsive during stalls, and

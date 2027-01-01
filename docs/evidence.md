@@ -19592,3 +19592,26 @@ no host devices, no Python). Artifacts are fresh under `lab/artifacts/`.
   `font_seed=skipped font_persisted=yes`, `theme_name=vantablack
   theme_source=persisted theme_sha256=8a9272c4...`, `startup_complete ok=5
   error=0`, `result=RAN`.
+
+## D257 — per-surface pending map policy snapshot ownership
+
+- **What changed.** `SessionState::snapshot_rewrite_allowed` now blocks a
+  copy-transport in-place snapshot rewrite for pending pre-map policy only
+  when a `PendingMap` names the same target surface key or snapshot id,
+  instead of blocking every snapshot while any map policy waits. The one
+  added production line is funded by simplifying
+  `create_snapshot`'s byte length to one checked-width u64 product line
+  (`u64::from(width) * u64::from(height) * 4`); authority remains
+  52,360/52,400 and deployment 72,600/72,600 SLOC.
+- **Proof.** New real adapter/policy test
+  `unrelated_pending_map_policy_keeps_other_window_snapshot_incremental`:
+  window A is mapped via default policy reply; window B begins mapping and its
+  policy reply is withheld (`adapter_policy_pending=1`); a partial 8x8 damage
+  commit on A copies exactly 256 bytes, adds one incremental update, creates
+  no snapshot and causes no full copy. Then B's reply maps it normally.
+  `cargo fmt --all -- --check` PASS; `--test snapshot_incremental` 11/0;
+  `--test wm` 30/0; `--test compat_lua_adapter` 91/0 (includes new test);
+  `--test architecture_budget` 6/0.
+- **Non-claims.** Captures, pending target/scene/override operations, pending
+  removes, retired workers and lock still gate rewrites conservatively; this
+  is not full concurrent per-surface resource ownership.

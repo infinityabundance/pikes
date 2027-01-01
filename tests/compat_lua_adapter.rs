@@ -7478,6 +7478,94 @@ fn policy_request_monitor_dimensions_and_legacy_fail_closed_are_bounded() {
 
 #[cfg(feature = "lab-hooks")]
 #[test]
+fn unrelated_pending_map_policy_keeps_other_window_snapshot_incremental() {
+    const W: u32 = 40;
+    const H: u32 = 30;
+    const PATCH: (u32, u32, u32, u32) = (4, 4, 8, 8);
+    let mut sess = SessionProc::launch_wm(1000, 3000, None);
+    sess.wait_epoch_running(1, T);
+    let mut adapter = AdapterClient::connect(&sess);
+    adapter.send(HELLO_LINE);
+    assert_eq!(adapter.recv(), "ok hello\n");
+    let ok = install_records(&mut adapter, 1, &["cfg window.rules 1"]);
+    assert_eq!(
+        ok,
+        "ok install token=1 gen=1 records=0 native=0 aliases=0 defaults=0\n"
+    );
+    sess.wait_status(
+        |s| s.get("adapter_rules") == Some(&"1".to_string()),
+        T,
+        "rules active",
+    );
+    let mut a = WmFixtureClient::connect(&sess.socket_path, false).expect("connect a");
+    a.set_app_id("pikes.alpha");
+    a.set_title("Alpha");
+    let (seq_a, rel_a) = a
+        .begin_solid([0x20, 0x40, 0x60, 0xFF], W, H)
+        .expect("begin a");
+    let req_a = parse_policy_request(adapter.recv().trim()).expect("policy request a");
+    let reply_a =
+        encode_policy_result(req_a.token, req_a.generation, &PolicyResult::default()).unwrap();
+    adapter.send(&format!("{reply_a}\n"));
+    a.wait_callback(seq_a, T).expect("a callback");
+    a.wait_released(rel_a + 1, T).expect("a release");
+    sess.wait_status(
+        |s| {
+            s.get("adapter_policy_pending") == Some(&"0".to_string())
+                && s.get("in_flight") == Some(&"0".to_string())
+                && s.get("pending_callbacks") == Some(&"0".to_string())
+        },
+        T,
+        "a mapped quiet",
+    );
+    let mut b = WmFixtureClient::connect(&sess.socket_path, false).expect("connect b");
+    b.set_app_id("pikes.beta");
+    b.set_title("Beta");
+    let (seq_b, rel_b) = b
+        .begin_solid([0x90, 0x30, 0x50, 0xFF], W, H)
+        .expect("begin b");
+    let req_b = parse_policy_request(adapter.recv().trim()).expect("policy request b");
+    sess.wait_status(
+        |s| s.get("adapter_policy_pending") == Some(&"1".to_string()),
+        T,
+        "b policy pending",
+    );
+    let full_before = sess.val_u64("snapshot_full_copies");
+    let created_before = sess.val_u64("snapshots_created");
+    let copied_before = sess.val_u64("snapshot_bytes_copied");
+    let incremental_before = sess.val_u64("snapshot_incremental_updates");
+    a.commit_solid_region([0xC0, 0x40, 0x30, 0xFF], W, H, PATCH, T)
+        .expect("a partial while b policy pending");
+    let st = sess.wait_status(
+        |s| {
+            s.get("in_flight") == Some(&"0".to_string())
+                && s.get("pending_callbacks") == Some(&"0".to_string())
+        },
+        T,
+        "a update quiet while b pending",
+    );
+    assert_eq!(
+        sess.val_u64("snapshot_bytes_copied") - copied_before,
+        u64::from(PATCH.2 * PATCH.3 * 4),
+        "unrelated pending map must not force a full copy of window a"
+    );
+    assert_eq!(sess.val_u64("snapshot_full_copies"), full_before);
+    assert_eq!(sess.val_u64("snapshots_created"), created_before);
+    assert_eq!(
+        sess.val_u64("snapshot_incremental_updates"),
+        incremental_before + 1
+    );
+    assert_eq!(st["adapter_policy_pending"], "1");
+    let reply_b =
+        encode_policy_result(req_b.token, req_b.generation, &PolicyResult::default()).unwrap();
+    adapter.send(&format!("{reply_b}\n"));
+    b.wait_callback(seq_b, T).expect("b callback");
+    b.wait_released(rel_b + 1, T).expect("b release");
+    sess.quit();
+}
+
+#[cfg(feature = "lab-hooks")]
+#[test]
 fn authority_pre_map_policy_applies_and_falls_back_bounded() {
     let mut sess = SessionProc::launch_wm(1000, 3000, None);
     sess.wait_epoch_running(1, T);

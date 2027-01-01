@@ -405,9 +405,7 @@ impl SessionState {
                 len,
             },
         };
-        let byte_len = u64::from(width)
-            .saturating_mul(u64::from(height))
-            .saturating_mul(4);
+        let byte_len = u64::from(width) * u64::from(height) * 4;
         self.snapshot_bytes_copied = self.snapshot_bytes_copied.saturating_add(byte_len);
         self.snapshots_created = self.snapshots_created.saturating_add(1);
         self.snapshot_full_copies = self.snapshot_full_copies.saturating_add(1);
@@ -427,7 +425,8 @@ impl SessionState {
     /// referencing `id`, no pending capture/map/target/remove/deferred scene,
     /// lock Unlocked and no pending callback/restoration reader of `id`. Other
     /// snapshot ids being consumed do not block this one.
-    fn snapshot_rewrite_allowed(&self, id: SnapshotId) -> bool {
+    fn snapshot_rewrite_allowed(&self, key: SurfaceKey, id: SnapshotId) -> bool {
+        let blocks = |p: &PendingMap| p.key == key || p.layer.snapshot == id;
         (self.config.snapshot_transport == SnapshotTransport::Copy
             && !self.config.in_process_presenter)
             && (self.worker.retired.is_empty()
@@ -436,7 +435,8 @@ impl SessionState {
                     .iter()
                     .all(|q| !message_references_snapshot(&q.message, id)))
             && (self.capture_pending.is_empty() && self.pending_target.is_none())
-            && (self.pending_maps.is_empty() && self.lock_phase == SessionLockPhase::Unlocked)
+            && (self.lock_phase == SessionLockPhase::Unlocked
+                && !self.pending_maps.iter().any(blocks))
             && self.core.phase == WorkerPhase::Running
             && self.core.snapshot_rewrite_readers_clear(id)
             && self.core.pending_removes() == 0
@@ -460,7 +460,7 @@ impl SessionState {
             .iter()
             .find(|(surface, _)| *surface == key)
             .and_then(|&(_, id)| {
-                if !self.snapshot_rewrite_allowed(id) {
+                if !self.snapshot_rewrite_allowed(key, id) {
                     return None;
                 }
                 let entry = self.snapshots.get(&id)?;
