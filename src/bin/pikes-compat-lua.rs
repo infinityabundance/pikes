@@ -337,16 +337,23 @@ impl SocketLines {
             .map_err(|e| format!("adapter socket write: {e}"))
     }
 
-    fn try_read_line(&mut self) -> Result<Option<String>, String> {
-        loop {
-            if let Some(pos) = self.buf.iter().position(|&b| b == b'\n') {
-                let line: Vec<u8> = self.buf.drain(..=pos).collect();
-                let text = std::str::from_utf8(&line[..line.len() - 1])
-                    .map_err(|_| "adapter socket non-utf8 line".to_string())?;
-                return Ok(Some(text.trim_end_matches('\r').to_string()));
-            }
+    fn take_line(&mut self) -> Result<Option<String>, String> {
+        let Some(pos) = self.buf.iter().position(|&b| b == b'\n') else {
             if self.buf.len() > MAX_SOCKET_LINE {
                 return Err("adapter socket line too long".to_string());
+            }
+            return Ok(None);
+        };
+        let line: Vec<u8> = self.buf.drain(..=pos).collect();
+        let text = std::str::from_utf8(&line[..line.len() - 1])
+            .map_err(|_| "adapter socket non-utf8 line".to_string())?;
+        Ok(Some(text.trim_end_matches('\r').to_string()))
+    }
+
+    fn try_read_line(&mut self) -> Result<Option<String>, String> {
+        loop {
+            if let Some(line) = self.take_line()? {
+                return Ok(Some(line));
             }
             self.stream
                 .set_nonblocking(true)
@@ -376,14 +383,8 @@ impl SocketLines {
     fn read_line(&mut self, timeout: Duration) -> Result<Option<String>, String> {
         let deadline = Instant::now() + timeout;
         loop {
-            if let Some(pos) = self.buf.iter().position(|&b| b == b'\n') {
-                let line: Vec<u8> = self.buf.drain(..=pos).collect();
-                let text = std::str::from_utf8(&line[..line.len() - 1])
-                    .map_err(|_| "adapter socket non-utf8 line".to_string())?;
-                return Ok(Some(text.trim_end_matches('\r').to_string()));
-            }
-            if self.buf.len() > MAX_SOCKET_LINE {
-                return Err("adapter socket line too long".to_string());
+            if let Some(line) = self.take_line()? {
+                return Ok(Some(line));
             }
             let mut chunk = [0u8; 512];
             match self.stream.read(&mut chunk) {
@@ -1244,28 +1245,6 @@ impl Adapter {
                 let _ = child.wait();
             }
             kill_process_group(pid);
-            let report = self.read_shim_report()?;
-            let translation = translate(&report, alias_prefix)?;
-            let env = merge_env_overlay(&self.env, &report.envs)?;
-            let (rules, rejected) = policy::compile_rules(&report.window_rules);
-            let rules_signature = rule_report_signature(&report.window_rules);
-            self.log_lua_loaded(&report, mode, rules.len(), rejected);
-            self.logger.log("event lua_runtime_unavailable");
-            return Ok(PreparedInstall {
-                translation,
-                runtime: LuaRuntime {
-                    child,
-                    stdin,
-                    rx,
-                    timers: BTreeMap::new(),
-                    pending_call: None,
-                    events: event_map(&report),
-                    alive: false,
-                },
-                rules,
-                rules_signature,
-                env,
-            });
         }
         let report = self.read_shim_report()?;
         let translation = translate(&report, alias_prefix)?;
@@ -1273,6 +1252,9 @@ impl Adapter {
         let (rules, rejected) = policy::compile_rules(&report.window_rules);
         let rules_signature = rule_report_signature(&report.window_rules);
         self.log_lua_loaded(&report, mode, rules.len(), rejected);
+        if !ready {
+            self.logger.log("event lua_runtime_unavailable");
+        }
         let events = event_map(&report);
         let mut runtime = LuaRuntime {
             child,
@@ -1281,12 +1263,14 @@ impl Adapter {
             timers: BTreeMap::new(),
             pending_call: None,
             events,
-            alive: true,
+            alive: ready,
         };
-        for timer in &report.timers {
-            if !runtime.add_timer(*timer, Instant::now()) {
-                self.logger
-                    .log(&format!("event timer_dropped id={}", timer.callback_id));
+        if ready {
+            for timer in &report.timers {
+                if !runtime.add_timer(*timer, Instant::now()) {
+                    self.logger
+                        .log(&format!("event timer_dropped id={}", timer.callback_id));
+                }
             }
         }
         Ok(PreparedInstall {
@@ -1452,6 +1436,32 @@ impl Adapter {
         ActionClass::Accepted
     }
 
+    fn run_ctl_action(
+        &mut self,
+        command: &str,
+        ok_log: &str,
+        rejected_log: &str,
+        error_log: impl Fn(&str) -> String,
+    ) -> ActionClass {
+        match ctl::ctl_request_bounded(&self.opts.runtime_dir, command, ACTION_CTL_TIMEOUT) {
+            Ok(response) if response.starts_with("ok") => {
+                self.logger.log(ok_log);
+                if let Some(updated) = self.fetch_snapshot() {
+                    self.last_snapshot = Some(updated);
+                }
+                ActionClass::Accepted
+            }
+            Ok(_) => {
+                self.logger.log(rejected_log);
+                ActionClass::Rejected
+            }
+            Err(reason) => {
+                self.logger.log(&error_log(&runtime_reason(reason)));
+                ActionClass::Uncertain
+            }
+        }
+    }
+
     fn forward_workspace_layout(&mut self, workspace: u32, layout: &'static str) -> ActionClass {
         if self.locked_now() {
             self.logger.log(&format!(
@@ -1460,30 +1470,16 @@ impl Adapter {
             return ActionClass::Rejected;
         }
         let command = format!("omarchy-workspace-layout {workspace} {layout}");
-        match ctl::ctl_request_bounded(&self.opts.runtime_dir, &command, ACTION_CTL_TIMEOUT) {
-            Ok(response) if response.starts_with("ok") => {
-                self.logger.log(&format!(
-                    "event workspace_rule layout={layout} workspace={workspace}"
-                ));
-                if let Some(updated) = self.fetch_snapshot() {
-                    self.last_snapshot = Some(updated);
-                }
-                ActionClass::Accepted
-            }
-            Ok(_) => {
-                self.logger.log(&format!(
-                    "event workspace_rule result=rejected layout={layout} workspace={workspace}"
-                ));
-                ActionClass::Rejected
-            }
-            Err(reason) => {
-                self.logger.log(&format!(
-                    "event workspace_rule result=error reason={} layout={layout} workspace={workspace}",
-                    runtime_reason(reason)
-                ));
-                ActionClass::Uncertain
-            }
-        }
+        self.run_ctl_action(
+            &command,
+            &format!("event workspace_rule layout={layout} workspace={workspace}"),
+            &format!("event workspace_rule result=rejected layout={layout} workspace={workspace}"),
+            |reason| {
+                format!(
+                    "event workspace_rule result=error reason={reason} layout={layout} workspace={workspace}"
+                )
+            },
+        )
     }
 
     fn forward_default_layout(&mut self, layout: &'static str) -> ActionClass {
@@ -1494,29 +1490,12 @@ impl Adapter {
             return ActionClass::Rejected;
         }
         let command = format!("omarchy-default-layout {layout}");
-        match ctl::ctl_request_bounded(&self.opts.runtime_dir, &command, ACTION_CTL_TIMEOUT) {
-            Ok(response) if response.starts_with("ok") => {
-                self.logger
-                    .log(&format!("event config_layout result=ok layout={layout}"));
-                if let Some(updated) = self.fetch_snapshot() {
-                    self.last_snapshot = Some(updated);
-                }
-                ActionClass::Accepted
-            }
-            Ok(_) => {
-                self.logger.log(&format!(
-                    "event config_layout result=rejected layout={layout}"
-                ));
-                ActionClass::Rejected
-            }
-            Err(reason) => {
-                self.logger.log(&format!(
-                    "event config_layout result=error reason={} layout={layout}",
-                    runtime_reason(reason)
-                ));
-                ActionClass::Uncertain
-            }
-        }
+        self.run_ctl_action(
+            &command,
+            &format!("event config_layout result=ok layout={layout}"),
+            &format!("event config_layout result=rejected layout={layout}"),
+            |reason| format!("event config_layout result=error reason={reason} layout={layout}"),
+        )
     }
 
     fn forward_window_action(&mut self, action: RuntimeAction) -> ActionClass {
@@ -1544,28 +1523,12 @@ impl Adapter {
                 .log(&format!("event window_action op={op} result=noop"));
             return ActionClass::Accepted;
         };
-        match ctl::ctl_request_bounded(&self.opts.runtime_dir, &command, ACTION_CTL_TIMEOUT) {
-            Ok(response) if response.starts_with("ok") => {
-                self.logger
-                    .log(&format!("event window_action op={op} result=ok"));
-                if let Some(updated) = self.fetch_snapshot() {
-                    self.last_snapshot = Some(updated);
-                }
-                ActionClass::Accepted
-            }
-            Ok(_) => {
-                self.logger
-                    .log(&format!("event window_action op={op} result=rejected"));
-                ActionClass::Rejected
-            }
-            Err(reason) => {
-                self.logger.log(&format!(
-                    "event window_action op={op} result=error reason={}",
-                    runtime_reason(reason)
-                ));
-                ActionClass::Uncertain
-            }
-        }
+        self.run_ctl_action(
+            &command,
+            &format!("event window_action op={op} result=ok"),
+            &format!("event window_action op={op} result=rejected"),
+            |reason| format!("event window_action op={op} result=error reason={reason}"),
+        )
     }
 
     fn eval_respond(&mut self, response: &str) {
@@ -3037,6 +3000,44 @@ impl Adapter {
         None
     }
 
+    fn commit_runtime_swap(
+        &mut self,
+        runtime: LuaRuntime,
+        rules: Vec<policy::CompiledRule>,
+        rules_signature: u64,
+        env: BTreeMap<String, String>,
+        reload: bool,
+    ) -> bool {
+        let rules_changed = rules_signature != self.rules_signature;
+        let old_timers = self
+            .runtime
+            .as_ref()
+            .map(|old| old.timers.len())
+            .unwrap_or(0);
+        self.runtime.take();
+        self.key_token_map.clear();
+        self.logger
+            .log(&format!("event runtime_swap old_timers={old_timers}"));
+        self.rules = rules;
+        self.rules_signature = rules_signature;
+        self.env = env;
+        self.startup_pending = !reload;
+        if reload {
+            self.startup_barrier = None;
+        }
+        self.runtime = Some(runtime);
+        self.event_queue.clear();
+        self.callback_queue.clear();
+        self.previous_snapshot = None;
+        self.last_snapshot = None;
+        self.callback_stats.clear();
+        self.reset_watch(Instant::now());
+        if reload {
+            self.enqueue_named_event("config.reloaded", "-");
+        }
+        rules_changed
+    }
+
     fn log_install_ok(&mut self, reload: bool, response: &InstallResponse, t: &Translation) {
         self.logger.log(&format!(
             "event install_ok reload={} gen={} records={} native={} aliases={} skipped={} duplicate_shadows={} globals={} token={} defaults={} action={}",
@@ -3177,30 +3178,13 @@ impl Adapter {
                                         drop(runtime);
                                         return Err("inconsistent install response".to_string());
                                     }
-                                    let old_timers = self
-                                        .runtime
-                                        .as_ref()
-                                        .map(|old| old.timers.len())
-                                        .unwrap_or(0);
-                                    self.runtime.take();
-                                    self.key_token_map.clear();
-                                    self.logger.log(&format!(
-                                        "event runtime_swap old_timers={old_timers}"
-                                    ));
-                                    self.rules = rules;
-                                    let rules_changed = rules_signature != self.rules_signature;
-                                    self.rules_signature = rules_signature;
-                                    self.env = env;
-                                    self.startup_pending = false;
-                                    self.startup_barrier = None;
-                                    self.runtime = Some(runtime);
-                                    self.event_queue.clear();
-                                    self.callback_queue.clear();
-                                    self.previous_snapshot = None;
-                                    self.last_snapshot = None;
-                                    self.callback_stats.clear();
-                                    self.reset_watch(Instant::now());
-                                    self.enqueue_named_event("config.reloaded", "-");
+                                    let rules_changed = self.commit_runtime_swap(
+                                        runtime,
+                                        rules,
+                                        rules_signature,
+                                        env,
+                                        true,
+                                    );
                                     self.log_install_ok(true, &response, &translation);
                                     self.logger.log(&format!(
                                         "event reload_activated token={token} reload={reload_token}"
@@ -3246,26 +3230,13 @@ impl Adapter {
                     if line.starts_with("ok install ") || line.starts_with("err install ") {
                         match self.apply_install_reply(&line, token, false) {
                             ReplyDisposition::Committed(response) => {
-                                let old_timers = self
-                                    .runtime
-                                    .as_ref()
-                                    .map(|old| old.timers.len())
-                                    .unwrap_or(0);
-                                self.runtime.take();
-                                self.key_token_map.clear();
-                                self.logger
-                                    .log(&format!("event runtime_swap old_timers={old_timers}"));
-                                self.rules = rules;
-                                self.rules_signature = rules_signature;
-                                self.env = env;
-                                self.startup_pending = true;
-                                self.runtime = Some(runtime);
-                                self.event_queue.clear();
-                                self.callback_queue.clear();
-                                self.previous_snapshot = None;
-                                self.last_snapshot = None;
-                                self.callback_stats.clear();
-                                self.reset_watch(Instant::now());
+                                self.commit_runtime_swap(
+                                    runtime,
+                                    rules,
+                                    rules_signature,
+                                    env,
+                                    false,
+                                );
                                 self.log_install_ok(false, &response, &translation);
                                 return Ok(());
                             }

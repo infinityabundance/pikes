@@ -862,6 +862,15 @@ fn clone_snapshot_fds(files: &[&File]) -> std::io::Result<Vec<OwnedFd>> {
         .collect()
 }
 
+fn snapshot_files<'a>(
+    snapshots: &'a BTreeMap<SnapshotId, SnapshotEntry>,
+    ids: &[SnapshotId],
+) -> Vec<&'a File> {
+    ids.iter()
+        .filter_map(|id| snapshots.get(id).and_then(|entry| entry.file()))
+        .collect()
+}
+
 fn send_borrowed(
     ipc: Option<&OwnedFd>,
     buf: &mut Vec<u8>,
@@ -1869,6 +1878,112 @@ impl SessionState {
         self.note_worker_send(message);
     }
 
+    /// Deliver one authority-to-worker message without descriptors: queue it
+    /// behind older outbound work, send it directly, or queue it on
+    /// `WouldBlock`. `note` runs only when the message was accepted (queued or
+    /// sent) with the same ordering as the individual send paths.
+    fn send_worker_message(
+        &mut self,
+        message: Message,
+        effect: WorkerStateEffect,
+        label: &'static str,
+        note: impl FnOnce(&mut Self),
+    ) -> bool {
+        if !self.worker_outbound.is_empty() {
+            let sent = self.enqueue_worker_message(message, Vec::new(), effect);
+            if sent {
+                note(self);
+            }
+            return sent;
+        }
+        let result = send_borrowed(
+            self.worker.ipc.as_ref(),
+            &mut self.worker_send_buf,
+            &message,
+            &[],
+        );
+        match result {
+            Ok(()) => {
+                self.complete_direct_send(&message, &effect);
+                note(self);
+                true
+            }
+            Err(IpcError::WouldBlock) => {
+                let sent = self.enqueue_worker_message(message, Vec::new(), effect);
+                if sent {
+                    note(self);
+                }
+                sent
+            }
+            Err(e) => {
+                self.set_last_error(format!("send {label}: {e}"));
+                false
+            }
+        }
+    }
+
+    /// Deliver one snapshot-file-backed authority-to-worker message, cloning
+    /// owned descriptors when the message must wait in the outbound queue.
+    fn send_worker_message_files(
+        &mut self,
+        message: Message,
+        snapshot_ids: &[SnapshotId],
+        label: &'static str,
+        note: impl FnOnce(&mut Self),
+    ) -> bool {
+        if !self.worker_outbound.is_empty() {
+            let cloned = {
+                let files = snapshot_files(&self.snapshots, snapshot_ids);
+                clone_snapshot_fds(&files)
+            };
+            let owned = match cloned {
+                Ok(owned) => owned,
+                Err(e) => return self.snapshot_clone_failed(e, label),
+            };
+            let sent = self.enqueue_worker_message(message, owned, WorkerStateEffect::None);
+            if sent {
+                note(self);
+            }
+            return sent;
+        }
+        let result = {
+            let files = snapshot_files(&self.snapshots, snapshot_ids);
+            let fds: Vec<BorrowedFd<'_>> = files.iter().map(|f| f.as_fd()).collect();
+            send_borrowed(
+                self.worker.ipc.as_ref(),
+                &mut self.worker_send_buf,
+                &message,
+                &fds,
+            )
+        };
+        match result {
+            Ok(()) => {
+                self.complete_direct_send(&message, &WorkerStateEffect::None);
+                note(self);
+                true
+            }
+            Err(IpcError::WouldBlock) => {
+                let cloned = {
+                    let files = snapshot_files(&self.snapshots, snapshot_ids);
+                    clone_snapshot_fds(&files)
+                };
+                let owned = match cloned {
+                    Ok(owned) => owned,
+                    Err(e) => return self.snapshot_clone_failed(e, label),
+                };
+                let sent = self.enqueue_worker_message(message, owned, WorkerStateEffect::None);
+                if sent {
+                    note(self);
+                }
+                sent
+            }
+            Err(e) => {
+                self.set_last_error(format!("send {label}: {e}"));
+                false
+            }
+        }
+    }
+
     /// Drop all queued authority-to-worker messages. Clearing may make a
     /// queued epoch unreferenced, so mark reader-epoch metadata for pruning.
     fn clear_worker_outbound(&mut self) {
@@ -1990,42 +2105,19 @@ impl SessionState {
                 surface: layer.surface,
                 offset: offset as u64,
             };
-            if !self.worker_outbound.is_empty() {
-                let sent = self.enqueue_worker_message(message, Vec::new(), effect);
-                if sent {
-                    self.note_sent_present(meta);
-                }
-                return sent;
-            }
-            let result = send_borrowed(
-                self.worker.ipc.as_ref(),
-                &mut self.worker_send_buf,
-                &message,
-                &[],
-            );
-            return match result {
-                Ok(()) => {
-                    self.complete_direct_send(&message, &effect);
-                    self.note_sent_present(meta);
-                    true
-                }
-                Err(IpcError::WouldBlock) => {
-                    let sent = self.enqueue_worker_message(message, Vec::new(), effect);
-                    if sent {
-                        self.note_sent_present(meta);
-                    }
-                    sent
-                }
-                Err(e) => {
-                    self.set_last_error(format!("send present: {e}"));
-                    false
-                }
-            };
+            return self.send_worker_message(message, effect, "present", |this| {
+                this.note_sent_present(meta)
+            });
         }
-        let Some(file) = self.snapshots.get(&layer.snapshot).and_then(|e| e.file()) else {
+        if self
+            .snapshots
+            .get(&layer.snapshot)
+            .and_then(|e| e.file())
+            .is_none()
+        {
             self.set_last_error("present references non-file snapshot");
             return false;
-        };
+        }
         let message = Message::Present {
             epoch,
             seq,
@@ -2033,45 +2125,9 @@ impl SessionState {
             damage,
             snapshot_damage: surface_damage,
         };
-        if !self.worker_outbound.is_empty() {
-            let owned = match clone_snapshot_fds(&[file]) {
-                Ok(owned) => owned,
-                Err(e) => return self.snapshot_clone_failed(e, "present"),
-            };
-            let sent = self.enqueue_worker_message(message, owned, WorkerStateEffect::None);
-            if sent {
-                self.note_sent_present(meta);
-            }
-            return sent;
-        }
-        let result = send_borrowed(
-            self.worker.ipc.as_ref(),
-            &mut self.worker_send_buf,
-            &message,
-            &[file.as_fd()],
-        );
-        match result {
-            Ok(()) => {
-                self.note_worker_send(&message);
-                self.note_sent_present(meta);
-                true
-            }
-            Err(IpcError::WouldBlock) => {
-                let owned = match clone_snapshot_fds(&[file]) {
-                    Ok(owned) => owned,
-                    Err(e) => return self.snapshot_clone_failed(e, "present"),
-                };
-                let sent = self.enqueue_worker_message(message, owned, WorkerStateEffect::None);
-                if sent {
-                    self.note_sent_present(meta);
-                }
-                sent
-            }
-            Err(e) => {
-                self.set_last_error(format!("send present: {e}"));
-                false
-            }
-        }
+        self.send_worker_message_files(message, &[layer.snapshot], "present", |this| {
+            this.note_sent_present(meta)
+        })
     }
 
     fn send_remove(&mut self, seq: u64, surface: SurfaceKey) -> bool {
@@ -2091,37 +2147,9 @@ impl SessionState {
             surface,
             arena: self.config.snapshot_transport == SnapshotTransport::Arena,
         };
-        if !self.worker_outbound.is_empty() {
-            let sent = self.enqueue_worker_message(message, Vec::new(), effect);
-            if sent {
-                self.note_sent_remove(surface);
-            }
-            return sent;
-        }
-        let result = send_borrowed(
-            self.worker.ipc.as_ref(),
-            &mut self.worker_send_buf,
-            &message,
-            &[],
-        );
-        match result {
-            Ok(()) => {
-                self.complete_direct_send(&message, &effect);
-                self.note_sent_remove(surface);
-                true
-            }
-            Err(IpcError::WouldBlock) => {
-                let sent = self.enqueue_worker_message(message, Vec::new(), effect);
-                if sent {
-                    self.note_sent_remove(surface);
-                }
-                sent
-            }
-            Err(e) => {
-                self.set_last_error(format!("send remove: {e}"));
-                false
-            }
-        }
+        self.send_worker_message(message, effect, "remove", |this| {
+            this.note_sent_remove(surface)
+        })
     }
 
     fn send_hello(&mut self, epoch: WorkerEpoch, seq: u64, layers: Vec<Layer>) -> bool {
@@ -2143,11 +2171,8 @@ impl SessionState {
             self.set_last_error("hello without worker ipc");
             return false;
         }
-        let files: Vec<&File> = layers
-            .iter()
-            .filter_map(|l| self.snapshots.get(&l.snapshot).and_then(|e| e.file()))
-            .collect();
-        if files.len() != metas.len() {
+        let snapshot_ids: Vec<SnapshotId> = layers.iter().map(|l| l.snapshot).collect();
+        if snapshot_files(&self.snapshots, &snapshot_ids).len() != metas.len() {
             self.set_last_error("hello snapshot resolution mismatch");
             return false;
         }
@@ -2160,46 +2185,9 @@ impl SessionState {
             Message::Hello { layers, .. } => layers.clone(),
             _ => Vec::new(),
         };
-        if !self.worker_outbound.is_empty() {
-            let owned = match clone_snapshot_fds(&files) {
-                Ok(owned) => owned,
-                Err(e) => return self.snapshot_clone_failed(e, "hello"),
-            };
-            let sent = self.enqueue_worker_message(message, owned, WorkerStateEffect::None);
-            if sent {
-                self.note_sent_scene(&sent_metas);
-            }
-            return sent;
-        }
-        let fds: Vec<BorrowedFd<'_>> = files.iter().map(|f| f.as_fd()).collect();
-        let result = send_borrowed(
-            self.worker.ipc.as_ref(),
-            &mut self.worker_send_buf,
-            &message,
-            &fds,
-        );
-        match result {
-            Ok(()) => {
-                self.note_worker_send(&message);
-                self.note_sent_scene(&sent_metas);
-                true
-            }
-            Err(IpcError::WouldBlock) => {
-                let owned = match clone_snapshot_fds(&files) {
-                    Ok(owned) => owned,
-                    Err(e) => return self.snapshot_clone_failed(e, "hello"),
-                };
-                let sent = self.enqueue_worker_message(message, owned, WorkerStateEffect::None);
-                if sent {
-                    self.note_sent_scene(&sent_metas);
-                }
-                sent
-            }
-            Err(e) => {
-                self.set_last_error(format!("send hello: {e}"));
-                false
-            }
-        }
+        self.send_worker_message_files(message, &snapshot_ids, "hello", |this| {
+            this.note_sent_scene(&sent_metas)
+        })
     }
 
     /// Send the complete visible scene atomically to the current worker. The
@@ -2225,11 +2213,8 @@ impl SessionState {
             return self.send_scene_arena(seq, layers);
         }
         let (metas, damage) = self.scene_metas_and_damage(layers);
-        let files: Vec<&File> = layers
-            .iter()
-            .filter_map(|l| self.snapshots.get(&l.snapshot).and_then(|e| e.file()))
-            .collect();
-        if files.len() != metas.len() {
+        let snapshot_ids: Vec<SnapshotId> = layers.iter().map(|l| l.snapshot).collect();
+        if snapshot_files(&self.snapshots, &snapshot_ids).len() != metas.len() {
             self.set_last_error("scene snapshot resolution mismatch");
             return false;
         }
@@ -2243,45 +2228,9 @@ impl SessionState {
             Message::Scene { layers, .. } => layers.clone(),
             _ => Vec::new(),
         };
-        if !self.worker_outbound.is_empty() {
-            let owned = match clone_snapshot_fds(&files) {
-                Ok(owned) => owned,
-                Err(e) => return self.snapshot_clone_failed(e, "scene"),
-            };
-            let sent = self.enqueue_worker_message(message, owned, WorkerStateEffect::None);
-            if sent {
-                self.note_sent_scene(&sent_metas);
-            }
-            return sent;
-        }
-        let fds: Vec<BorrowedFd<'_>> = files.iter().map(|f| f.as_fd()).collect();
-        match send_borrowed(
-            self.worker.ipc.as_ref(),
-            &mut self.worker_send_buf,
-            &message,
-            &fds,
-        ) {
-            Ok(()) => {
-                self.note_worker_send(&message);
-                self.note_sent_scene(&sent_metas);
-                true
-            }
-            Err(IpcError::WouldBlock) => {
-                let owned = match clone_snapshot_fds(&files) {
-                    Ok(owned) => owned,
-                    Err(e) => return self.snapshot_clone_failed(e, "scene"),
-                };
-                let sent = self.enqueue_worker_message(message, owned, WorkerStateEffect::None);
-                if sent {
-                    self.note_sent_scene(&sent_metas);
-                }
-                sent
-            }
-            Err(e) => {
-                self.set_last_error(format!("send scene: {e}"));
-                false
-            }
-        }
+        self.send_worker_message_files(message, &snapshot_ids, "scene", |this| {
+            this.note_sent_scene(&sent_metas)
+        })
     }
 
     fn send_scene_arena(&mut self, seq: u64, layers: &[Layer]) -> bool {
@@ -2319,36 +2268,9 @@ impl SessionState {
             seq,
             layers: bookkeeping,
         };
-        if !self.worker_outbound.is_empty() {
-            let sent = self.enqueue_worker_message(message, Vec::new(), effect);
-            if sent {
-                self.note_sent_scene(&sent_metas);
-            }
-            return sent;
-        }
-        match send_borrowed(
-            self.worker.ipc.as_ref(),
-            &mut self.worker_send_buf,
-            &message,
-            &[],
-        ) {
-            Ok(()) => {
-                self.complete_direct_send(&message, &effect);
-                self.note_sent_scene(&sent_metas);
-                true
-            }
-            Err(IpcError::WouldBlock) => {
-                let sent = self.enqueue_worker_message(message, Vec::new(), effect);
-                if sent {
-                    self.note_sent_scene(&sent_metas);
-                }
-                sent
-            }
-            Err(e) => {
-                self.set_last_error(format!("send scene arena: {e}"));
-                false
-            }
-        }
+        self.send_worker_message(message, effect, "scene arena", |this| {
+            this.note_sent_scene(&sent_metas)
+        })
     }
 
     fn send_hello_arena(&mut self, epoch: WorkerEpoch, seq: u64, layers: &[Layer]) -> bool {
@@ -2391,37 +2313,9 @@ impl SessionState {
             seq,
             layers: arena_bookkeeping,
         };
-        if !self.worker_outbound.is_empty() {
-            let sent = self.enqueue_worker_message(message, Vec::new(), effect);
-            if sent {
-                self.note_sent_scene(&sent_metas);
-            }
-            return sent;
-        }
-        let result = send_borrowed(
-            self.worker.ipc.as_ref(),
-            &mut self.worker_send_buf,
-            &message,
-            &[],
-        );
-        match result {
-            Ok(()) => {
-                self.complete_direct_send(&message, &effect);
-                self.note_sent_scene(&sent_metas);
-                true
-            }
-            Err(IpcError::WouldBlock) => {
-                let sent = self.enqueue_worker_message(message, Vec::new(), effect);
-                if sent {
-                    self.note_sent_scene(&sent_metas);
-                }
-                sent
-            }
-            Err(e) => {
-                self.set_last_error(format!("send hello arena: {e}"));
-                false
-            }
-        }
+        self.send_worker_message(message, effect, "hello arena", |this| {
+            this.note_sent_scene(&sent_metas)
+        })
     }
 
     /// Consume one injected output-establishment failure for `stage`, if armed.

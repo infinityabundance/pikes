@@ -1773,6 +1773,21 @@ impl AdapterBridge {
         self.respond(&response);
     }
 
+    fn pending_install(&mut self) -> Option<&mut PendingInstall> {
+        if self
+            .connection
+            .as_ref()
+            .is_none_or(|conn| conn.pending.is_none())
+        {
+            self.finish_rejected(0, "no_install");
+            return None;
+        }
+        self.connection
+            .as_mut()
+            .and_then(|conn| conn.pending.as_mut())
+            .filter(|pending| pending.error.is_none())
+    }
+
     fn handle_line(&mut self, line: &str) {
         if line.is_empty() {
             return;
@@ -1897,17 +1912,9 @@ impl AdapterBridge {
                 }
             }
             Some("rec") => {
-                let Some(pending) = self
-                    .connection
-                    .as_mut()
-                    .and_then(|conn| conn.pending.as_mut())
-                else {
-                    self.finish_rejected(0, "no_install");
+                let Some(pending) = self.pending_install() else {
                     return;
                 };
-                if pending.error.is_some() {
-                    return;
-                }
                 let parsed = match parts.len() {
                     5 | 6 => match (
                         parts[1].parse::<u32>(),
@@ -1958,17 +1965,9 @@ impl AdapterBridge {
                 }
             }
             Some("cfg") => {
-                let Some(pending) = self
-                    .connection
-                    .as_mut()
-                    .and_then(|conn| conn.pending.as_mut())
-                else {
-                    self.finish_rejected(0, "no_install");
+                let Some(pending) = self.pending_install() else {
                     return;
                 };
-                if pending.error.is_some() {
-                    return;
-                }
                 if parts.len() != 3
                     || pending.config.len() >= 16
                     || parts[1].len() > 128
@@ -2002,17 +2001,9 @@ impl AdapterBridge {
                     .push((parts[1].to_string(), parts[2].to_string()));
             }
             Some("wl") => {
-                let Some(pending) = self
-                    .connection
-                    .as_mut()
-                    .and_then(|conn| conn.pending.as_mut())
-                else {
-                    self.finish_rejected(0, "no_install");
+                let Some(pending) = self.pending_install() else {
                     return;
                 };
-                if pending.error.is_some() {
-                    return;
-                }
                 if parts.len() != 3
                     || pending.workspace_layouts.len() >= 10
                     || parts[1].is_empty()
@@ -2041,17 +2032,9 @@ impl AdapterBridge {
                 pending.workspace_layouts.insert(workspace - 1, layout);
             }
             Some("env") => {
-                let Some(pending) = self
-                    .connection
-                    .as_mut()
-                    .and_then(|conn| conn.pending.as_mut())
-                else {
-                    self.finish_rejected(0, "no_install");
+                let Some(pending) = self.pending_install() else {
                     return;
                 };
-                if pending.error.is_some() {
-                    return;
-                }
                 let name = parts.get(1).copied().unwrap_or("");
                 if parts.len() != 3 || !valid_env_name(name) || name.len() > MAX_ENV_NAME_BYTES {
                     pending.error = Some("invalid_env");
@@ -2083,17 +2066,9 @@ impl AdapterBridge {
                 pending.env.insert(name.to_string(), value);
             }
             Some("action") => {
-                let Some(pending) = self
-                    .connection
-                    .as_mut()
-                    .and_then(|conn| conn.pending.as_mut())
-                else {
-                    self.finish_rejected(0, "no_install");
+                let Some(pending) = self.pending_install() else {
                     return;
                 };
-                if pending.error.is_some() {
-                    return;
-                }
                 if pending.action.is_some() {
                     pending.error = Some("duplicate_action");
                     return;

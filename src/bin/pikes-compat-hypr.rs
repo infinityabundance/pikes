@@ -274,13 +274,18 @@ fn write_instance_lock(dir: &Path, pid: u32) -> Result<(), &'static str> {
         .map_err(|_| "instance_lock_permissions_failed")
 }
 
-fn setup_socket_dir(signature: &str) -> Result<PathBuf, &'static str> {
+fn xdg_runtime_dir() -> Result<PathBuf, &'static str> {
     let xdg = env::var_os("XDG_RUNTIME_DIR")
         .map(PathBuf::from)
         .ok_or("missing_xdg_runtime_dir")?;
     if xdg.as_os_str().is_empty() || !xdg.is_absolute() {
         return Err("invalid_xdg_runtime_dir");
     }
+    Ok(xdg)
+}
+
+fn setup_socket_dir(signature: &str) -> Result<PathBuf, &'static str> {
+    let xdg = xdg_runtime_dir()?;
     let hypr_dir = xdg.join("hypr");
     ensure_private_dir(&hypr_dir)?;
     let signature_dir = hypr_dir.join(signature);
@@ -358,6 +363,18 @@ fn register_consistency_hold(holds: &mut BTreeMap<u32, ConsistencyHold>, pid: u3
     });
     // Overlapping requests from the same peer never extend the bounded hold.
     entry.outstanding = entry.outstanding.saturating_add(1);
+}
+
+fn remove_request_client(
+    clients: &mut Vec<RequestClient>,
+    index: usize,
+    holds: &mut BTreeMap<u32, ConsistencyHold>,
+) -> RequestClient {
+    let client = clients.swap_remove(index);
+    if client.hold_registered {
+        release_consistency_hold(holds, client.peer_pid);
+    }
+    client
 }
 
 fn release_consistency_hold(holds: &mut BTreeMap<u32, ConsistencyHold>, pid: Option<u32>) {
@@ -810,10 +827,7 @@ fn accept_request_clients(
                 let peer_pid = stream_peer_pid(&stream);
                 if clients.len() >= MAX_REQUEST_CLIENTS {
                     if let Some(index) = evict_victim_index(clients) {
-                        let old = clients.swap_remove(index);
-                        if old.hold_registered {
-                            release_consistency_hold(holds, old.peer_pid);
-                        }
+                        remove_request_client(clients, index, holds);
                         logger.log("event request_evicted reason=connection_ceiling");
                     } else {
                         reject_request_overload(stream, logger);
@@ -865,10 +879,7 @@ fn service_request_drains(
             timed_out = true;
         }
         if remove {
-            let client = clients.swap_remove(index);
-            if client.hold_registered {
-                release_consistency_hold(holds, client.peer_pid);
-            }
+            let client = remove_request_client(clients, index, holds);
             if timed_out {
                 let pid = client
                     .peer_pid
@@ -950,10 +961,7 @@ fn service_request_reads(
             }
         }
         if read_error {
-            let client = clients.swap_remove(index);
-            if client.hold_registered {
-                release_consistency_hold(holds, client.peer_pid);
-            }
+            remove_request_client(clients, index, holds);
             logger.log("event request_disconnected");
             continue;
         }
@@ -966,10 +974,7 @@ fn service_request_reads(
         if drained {
             if clients[index].buf.is_empty() {
                 if clients[index].read_closed {
-                    let client = clients.swap_remove(index);
-                    if client.hold_registered {
-                        release_consistency_hold(holds, client.peer_pid);
-                    }
+                    remove_request_client(clients, index, holds);
                     logger.log("event request_empty");
                     continue;
                 }
@@ -981,10 +986,7 @@ fn service_request_reads(
         }
         if now >= clients[index].accepted_at + REQUEST_RECEIVE_TIMEOUT {
             let empty = clients[index].buf.is_empty();
-            let client = clients.swap_remove(index);
-            if client.hold_registered {
-                release_consistency_hold(holds, client.peer_pid);
-            }
+            remove_request_client(clients, index, holds);
             if empty {
                 logger.log("event request_stalled_disconnected reason=admission_timeout");
             } else {
@@ -1012,10 +1014,7 @@ fn service_request_writes(
         let id = clients[index].id;
         let revents = flags.get(&id).copied().unwrap_or(PollFlags::empty());
         if revents.intersects(PollFlags::HUP | PollFlags::ERR | PollFlags::NVAL) {
-            let client = clients.swap_remove(index);
-            if client.hold_registered {
-                release_consistency_hold(holds, client.peer_pid);
-            }
+            remove_request_client(clients, index, holds);
             logger.log("event request_disconnected");
             continue;
         }
@@ -1057,10 +1056,7 @@ fn service_request_writes(
             }
         }
         if dead {
-            let client = clients.swap_remove(index);
-            if client.hold_registered {
-                release_consistency_hold(holds, client.peer_pid);
-            }
+            remove_request_client(clients, index, holds);
             logger.log("event request_disconnected");
             continue;
         }
@@ -1072,10 +1068,7 @@ fn service_request_writes(
             continue;
         }
         if now >= clients[index].response_deadline {
-            let client = clients.swap_remove(index);
-            if client.hold_registered {
-                release_consistency_hold(holds, client.peer_pid);
-            }
+            remove_request_client(clients, index, holds);
             logger.log("event request_stalled_disconnected reason=response_write_timeout");
             continue;
         }
@@ -1539,12 +1532,7 @@ fn shim_discover_instance(xdg: &Path) -> Result<String, &'static str> {
 }
 
 fn shim_socket_path(instance: Option<&str>, discover: bool) -> Result<PathBuf, &'static str> {
-    let xdg = env::var_os("XDG_RUNTIME_DIR")
-        .map(PathBuf::from)
-        .ok_or("missing_xdg_runtime_dir")?;
-    if xdg.as_os_str().is_empty() || !xdg.is_absolute() {
-        return Err("invalid_xdg_runtime_dir");
-    }
+    let xdg = xdg_runtime_dir()?;
     let env_signature = env::var("HYPRLAND_INSTANCE_SIGNATURE").ok();
     if let Some(signature) = env_signature.as_deref() {
         validate_signature(signature).map_err(|_| "invalid_hyprland_signature")?;
@@ -1642,12 +1630,7 @@ fn shim_request_bounded(
 }
 
 fn shim_eval_socket_path() -> Result<PathBuf, &'static str> {
-    let xdg = env::var_os("XDG_RUNTIME_DIR")
-        .map(PathBuf::from)
-        .ok_or("missing_xdg_runtime_dir")?;
-    if xdg.as_os_str().is_empty() || !xdg.is_absolute() {
-        return Err("invalid_xdg_runtime_dir");
-    }
+    let xdg = xdg_runtime_dir()?;
     shim_dir(&xdg)?;
     let socket = xdg.join(EVAL_SOCKET_NAME);
     match fs::symlink_metadata(&socket) {
@@ -1713,12 +1696,7 @@ fn shim_uses_adapter(instance: Option<&str>) -> bool {
 }
 
 fn shim_authority_snapshot() -> Result<Snapshot, String> {
-    let xdg = env::var_os("XDG_RUNTIME_DIR")
-        .map(PathBuf::from)
-        .ok_or_else(|| "missing_xdg_runtime_dir".to_string())?;
-    if xdg.as_os_str().is_empty() || !xdg.is_absolute() {
-        return Err("invalid_xdg_runtime_dir".to_string());
-    }
+    let xdg = xdg_runtime_dir().map_err(|code| code.to_string())?;
     fetch_snapshot(&xdg).map_err(|_| "authority unavailable".to_string())
 }
 

@@ -1346,6 +1346,13 @@ fn parse_rule_fields(fields: &[&str]) -> Result<WindowRule, String> {
     let expr_field = |i: usize| unescape(fields[i], MAX_RULE_EXPR_BYTES * 2 + 1);
     let has_exprs = fields.len() >= 19;
     let has_pin = extended || fields.len() == 20;
+    let extended_prop = |i: usize| -> Result<Option<bool>, String> {
+        if has_extended_props {
+            parse_rule_bool(&text(i)?)
+        } else {
+            Ok(None)
+        }
+    };
     let size_expr = if has_exprs {
         parse_rule_expr_pair(&expr_field(17)?)?
     } else {
@@ -1424,31 +1431,15 @@ fn parse_rule_fields(fields: &[&str]) -> Result<WindowRule, String> {
         } else {
             None
         },
-        no_follow_mouse: if has_extended_props {
-            parse_rule_bool(&text(26)?)?
-        } else {
-            None
-        },
-        no_dim: if has_extended_props {
-            parse_rule_bool(&text(27)?)?
-        } else {
-            None
-        },
+        no_follow_mouse: extended_prop(26)?,
+        no_dim: extended_prop(27)?,
         idle_inhibit: if has_extended_props {
             parse_rule_idle(&text(28)?)?
         } else {
             None
         },
-        keep_aspect_ratio: if has_extended_props {
-            parse_rule_bool(&text(29)?)?
-        } else {
-            None
-        },
-        no_screen_share: if has_extended_props {
-            parse_rule_bool(&text(30)?)?
-        } else {
-            None
-        },
+        keep_aspect_ratio: extended_prop(29)?,
+        no_screen_share: extended_prop(30)?,
         unsupported,
     };
     Ok(WindowRule { props, ..rule })
@@ -2203,6 +2194,13 @@ fn parse_action_workspace(raw: &str) -> Result<String, String> {
     Ok(value.to_string())
 }
 
+fn require_runtime_fields(fields: &[&str], expected: usize) -> Result<(), String> {
+    if fields.len() != expected {
+        return Err("malformed runtime action".to_string());
+    }
+    Ok(())
+}
+
 /// Parse one bounded runtime action line emitted by the Lua shim:
 /// `action key_state <token> <mods-mask> <keycode> <down|up>` or a closed
 /// `action window <op> ...` / `action focus_*` window operation.
@@ -2224,9 +2222,7 @@ pub fn parse_runtime_action(line: &str) -> Result<RuntimeAction, String> {
         return Err("malformed runtime action".to_string());
     }
     if fields[1] == "key_state" {
-        if fields.len() != 6 {
-            return Err("malformed runtime action".to_string());
-        }
+        require_runtime_fields(&fields, 6)?;
         let token: u32 = fields[2]
             .parse()
             .map_err(|_| "invalid action token".to_string())?;
@@ -2262,17 +2258,13 @@ pub fn parse_runtime_action(line: &str) -> Result<RuntimeAction, String> {
         });
     }
     if fields[1] == "focus_window" {
-        if fields.len() != 3 {
-            return Err("malformed runtime action".to_string());
-        }
+        require_runtime_fields(&fields, 3)?;
         let window =
             parse_action_window(fields[2])?.ok_or_else(|| "missing action window".to_string())?;
         return Ok(RuntimeAction::FocusWindow { window });
     }
     if fields[1] == "focus_workspace" {
-        if fields.len() != 3 {
-            return Err("malformed runtime action".to_string());
-        }
+        require_runtime_fields(&fields, 3)?;
         let workspace = parse_action_u32(fields[2], 1, MAX_WORKSPACE_SLOTS)?;
         return Ok(RuntimeAction::FocusWorkspace { workspace });
     }
@@ -2283,9 +2275,7 @@ pub fn parse_runtime_action(line: &str) -> Result<RuntimeAction, String> {
     let window = parse_action_window(fields[3])?;
     match op {
         "tag" => {
-            if fields.len() != 5 {
-                return Err("malformed runtime action".to_string());
-            }
+            require_runtime_fields(&fields, 5)?;
             let raw = fields[4];
             let (add, name) = match raw.as_bytes().first() {
                 Some(b'+') => (true, &raw[1..]),
@@ -2302,15 +2292,11 @@ pub fn parse_runtime_action(line: &str) -> Result<RuntimeAction, String> {
             })
         }
         "center" => {
-            if fields.len() != 4 {
-                return Err("malformed runtime action".to_string());
-            }
+            require_runtime_fields(&fields, 4)?;
             Ok(RuntimeAction::WindowCenter { window })
         }
         "move_workspace" => {
-            if fields.len() != 6 {
-                return Err("malformed runtime action".to_string());
-            }
+            require_runtime_fields(&fields, 6)?;
             let workspace = parse_action_workspace(fields[4])?;
             let follow = match fields[5] {
                 "follow" => true,
@@ -2324,25 +2310,19 @@ pub fn parse_runtime_action(line: &str) -> Result<RuntimeAction, String> {
             })
         }
         "move_xy" => {
-            if fields.len() != 6 {
-                return Err("malformed runtime action".to_string());
-            }
+            require_runtime_fields(&fields, 6)?;
             let x = parse_action_int(fields[4], MAX_ACTION_DIM as i32)?;
             let y = parse_action_int(fields[5], MAX_ACTION_DIM as i32)?;
             Ok(RuntimeAction::WindowMoveFloat { window, x, y })
         }
         "move_rel" => {
-            if fields.len() != 6 {
-                return Err("malformed runtime action".to_string());
-            }
+            require_runtime_fields(&fields, 6)?;
             let x = parse_action_int(fields[4], MAX_MOVE_REL_STEP)?;
             let y = parse_action_int(fields[5], MAX_MOVE_REL_STEP)?;
             Ok(RuntimeAction::WindowMoveRelative { window, x, y })
         }
         "resize_rel" => {
-            if fields.len() != 6 {
-                return Err("malformed runtime action".to_string());
-            }
+            require_runtime_fields(&fields, 6)?;
             let x = parse_action_int(fields[4], MAX_RESIZE_PIXELS)?;
             let y = parse_action_int(fields[5], MAX_RESIZE_PIXELS)?;
             if x == 0 && y == 0 {
@@ -2351,9 +2331,7 @@ pub fn parse_runtime_action(line: &str) -> Result<RuntimeAction, String> {
             Ok(RuntimeAction::WindowResizeRelative { window, x, y })
         }
         "resize_abs" => {
-            if fields.len() != 6 {
-                return Err("malformed runtime action".to_string());
-            }
+            require_runtime_fields(&fields, 6)?;
             let width = parse_action_u32(fields[4], 1, MAX_ACTION_DIM)?;
             let height = parse_action_u32(fields[5], 1, MAX_ACTION_DIM)?;
             Ok(RuntimeAction::WindowResizeFloat {
@@ -2363,9 +2341,7 @@ pub fn parse_runtime_action(line: &str) -> Result<RuntimeAction, String> {
             })
         }
         "float" => {
-            if fields.len() != 5 {
-                return Err("malformed runtime action".to_string());
-            }
+            require_runtime_fields(&fields, 5)?;
             let action = match fields[4] {
                 "toggle" => "toggle",
                 "on" => "on",
@@ -2375,9 +2351,7 @@ pub fn parse_runtime_action(line: &str) -> Result<RuntimeAction, String> {
             Ok(RuntimeAction::WindowFloat { window, action })
         }
         "fullscreen" => {
-            if fields.len() != 6 {
-                return Err("malformed runtime action".to_string());
-            }
+            require_runtime_fields(&fields, 6)?;
             let mode = match fields[4] {
                 "fullscreen" => "fullscreen",
                 "maximized" => "maximized",
@@ -2924,6 +2898,7 @@ pub fn translate(report: &ShimReport, alias_prefix: &str) -> Result<Translation,
     let mut duplicate_shadows = 0usize;
     let mut skip = |reason: &str| {
         *skipped.entry(reason.to_string()).or_insert(0) += 1;
+        skipped_total += 1;
     };
     for raw in &report.raw_binds {
         if raw.class == "unsupported" {
@@ -2934,23 +2909,19 @@ pub fn translate(report: &ShimReport, alias_prefix: &str) -> Result<Translation,
                 reason
             };
             skip(reason);
-            skipped_total += 1;
             continue;
         }
         let Ok(options) = parse_options(&raw.options) else {
             skip("option_unsupported");
-            skipped_total += 1;
             continue;
         };
         let Ok((modifiers, keycode)) = parse_chord(&raw.keys) else {
             skip("keys_unsupported");
-            skipped_total += 1;
             continue;
         };
         let action = if raw.class == "native" {
             let Some(native) = NativeAction::from_shim_payload(&raw.payload) else {
                 skip("action_unsupported");
-                skipped_total += 1;
                 continue;
             };
             let interactive = matches!(
@@ -2960,74 +2931,61 @@ pub fn translate(report: &ShimReport, alias_prefix: &str) -> Result<Translation,
             if interactive {
                 if options != OPTION_MOUSE || !is_pointer_button_keycode(keycode) {
                     skip("option_unsupported");
-                    skipped_total += 1;
                     continue;
                 }
             } else if options != 0 || is_pointer_button_keycode(keycode) {
                 skip("option_unsupported");
-                skipped_total += 1;
                 continue;
             }
             CandidateAction::Native(native)
         } else if raw.class == "global" {
             if options & OPTION_MOUSE != 0 {
                 skip("option_unsupported");
-                skipped_total += 1;
                 continue;
             }
             if !validate_global_target(&raw.payload) {
                 skip("action_unsupported");
-                skipped_total += 1;
                 continue;
             }
             CandidateAction::Global(raw.payload.clone())
         } else if raw.class == "callback" {
             if options & OPTION_MOUSE != 0 {
                 skip("option_unsupported");
-                skipped_total += 1;
                 continue;
             }
             let Ok(id) = raw.payload.parse::<u32>() else {
                 skip("action_unsupported");
-                skipped_total += 1;
                 continue;
             };
             if id == 0 || id as usize > MAX_CALLBACKS {
                 skip("action_unsupported");
-                skipped_total += 1;
                 continue;
             }
             CandidateAction::Callback(id)
         } else {
             if options & OPTION_MOUSE != 0 {
                 skip("option_unsupported");
-                skipped_total += 1;
                 continue;
             }
             let Ok(command) = validate_command(&raw.payload) else {
                 skip("command_invalid");
-                skipped_total += 1;
                 continue;
             };
             CandidateAction::Exec(command)
         };
         let chord = (modifiers, keycode);
+        let candidate = Candidate {
+            keycode,
+            modifiers,
+            action,
+            options,
+        };
         if let Some(&existing) = index.get(&chord) {
-            candidates[existing] = Candidate {
-                keycode,
-                modifiers,
-                action,
-                options,
-            };
+            candidates[existing] = candidate;
             duplicate_shadows += 1;
         } else {
             index.insert(chord, candidates.len());
-            candidates.push(Candidate {
-                keycode,
-                modifiers,
-                action,
-                options,
-            });
+            candidates.push(candidate);
         }
     }
     if candidates.len() > MAX_BINDINGS {

@@ -53,6 +53,13 @@ fn exact_args<'a, const N: usize>(
     Some(args)
 }
 
+fn required_args<'a, const N: usize>(
+    parts: &mut std::str::SplitWhitespace<'a>,
+    usage: &'static str,
+) -> Result<[&'a str; N], ControlDispatch> {
+    exact_args::<N>(parts).ok_or_else(|| usage.into())
+}
+
 fn parse_window_id(value: &str) -> Result<u64, ControlDispatch> {
     value
         .parse::<u64>()
@@ -126,9 +133,7 @@ impl SessionState {
         usage: &'static str,
         command: impl FnOnce(SurfaceKey) -> WmCommand,
     ) -> Result<u64, ControlDispatch> {
-        let Some([value]) = exact_args::<1>(&mut parts) else {
-            return Err(usage.into());
-        };
+        let [value] = required_args::<1>(&mut parts, usage)?;
         let id = parse_window_id(value)?;
         let key = self.ready_wm_window(id)?;
         self.wm_handle_command(command(key));
@@ -266,9 +271,10 @@ impl SessionState {
                 }
             }
             Some("omarchy-watch") => {
-                let Some([known, timeout]) = exact_args::<2>(&mut parts) else {
-                    return Err("err usage: omarchy-watch GENERATION TIMEOUT_MS\n".into());
-                };
+                let [known, timeout] = required_args::<2>(
+                    &mut parts,
+                    "err usage: omarchy-watch GENERATION TIMEOUT_MS\n",
+                )?;
                 let known_generation = if known.len() <= 20
                     && !known.is_empty()
                     && known.bytes().all(|b| b.is_ascii_digit())
@@ -322,18 +328,15 @@ impl SessionState {
                 }
             }
             Some("omarchy-workspace") => {
-                let Some([value]) = exact_args::<1>(&mut parts) else {
-                    return Err("err usage: omarchy-workspace N\n".into());
-                };
+                let [value] = required_args::<1>(&mut parts, "err usage: omarchy-workspace N\n")?;
                 let workspace = parse_workspace(value)?;
                 self.wm_control_ready()?;
                 self.wm_handle_command(WmCommand::SwitchWorkspace(workspace - 1));
                 format!("ok wm-workspace {workspace}\n")
             }
             Some("omarchy-workspace-relative") => {
-                let Some([value]) = exact_args::<1>(&mut parts) else {
-                    return Err("err usage: omarchy-workspace-relative +|-N\n".into());
-                };
+                let [value] =
+                    required_args::<1>(&mut parts, "err usage: omarchy-workspace-relative +|-N\n")?;
                 let delta = parse_workspace_relative(value)?;
                 self.wm_control_ready()?;
                 self.wm_handle_command(WmCommand::SwitchWorkspaceRelative(delta));
@@ -348,9 +351,8 @@ impl SessionState {
                 "ok wm-workspace-previous\n".to_string()
             }
             Some("omarchy-focus") => {
-                let Some([direction]) = exact_args::<1>(&mut parts) else {
-                    return Err("err usage: omarchy-focus next|prev\n".into());
-                };
+                let [direction] =
+                    required_args::<1>(&mut parts, "err usage: omarchy-focus next|prev\n")?;
                 let command = match direction {
                     "next" => WmCommand::FocusNext,
                     "prev" => WmCommand::FocusPrev,
@@ -392,9 +394,10 @@ impl SessionState {
                 format!("ok wm-focus-window {id}\n")
             }
             Some("omarchy-focus-direction") => {
-                let Some([label]) = exact_args::<1>(&mut parts) else {
-                    return Err("err usage: omarchy-focus-direction left|right|up|down\n".into());
-                };
+                let [label] = required_args::<1>(
+                    &mut parts,
+                    "err usage: omarchy-focus-direction left|right|up|down\n",
+                )?;
                 let Some(direction) = Direction::from_label(label) else {
                     return Err("err invalid focus direction\n".into());
                 };
@@ -411,9 +414,10 @@ impl SessionState {
                 "ok wm-toggle-split\n".to_string()
             }
             Some("omarchy-swap-direction") => {
-                let Some([label]) = exact_args::<1>(&mut parts) else {
-                    return Err("err usage: omarchy-swap-direction left|right|up|down\n".into());
-                };
+                let [label] = required_args::<1>(
+                    &mut parts,
+                    "err usage: omarchy-swap-direction left|right|up|down\n",
+                )?;
                 let Some(direction) = Direction::from_label(label) else {
                     return Err("err invalid swap direction\n".into());
                 };
@@ -425,9 +429,10 @@ impl SessionState {
                 format!("ok wm-swap-direction {}\n", direction.label())
             }
             Some("omarchy-workspace-layout") => {
-                let Some([workspace, layout]) = exact_args::<2>(&mut parts) else {
-                    return Err("err usage: omarchy-workspace-layout N dwindle|scrolling\n".into());
-                };
+                let [workspace, layout] = required_args::<2>(
+                    &mut parts,
+                    "err usage: omarchy-workspace-layout N dwindle|scrolling\n",
+                )?;
                 let workspace = parse_workspace(workspace)?;
                 let Some(layout) = WorkspaceLayout::from_label(layout) else {
                     return Err("err invalid layout\n".into());
@@ -440,9 +445,10 @@ impl SessionState {
                 format!("ok wm-workspace-layout {workspace} {}\n", layout.label())
             }
             Some("omarchy-default-layout") => {
-                let Some([layout]) = exact_args::<1>(&mut parts) else {
-                    return Err("err usage: omarchy-default-layout dwindle|scrolling\n".into());
-                };
+                let [layout] = required_args::<1>(
+                    &mut parts,
+                    "err usage: omarchy-default-layout dwindle|scrolling\n",
+                )?;
                 let Some(layout) = WorkspaceLayout::from_label(layout) else {
                     return Err("err invalid layout\n".into());
                 };
@@ -505,9 +511,10 @@ impl SessionState {
                 )
             }
             Some("omarchy-tag-window") => {
-                let Some([id, tag_arg]) = exact_args::<2>(&mut parts) else {
-                    return Err("err usage: omarchy-tag-window WINDOW_ID +|-NAME\n".into());
-                };
+                let [id, tag_arg] = required_args::<2>(
+                    &mut parts,
+                    "err usage: omarchy-tag-window WINDOW_ID +|-NAME\n",
+                )?;
                 let id = parse_window_id(id)?;
                 let (add, name) = match tag_arg.as_bytes().first() {
                     Some(b'+') => (true, &tag_arg[1..]),
@@ -536,11 +543,10 @@ impl SessionState {
                 )
             }
             Some("omarchy-set-window-opaque") => {
-                let Some([id, action]) = exact_args::<2>(&mut parts) else {
-                    return Err(
-                        "err usage: omarchy-set-window-opaque WINDOW_ID true|false|toggle\n".into(),
-                    );
-                };
+                let [id, action] = required_args::<2>(
+                    &mut parts,
+                    "err usage: omarchy-set-window-opaque WINDOW_ID true|false|toggle\n",
+                )?;
                 let id = parse_window_id(id)?;
                 let opaque = match action {
                     "true" => Some(true),
@@ -560,9 +566,8 @@ impl SessionState {
                 )
             }
             Some("omarchy-toggle-special") => {
-                let Some([name]) = exact_args::<1>(&mut parts) else {
-                    return Err("err usage: omarchy-toggle-special NAME\n".into());
-                };
+                let [name] =
+                    required_args::<1>(&mut parts, "err usage: omarchy-toggle-special NAME\n")?;
                 let Some(special) = SpecialWorkspaceName::parse(name) else {
                     return Err("err invalid special workspace\n".into());
                 };
@@ -574,9 +579,8 @@ impl SessionState {
                 format!("ok wm-toggle-special {}\n", special.as_str())
             }
             Some("omarchy-global-shortcut") => {
-                let Some([target]) = exact_args::<1>(&mut parts) else {
-                    return Err("err usage: omarchy-global-shortcut TARGET\n".into());
-                };
+                let [target] =
+                    required_args::<1>(&mut parts, "err usage: omarchy-global-shortcut TARGET\n")?;
                 if validate_global_target(target).is_err() {
                     return Err("err invalid global shortcut target\n".into());
                 }
@@ -614,12 +618,10 @@ impl SessionState {
                 format!("ok wm-toggle-fullscreen {id}\n")
             }
             Some("omarchy-set-fullscreen") => {
-                let Some([id, mode]) = exact_args::<2>(&mut parts) else {
-                    return Err(
-                        "err usage: omarchy-set-fullscreen WINDOW_ID none|maximized|fullscreen\n"
-                            .into(),
-                    );
-                };
+                let [id, mode] = required_args::<2>(
+                    &mut parts,
+                    "err usage: omarchy-set-fullscreen WINDOW_ID none|maximized|fullscreen\n",
+                )?;
                 let id = parse_window_id(id)?;
                 let (mode, label) = match mode {
                     "none" => (FullscreenMode::None, "none"),
@@ -635,9 +637,10 @@ impl SessionState {
                 format!("ok wm-set-fullscreen {id} {label}\n")
             }
             Some("omarchy-adapter-action") => {
-                let Some([action]) = exact_args::<1>(&mut parts) else {
-                    return Err("err usage: omarchy-adapter-action universal_paste\n".into());
-                };
+                let [action] = required_args::<1>(
+                    &mut parts,
+                    "err usage: omarchy-adapter-action universal_paste\n",
+                )?;
                 let action = match action {
                     "universal_paste" => AdapterAction::UniversalPaste,
                     _ => return Err("err invalid adapter action\n".into()),
@@ -689,9 +692,10 @@ impl SessionState {
                 )
             }
             Some("omarchy-float-resize") => {
-                let Some([id, width, height]) = exact_args::<3>(&mut parts) else {
-                    return Err("err usage: omarchy-float-resize WINDOW_ID WIDTH HEIGHT\n".into());
-                };
+                let [id, width, height] = required_args::<3>(
+                    &mut parts,
+                    "err usage: omarchy-float-resize WINDOW_ID WIDTH HEIGHT\n",
+                )?;
                 let id = parse_window_id(id)?;
                 let (Ok(width), Ok(height)) = (width.parse::<u32>(), height.parse::<u32>()) else {
                     return Err("err invalid resize size\n".into());
@@ -712,9 +716,10 @@ impl SessionState {
                 format!("ok wm-float-resize {id} {width} {height}\n")
             }
             Some("omarchy-float-move") => {
-                let Some([id, x, y]) = exact_args::<3>(&mut parts) else {
-                    return Err("err usage: omarchy-float-move WINDOW_ID X Y\n".into());
-                };
+                let [id, x, y] = required_args::<3>(
+                    &mut parts,
+                    "err usage: omarchy-float-move WINDOW_ID X Y\n",
+                )?;
                 let id = parse_window_id(id)?;
                 let (Ok(x), Ok(y)) = (x.parse::<i32>(), y.parse::<i32>()) else {
                     return Err("err invalid move position\n".into());
@@ -733,9 +738,10 @@ impl SessionState {
                 format!("ok wm-float-move {id} {x} {y}\n")
             }
             Some("omarchy-float-move-rel") => {
-                let Some([id, dx, dy]) = exact_args::<3>(&mut parts) else {
-                    return Err("err usage: omarchy-float-move-rel WINDOW_ID DX DY\n".into());
-                };
+                let [id, dx, dy] = required_args::<3>(
+                    &mut parts,
+                    "err usage: omarchy-float-move-rel WINDOW_ID DX DY\n",
+                )?;
                 let id = parse_window_id(id)?;
                 let (Ok(dx), Ok(dy)) = (dx.parse::<i32>(), dy.parse::<i32>()) else {
                     return Err("err invalid move delta\n".into());
@@ -768,18 +774,18 @@ impl SessionState {
                 format!("ok wm-float-move-rel {id} {dx} {dy}\n")
             }
             Some("omarchy-float-center") => {
-                let Some([value]) = exact_args::<1>(&mut parts) else {
-                    return Err("err usage: omarchy-float-center WINDOW_ID\n".into());
-                };
+                let [value] =
+                    required_args::<1>(&mut parts, "err usage: omarchy-float-center WINDOW_ID\n")?;
                 let id = parse_window_id(value)?;
                 let key = self.float_wm_window(id)?;
                 self.wm_handle_command(WmCommand::CenterFloat(Some(key)));
                 format!("ok wm-float-center {id}\n")
             }
             Some("omarchy-alter-zorder") => {
-                let Some([id, mode]) = exact_args::<2>(&mut parts) else {
-                    return Err("err usage: omarchy-alter-zorder WINDOW_ID top|bottom\n".into());
-                };
+                let [id, mode] = required_args::<2>(
+                    &mut parts,
+                    "err usage: omarchy-alter-zorder WINDOW_ID top|bottom\n",
+                )?;
                 let id = parse_window_id(id)?;
                 let top = match mode {
                     "top" => true,
@@ -794,9 +800,10 @@ impl SessionState {
                 format!("ok wm-alter-zorder {id} {mode}\n")
             }
             Some("omarchy-resize-window") => {
-                let Some([id, dx, dy]) = exact_args::<3>(&mut parts) else {
-                    return Err("err usage: omarchy-resize-window WINDOW_ID DX DY\n".into());
-                };
+                let [id, dx, dy] = required_args::<3>(
+                    &mut parts,
+                    "err usage: omarchy-resize-window WINDOW_ID DX DY\n",
+                )?;
                 let id = parse_window_id(id)?;
                 let (Ok(dx), Ok(dy)) = (dx.parse::<i32>(), dy.parse::<i32>()) else {
                     return Err("err invalid resize delta\n".into());

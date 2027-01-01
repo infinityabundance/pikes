@@ -63,6 +63,14 @@ pub struct WindowEntry {
     pub opaque: bool,
 }
 
+fn split_fields<'a>(value: &'a str, len: usize, what: &str) -> Result<Vec<&'a str>, String> {
+    let fields: Vec<&str> = value.split(',').collect();
+    if fields.len() != len {
+        return Err(format!("malformed {what}"));
+    }
+    Ok(fields)
+}
+
 pub fn valid_window_tag(tag: &str) -> bool {
     !tag.is_empty()
         && tag.len() <= 32
@@ -536,6 +544,13 @@ pub fn diff_state_events(previous: &Snapshot, next: &Snapshot) -> Vec<StateEvent
     events
 }
 
+fn parse_u64_digits(value: &str, max_len: usize, what: &str) -> Result<u64, String> {
+    if value.is_empty() || value.len() > max_len || !value.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(format!("invalid {what}"));
+    }
+    value.parse::<u64>().map_err(|_| format!("invalid {what}"))
+}
+
 pub fn parse_u32_digits(value: &str, max: u32, what: &str) -> Result<u32, String> {
     if value.is_empty() || value.len() > 10 || !value.bytes().all(|b| b.is_ascii_digit()) {
         return Err(format!("invalid {what}"));
@@ -729,17 +744,7 @@ pub fn parse_state_response(response: &str) -> Result<Snapshot, String> {
         match key {
             "v" => version = Some(parse_u32_digits(value, 16, "version")?),
             "state_generation" => {
-                if value.is_empty()
-                    || value.len() > 20
-                    || !value.bytes().all(|b| b.is_ascii_digit())
-                {
-                    return Err("invalid state_generation".to_string());
-                }
-                generation = Some(
-                    value
-                        .parse::<u64>()
-                        .map_err(|_| "invalid state_generation".to_string())?,
-                );
+                generation = Some(parse_u64_digits(value, 20, "state_generation")?);
             }
             "session_id" => {
                 session_id = Some(validate_token(value, MAX_TOKEN_BYTES, "session_id")?)
@@ -825,10 +830,7 @@ pub fn parse_state_response(response: &str) -> Result<Snapshot, String> {
                 if specials.len() >= MAX_SPECIAL_WORKSPACES {
                     return Err("too many special workspaces".to_string());
                 }
-                let fields: Vec<&str> = value.split(',').collect();
-                if fields.len() != 4 {
-                    return Err("malformed special_entry".to_string());
-                }
+                let fields = split_fields(value, 4, "special_entry")?;
                 let workspace = parse_u32_digits(fields[0], MAX_WORKSPACES, "special workspace")?;
                 if !valid_special_name(fields[1]) {
                     return Err("invalid special workspace name".to_string());
@@ -909,10 +911,7 @@ pub fn parse_state_response(response: &str) -> Result<Snapshot, String> {
                 });
             }
             "usable_area" => {
-                let fields: Vec<&str> = value.split(',').collect();
-                if fields.len() != 4 {
-                    return Err("malformed usable_area".to_string());
-                }
+                let fields = split_fields(value, 4, "usable_area")?;
                 let x = parse_u32_digits(fields[0], MAX_DIM, "usable x")? as i32;
                 let y = parse_u32_digits(fields[1], MAX_DIM, "usable y")? as i32;
                 let width = parse_u32_digits(fields[2], MAX_DIM, "usable width")?;
@@ -923,10 +922,7 @@ pub fn parse_state_response(response: &str) -> Result<Snapshot, String> {
                 if layers.len() >= MAX_LAYERS {
                     return Err("too many layer entries".to_string());
                 }
-                let fields: Vec<&str> = value.split(',').collect();
-                if fields.len() != 10 {
-                    return Err("malformed layer entry".to_string());
-                }
+                let fields = split_fields(value, 10, "layer entry")?;
                 let key = validate_key(fields[0])?;
                 if layers.iter().any(|layer| layer.key == key) {
                     return Err("duplicate layer key".to_string());
@@ -958,10 +954,7 @@ pub fn parse_state_response(response: &str) -> Result<Snapshot, String> {
                 });
             }
             "layer_pid" => {
-                let fields: Vec<&str> = value.split(',').collect();
-                if fields.len() != 2 {
-                    return Err("malformed layer_pid".to_string());
-                }
+                let fields = split_fields(value, 2, "layer_pid")?;
                 let key = validate_key(fields[0])?;
                 let pid = parse_u32_digits(fields[1], u32::MAX, "layer pid")?;
                 let layer = layers
@@ -974,10 +967,7 @@ pub fn parse_state_response(response: &str) -> Result<Snapshot, String> {
                 if windows.len() >= MAX_WINDOWS {
                     return Err("too many window entries".to_string());
                 }
-                let fields: Vec<&str> = value.split(',').collect();
-                if fields.len() != 10 {
-                    return Err("malformed window entry".to_string());
-                }
+                let fields = split_fields(value, 10, "window entry")?;
                 let key = validate_key(fields[0])?;
                 let ws = parse_u32_digits(fields[1], MAX_WORKSPACES, "window workspace")?;
                 if ws == 0 {
@@ -1020,22 +1010,11 @@ pub fn parse_state_response(response: &str) -> Result<Snapshot, String> {
                 let Some((pending_key, index)) = pending_meta.take() else {
                     return Err("window_meta without window".to_string());
                 };
-                let fields: Vec<&str> = value.split(',').collect();
-                if fields.len() != 4 {
-                    return Err("malformed window_meta".to_string());
-                }
+                let fields = split_fields(value, 4, "window_meta")?;
                 if fields[0] != pending_key {
                     return Err("window_meta key mismatch".to_string());
                 }
-                if fields[1].is_empty()
-                    || fields[1].len() > 20
-                    || !fields[1].bytes().all(|b| b.is_ascii_digit())
-                {
-                    return Err("invalid window_meta id".to_string());
-                }
-                let id: u64 = fields[1]
-                    .parse()
-                    .map_err(|_| "invalid window_meta id".to_string())?;
+                let id: u64 = parse_u64_digits(fields[1], 20, "window_meta id")?;
                 if id == 0 {
                     return Err("window_meta id must be non-zero".to_string());
                 }
@@ -1073,10 +1052,7 @@ pub fn parse_state_response(response: &str) -> Result<Snapshot, String> {
                 windows[index].tags = tags;
             }
             "window_pin" => {
-                let fields: Vec<&str> = value.split(',').collect();
-                if fields.len() != 2 {
-                    return Err("malformed window_pin".to_string());
-                }
+                let fields = split_fields(value, 2, "window_pin")?;
                 let key = validate_key(fields[0])?;
                 let pinned = parse_bool01(fields[1], "window pinned")?;
                 let window = windows
@@ -1086,10 +1062,7 @@ pub fn parse_state_response(response: &str) -> Result<Snapshot, String> {
                 window.pinned = pinned;
             }
             "window_opacity" => {
-                let fields: Vec<&str> = value.split(',').collect();
-                if fields.len() != 4 {
-                    return Err("malformed window_opacity".to_string());
-                }
+                let fields = split_fields(value, 4, "window_opacity")?;
                 let key = validate_key(fields[0])?;
                 let active = parse_u32_digits(fields[1], 1000, "window opacity")? as u16;
                 let inactive = parse_u32_digits(fields[2], 1000, "window opacity")? as u16;
@@ -1103,10 +1076,7 @@ pub fn parse_state_response(response: &str) -> Result<Snapshot, String> {
                 window.opaque = opaque;
             }
             "window_pid" => {
-                let fields: Vec<&str> = value.split(',').collect();
-                if fields.len() != 2 {
-                    return Err("malformed window_pid".to_string());
-                }
+                let fields = split_fields(value, 2, "window_pid")?;
                 let key = validate_key(fields[0])?;
                 let pid = parse_u32_digits(fields[1], u32::MAX, "window pid")?;
                 let window = windows

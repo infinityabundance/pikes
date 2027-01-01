@@ -21400,3 +21400,36 @@ Omarchy edit, no diagnose schema change (`field_count=76`), no minification.
 - **Reverse if:** global dispatch emits events for unmatched/invalid targets or
   bypasses lock/WM guards; monitor events fabricate identity or replay on static
   output; version output claims Hyprland identity; adapter SLOC exceeds ceiling.
+
+## D272 — Measured behavior-preserving consolidation for binds and protocol headroom
+
+- **Decision.** Create real architectural headroom for the next compatibility
+  slices by eliminating structural duplication, without changing any accepted
+  input, reply/error literal, validation order, wire format or event ordering:
+  - `session/mod.rs`: one `send_worker_message` / `send_worker_message_files`
+    state machine (queue → direct send → WouldBlock enqueue → error) plus
+    `snapshot_files` shared by Present/Remove/Hello/Scene/Arena, preserving
+    descriptor borrowing/cloning, `note_worker_send` and state-effect ordering.
+  - `session/control.rs`: `required_args` replacing 21 repeated usage guards.
+  - `session/adapter_ipc.rs`: `pending_install` shared by rec/cfg/wl/env/action.
+  - `pikes-compat-lua.rs`: `take_line`, `run_ctl_action` and
+    `commit_runtime_swap` factoring the identical outbound line, ctl action and
+    reload/normal runtime swap paths (including reload-only `config.reloaded`
+    and startup barrier semantics).
+  - `compat_adapter/protocol.rs`: `extended_prop`, `require_runtime_fields`,
+    unified skip accounting and single candidate construction.
+  - `compat_adapter/state.rs`: `split_fields` and `parse_u64_digits`.
+  - `pikes-compat-hypr.rs`: `xdg_runtime_dir` and `remove_request_client`.
+  No ceilings revised, no tests or fixtures altered.
+- **Alternatives.** Raising ceilings (rejected); compressing code or removing
+  checks/comments (rejected); performing consolidation together with new
+  features in one slice (rejected: separate reviewable, behavior-preserving
+  pass).
+- **Acceptance.** `./lab/run fmt`; focused `pikes-compat-hypr` 35/0,
+  `pikes-compat-lua` 4/0, `compat_lua_adapter` 91/0, `hypr_ipc_adapter` 36/0,
+  `omarchy_commands` 13/0, `wm` 31/0; `ipc_consumer_audit.sh` PASS
+  `rows=107 citations=188 ... verdict=PASS`; full `./lab/run test`
+  1,037/0/61; budget PASS: authority 52,159/52,400, adapter Rust
+  13,304/13,450, deployment 72,365/72,800; targeted clippy clean.
+- **Reverse if:** any accepted input, reply string, validation order, event
+  ordering, descriptor handling or log line differs from the prior behavior.

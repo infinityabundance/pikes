@@ -20126,3 +20126,20 @@ no host devices, no Python). Artifacts are fresh under `lab/artifacts/`.
   remain open); `j/version` `compositor_query_ready` in the rebuilt QEMU
   comparison workload was not rerun; inventory now 64 Implemented / 16 Partial
   / 27 Missing, 0 Verified parity.
+
+## D272 — Measured behavior-preserving consolidation for binds and protocol headroom
+
+- **Validation actually run.** Subagent consolidation independently reviewed;
+  `./lab/run fmt` exit 0; focused targets inside lab: `pikes-compat-hypr` 35/0,
+  `pikes-compat-lua` 4/0, `compat_lua_adapter` 91/0, `hypr_ipc_adapter` 36/0,
+  `omarchy_commands` 13/0, `wm` 31/0 and `sh /pikes/lab/ipc_consumer_audit.sh`
+  `rows=107 citations=188 content_matches=107 citation_matches=188
+  evidence_symbols=46 uncovered_dynamic=0 uncovered_companion=0
+  pinned_quickshell=0.3.2 verdict=PASS`; full `./lab/run test` PASS
+  (`test-1798810668`, 67 s, peak 538,624,000 B, oom_kill 0) 1,037/0/61;
+  `./lab/run budget` PASS: authority 52,159/52,400 (241 headroom, from 52,294),
+  adapter Rust 13,304/13,450 (146 headroom, from 13,435), lua shim
+  2,201/2,250, renderer 2,397/2,400, deployment 72,365/72,800,
+  `budget_verdict=PASS` (`budget-1798810737`); targeted clippy clean.
+- **Non-claims.** No behavior change intended or claimed; freed SLOC is headroom
+  for measured feature work (binds metadata slice next), not a feature.
