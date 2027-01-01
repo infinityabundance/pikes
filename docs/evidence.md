@@ -19771,3 +19771,32 @@ no host devices, no Python). Artifacts are fresh under `lab/artifacts/`.
   `f0e715d2…`; `git apply --check -p1` PASS against a pinned fixture shell
   copy; `qmlformat` parsed all eight changed files; `deploy/validate.sh`
   PASS=151. Expanded patch not live-visual-verified.
+
+## D257 — live Pikes image rebuild, client JSON defaults and stock commands
+
+- **What changed.** `src/compat_adapter/hypr_ipc.rs` client/activewindow JSON
+  adds truthful default fields (visible/acceptsInput/xwayland/etc.) after the
+  existing `mapped:true` fields; unit assertions added. Pikes and comparison
+  candidate package locks gain `playerctl`, `upower`, `wayland-utils` and the
+  upower closure (`libimobiledevice`, `libimobiledevice-glue`, `libplist`,
+  `libusbmuxd`, `libtatsu`, `openssl-3`); matching artifact-lock rows copied
+  from the pinned oracle lock; lock SHA-256s/ARGs/deployment locks/README
+  updated (`packages.lock` `b29d0153…`, artifact lock `f5fcf2f7…`, 382 rows).
+- **Validation actually run.** `cargo test --bin pikes-compat-hypr` PASS 32/0;
+  `--test hypr_ipc_adapter` PASS 34/0; `cargo fmt --check` PASS;
+  `sh deploy/pikes/scripts/build-context.sh` staged release context;
+  `docker compose -f deploy/pikes/compose.yaml build` PASSED with digest
+  verification and new packages; live recreate booted `result=RAN` with
+  `theme_source=persisted`, `font_seed=skipped font_persisted=yes`,
+  `lock_shadow_bindmount=yes`, `lua_startup_complete=yes`; container binary
+  checks show `/usr/sbin/playerctl`, `/usr/sbin/upower`,
+  `/usr/sbin/wayland-info`; live guest commands wrote
+  `wayland-info` (18 interfaces), `hyprctl -j clients` with new fields,
+  `workspaces` (1 active/occupied entry); oracle reference has 71 interfaces
+  (53 missing in Pikes recorded in TODO). `deploy/validate.sh` PASS=151;
+  `./lab/run budget` PASS (budget-1798800099; authority 52,378/52,400,
+  renderer 2,397/2,400, adapter 13,339/13,450, deployment 72,619/72,800,
+  stripped deployment 6,427,384/6,650,000 B).
+- **Non-claims.** No live lock/PAM re-test in this rebuild (previous live
+  proof stands); no visual parity claim for expanded QML fallbacks; no
+  differential parity claim; comparison/harness images remain NOT RUN.

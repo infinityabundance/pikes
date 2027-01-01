@@ -218,6 +218,23 @@ Root causes found and fixed in the standalone desktop:
   `yyjson` are now pinned in the candidate/Pikes package locks (exact
   versions in `packages.lock`); `omarchy launch about` opens the stock About
   TUI instead of failing with `xdg-terminal-exec: not found`.
+- **Stock command dependency audit (D257).** Diffing the oracle and Pikes
+  pinned package locks showed `playerctl` (stock media widgets), `upower`
+  (battery/power panels and scripts) and `wayland-utils` (`wayland-info`) were
+  absent from the standalone/candidate closure. They are now pinned in both
+  Pikes and comparison-candidate package and artifact locks with their pinned
+  transitive closure (`libimobiledevice`, `libimobiledevice-glue`, `libplist`,
+  `libusbmuxd`, `libtatsu`, `openssl-3`); the rebuilt live image provides
+  `/usr/sbin/playerctl`, `/usr/sbin/upower` and `/usr/sbin/wayland-info`.
+  Remaining reference-only packages are Hyprland/QEMU/waybar/old-toolkit
+  closure and are not stock Quickshell runtime commands; no other stock
+  command gap was identified in the audited scripts.
+- **Expanded software-renderer fallbacks.** The deployment patch now also
+  covers Toast thumbnails/icons, symbolic tray icons, BackgroundIntro theme
+  transitions (opacity crossfade), LockView wallpaper wash, Bar poof cloud and
+  Avatar image, and adds the missing `import Quickshell` in LockView. The
+  rebuilt standalone image applied the patch and booted `result=RAN`; this is
+  not yet a visual parity claim for those effects.
 
 A bounded sampler writes top CPU processes, load and Pikes counters to
 `evidence/activity.log`, and the Hyprland adapter logs the peer pid of

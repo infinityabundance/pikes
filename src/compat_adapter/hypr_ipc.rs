@@ -741,7 +741,8 @@ fn push_window_json(
     }
     let _ = write!(
         out,
-        "],\"hidden\":false,\"mapped\":true,\"focusHistoryID\":{focus_history_id},\"stableId\":\"{}\"}}",
+        "],\"hidden\":false,\"mapped\":true,\"visible\":{},\"acceptsInput\":true,\"xwayland\":false,\"pinFullscreened\":false,\"fullscreenHandler\":\"default\",\"allowedOverFullscreen\":true,\"grouped\":[],\"swallowing\":\"0x0\",\"inhibitingIdle\":false,\"xdgTag\":\"\",\"xdgDescription\":\"\",\"contentType\":\"none\",\"tearingHint\":false,\"focusHistoryID\":{focus_history_id},\"stableId\":\"{}\"}}",
+        window.visible,
         window.id
     );
 }
@@ -2318,6 +2319,9 @@ mod tests {
         assert!(clients.contains("\"at\":[0,0],\"size\":[160,240]"));
         assert!(clients.contains("\"floating\":false,\"fullscreen\":0,\"fullscreenClient\":0"));
         assert!(clients.contains("\"focusHistoryID\":1"));
+        assert!(clients.contains("\"visible\":true,\"acceptsInput\":true,\"xwayland\":false"));
+        assert!(clients.contains("\"fullscreenHandler\":\"default\""));
+        assert!(clients.contains("\"visible\":false"));
         assert!(clients.contains("\"stableId\":\"1\""));
         assert!(clients.contains("\"address\":\"0x2\""));
         assert!(clients.contains("beta\\\"title\\\\x"));

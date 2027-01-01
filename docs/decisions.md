@@ -20947,3 +20947,30 @@ Omarchy edit, no diagnose schema change (`field_count=76`), no minification.
 - **Reverse if:** any fallback alters GPU behaviour, any patch copy diverges,
   or a fallback hides content instead of providing an approximate software
   rendering.
+
+## D257 — truthful client JSON defaults and stock command dependency closure
+
+- **Decision.** Add the missing truthful Hyprland default fields to
+  `clients`/`activewindow` JSON (`visible`, `acceptsInput`, `xwayland`,
+  `pinFullscreened`, `fullscreenHandler`, `allowedOverFullscreen`, `grouped`,
+  `swallowing`, `inhibitingIdle`, `xdgTag`, `xdgDescription`, `contentType`,
+  `tearingHint`) in the external compatibility adapter only, while keeping
+  existing field order/substrings stable for consumers. Pin the audited stock
+  command dependencies `playerctl`, `upower` and `wayland-utils` plus the
+  upower closure (`libimobiledevice`, `libimobiledevice-glue`, `libplist`,
+  `libusbmuxd`, `libtatsu`, `openssl-3`) in both Pikes and candidate package
+  and artifact locks; keep those locks identical and update all hashes/ARGs.
+- **Alternatives.** Changing workspace nested-object shape immediately
+  (rejected: broad consumer/test churn without consumer need, recorded as a
+  remaining differential); adding only `playerctl`/`upower` names without
+  closure (rejected: dependency resolution would fail digest/lock checks);
+  leaving stock media/power panels broken (rejected).
+- **Acceptance.** Adapter unit/bin tests 32/0 and `hypr_ipc_adapter` 34/0;
+  rebuilt Pikes image built with digest verification, booted `result=RAN` with
+  persisted theme/font/background and expanded QML patch applied; live binaries
+  `/usr/sbin/playerctl`, `/usr/sbin/upower`, `/usr/sbin/wayland-info` present;
+  live `hyprctl -j clients` includes the added fields; `deploy/validate.sh`
+  PASS=151; `./lab/run budget` PASS (adapter SLOC 13,339/13,450, deployment
+  72,619/72,800).
+- **Reverse if:** any added field claims a capability Pikes does not have,
+  package/artifact locks diverge, or a stock command dependency is removed.

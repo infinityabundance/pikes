@@ -3888,6 +3888,17 @@ claim without evidence. Keep classifications honest and the authority razor-thin
   runtime_ended=no`, `lua_startup_complete=yes line=event startup_complete
   ok=5 error=0`, `session_ready=yes`, `result=RAN`. The remaining stock
   command dependency audit (beyond `systemd-cat`) stays open below.
+  **D257 stock command dependency audit (partial):** diffing reference and
+  standalone package locks plus direct binary checks found missing
+  `playerctl`, `upower`, `wayland-utils` (and upower's
+  libimobiledevice/openssl-3 closure) in Pikes/candidate; all are now pinned in
+  both package and artifact locks and verified present in the rebuilt live
+  image (`/usr/sbin/playerctl`, `/usr/sbin/upower`, `/usr/sbin/wayland-info`),
+  where `wayland-info` reports 18 offered interfaces. `canberra`/`paplay`/
+  `sound-theme` are not referenced by the audited stock scripts; remaining
+  reference-only closure is Hyprland/QEMU/waybar/old toolkit and is not a
+  stock Quickshell runtime command. Audit is not yet exhaustive over every
+  optional Omarchy helper script.
 - [ ] **Remaining software-renderer QML fallbacks.** Audit remaining stock shell
   `MultiEffect` sites (notification photos/mono, lock view, tray colourisation,
   background intros/theme transitions, bar glass); add conditional fallback
@@ -4009,10 +4020,33 @@ claim without evidence. Keep classifications honest and the authority razor-thin
   `omarchy-background` and `omarchy-bar`, records clients/activewindow/binds/
   protocols/workspaces after a settle delay, and performs a bounded clean
   reload if a TCG first-boot config timeout leaves the stock error overlay
-  (`config_reload_attempts=0 config_errors=none` on the settled run). Still
+  (`config_reload_attempts=0 config_errors=none` on the settled run). **Live
+  response differential (same session state):** `hyprctl -j workspaces` on
+  Pikes now returns one active/occupied entry matching Hyprland's
+  `workspace_count=1` (status `workspace_count=10` remains shortcut capacity,
+  not the JSON measurement); `hyprctl clients`/`activewindow` geometry and
+  fields `at/size/class/title/pid/fullscreen/floating/pinned/tags/hidden/mapped`
+  match the reference, and the adapter now emits the missing truthful
+  Hyprland default fields (`visible`, `acceptsInput`, `xwayland`,
+  `pinFullscreened`, `fullscreenHandler`, `allowedOverFullscreen`, `grouped`,
+  `swallowing`, `inhibitingIdle`, `xdgTag`, `xdgDescription`, `contentType`,
+  `tearingHint`). Remaining reference-shape differences recorded for later
+  work: workspace entries lack `address/type/lastwindow/lastwindowtitle/
+  ispersistent`, nested workspace objects lack `address/type`, monitors differ
+  in available modes/hardware fields, and Pikes advertises 18 Wayland
+  interfaces against the oracle's 71 (measured `wayland-info`; missing
+  interface list includes `wp_cursor_shape_manager_v1`, `wp_viewporter`,
+  `wp_fractional_scale_manager_v1`, `wp_presentation`, `wp_single_pixel_buffer_manager_v1`,
+  `zwlr_data_control_manager_v1`/`ext_data_control_manager_v1`,
+  `zwp_linux_dmabuf_v1`, `xdg_activation_v1`, `xdg_wm_dialog_v1`,
+  `zwp_text_input_manager_v3`, `zwp_keyboard_shortcuts_inhibit_manager_v1`,
+  `zwp_pointer_constraints_v1`, `zwp_relative_pointer_manager_v1`,
+  `zwp_pointer_gestures_v1`, `zwlr_virtual_pointer_manager_v1`,
+  `zwp_virtual_keyboard_manager_v1`, `zwlr_screencopy_manager_v1`,
+  `ext_image_copy_capture_manager_v1`, `xwayland_shell_v1`). Still
   open: comparison/harness image builds and live comparison run, the named
-  workflow rows, Pikes protocol inventory vs 71 reference interfaces, and
-  differential parity claims (none claimed).
+  workflow rows, protocol closure, and differential parity claims (none
+  claimed).
 - [ ] **Fair timing comparison in the same emulator.** Time menu open, workspace
   switch and wallpaper change on Hyprland and Pikes under identical emulated
   hardware, reporting medians and tail observations honestly (emulator/TCG

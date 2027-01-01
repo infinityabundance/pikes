@@ -167,6 +167,8 @@ libgudev	238-4	libgudev-238-4-x86_64.pkg.tar.zst	9a78afc58dbf41dd2af33e9c8a6cfb7
 libhwasan	16.2.1+r23+gd564253eb6c8-1	libhwasan-16.2.1+r23+gd564253eb6c8-1-x86_64.pkg.tar.zst	299ad02f954643c8b0fb919b0d545ebba34816f0facc673399f79252b33ec018	core
 libice	1.1.2-1	libice-1.1.2-1-x86_64.pkg.tar.zst	bb613be39e5bc1707a39f895c178674bbda52f022da51612e7a10a386608e107	extra
 libidn2	2.3.8-1	libidn2-2.3.8-1-x86_64.pkg.tar.zst	1749bdd4c395913df18c57fdd42820d3de88738b7163b7aa254d13e3da7b1d9d	core
+libimobiledevice	1.4.0-3	libimobiledevice-1.4.0-3-x86_64.pkg.tar.zst	1864c7832ae8f6180a12f35dc4d88e5f74b49d13b9c6830531543641b23b11cb	extra
+libimobiledevice-glue	1.3.2-1	libimobiledevice-glue-1.3.2-1-x86_64.pkg.tar.zst	f20da2280b05f04e9209ebf2ee88cb3a02868ae21b27679e077daa97251189b6	extra
 libinput	1.33.1-1	libinput-1.33.1-1-x86_64.pkg.tar.zst	c42b54966ea64ce6607acf5efb2887907e85d3cc9e2a0a9a870c794f3887c174	extra
 libjpeg-turbo	3.2.1-1	libjpeg-turbo-3.2.1-1-x86_64.pkg.tar.zst	b0e3dc653a4457257633ded3f06267469c89d0b82aa14aa59fa01a0a38554b88	extra
 libjxl	0.13.0-1	libjxl-0.13.0-1-x86_64.pkg.tar.zst	8ff0f4c45e6692ab6ebc3c9f93ea9cf6ced260afc72c7ad5e25cb99acafe33d5	extra
@@ -193,6 +195,7 @@ libp11-kit	0.26.6-1	libp11-kit-0.26.6-1-x86_64.pkg.tar.zst	d7aeee5e9f20e0af6d682
 libpcap	1.11.1-1	libpcap-1.11.1-1-x86_64.pkg.tar.zst	70482ef1b1a33f0b465f7eba7b7aea3fc7fdd0f3f5b3ef3f442fdbbbfda763dd	core
 libpciaccess	0.19.1-1	libpciaccess-0.19.1-1-x86_64.pkg.tar.zst	8a13f0cca694a6e833205ef3399ceb7df99b0535cbd6826fabb36e497eeae2c4	extra
 libpipewire	1:1.6.12-1	libpipewire-1:1.6.12-1-x86_64.pkg.tar.zst	5369c9a0421dcb4914efbafd786b02647907ae1a135eb7e0ebc4c2d6d41eb334	extra
+libplist	2.7.0-3	libplist-2.7.0-3-x86_64.pkg.tar.zst	3bfa58c10996d9ba38e03a61b6cc9c1e5c5cd02ab12e26bce96649cb35431e3c	extra
 libpng	1.6.59-1	libpng-1.6.59-1-x86_64.pkg.tar.zst	c25e3f039aa598e65d01ee4404cb4a83b383b53b483a7b8627e391cc2c036de1	extra
 libproxy	0.5.12-1	libproxy-0.5.12-1-x86_64.pkg.tar.zst	d8c945f0acc851077b4dc68a653478100a6e50133dc927ec9a86796c6916abea	extra
 libpsl	0.21.5-2	libpsl-0.21.5-2-x86_64.pkg.tar.zst	e07925c2487bd7deffdd57808b19561e80a4cb25a33e51dbd94efb673bc81944	core
@@ -211,6 +214,7 @@ libstdc++	16.2.1+r23+gd564253eb6c8-1	libstdc++-16.2.1+r23+gd564253eb6c8-1-x86_64
 libstemmer	3.2.1-1	libstemmer-3.2.1-1-x86_64.pkg.tar.zst	17f55b338b1c1f4b7d2196af36d5ef2f842cc4c48bbcad5664402d3499229588	extra
 libsysprof-capture	51.0-1	libsysprof-capture-51.0-1-x86_64.pkg.tar.zst	4076158a6db4137615c241a7019309f8be3ceab9e5f91291385c4fb41a7c2921	extra
 libtasn1	4.21.0-1	libtasn1-4.21.0-1-x86_64.pkg.tar.zst	00e50489d3c00951380d578cf89ebd7d7a38d97269e7ca9ccc9cde146f1e21da	core
+libtatsu	1.0.5-1	libtatsu-1.0.5-1-x86_64.pkg.tar.zst	3151e7443850fd811e88d7cd7e6606b234f69f95f06ef79fa9f601cee3f85714	extra
 libthai	0.1.30-1	libthai-0.1.30-1-x86_64.pkg.tar.zst	890798f30ac72d0ca3b59dc5fe8eebe8f923bf09bdb1bc2ec75bc200d7aa70a2	extra
 libtiff	4.7.2-2	libtiff-4.7.2-2-x86_64.pkg.tar.zst	d08440599d808813057851b32dbffd6991d841f5d4efb4c1b75822e2b07c7ea9	extra
 libtirpc	1.3.8-1	libtirpc-1.3.8-1-x86_64.pkg.tar.zst	4861eac60e6daffdf02366a09fc559ffe456e987410362793cd7faf91be22b30	core
@@ -222,6 +226,7 @@ libunistring	1.5-1	libunistring-1.5-1-x86_64.pkg.tar.zst	9c3d80e025bad5e7ae89df3
 libunwind	1.8.3-1	libunwind-1.8.3-1-x86_64.pkg.tar.zst	7a3106a1ec551d3047bfad524b3a7078058234047292a8fdf8cb5cb481bda5af	extra
 liburing	2.15-1	liburing-2.15-1-x86_64.pkg.tar.zst	ceaf9e41bcd5cb06efcffbc90a39628b7a5cae5490c5e6db810a792450070ad2	extra
 libusb	1.0.30-1	libusb-1.0.30-1-x86_64.pkg.tar.zst	8b75816afbb316dc92110d9ac542df3e20d9550fe949a1a1402b25366c0a2c6d	core
+libusbmuxd	2.1.1-2	libusbmuxd-2.1.1-2-x86_64.pkg.tar.zst	dcb2b0842a3f924142550704f4b968311c427dfe75b46da9c77b5906049a5a3f	extra
 libutf8proc	2.12.0-1	libutf8proc-2.12.0-1-x86_64.pkg.tar.zst	297205aba0d093921dbfbc70b9ecf7359838f0c3418b6265af960aed12bfd072	extra
 libverto	0.3.2-6	libverto-0.3.2-6-x86_64.pkg.tar.zst	d0965b1b256e330e300c2bc3c699afa24f2d800dc476541039d452b606309496	core
 libvorbis	1.3.7-4	libvorbis-1.3.7-4-x86_64.pkg.tar.zst	3aea2a31212fe7aa9f3d8922e8f71c2608d6260e8af0b7c1b5da790786763089	extra
@@ -281,6 +286,7 @@ numactl	2.0.19-1	numactl-2.0.19-1-x86_64.pkg.tar.zst	699bce74daee11fa49de93999ba
 omarchy-themes-backgrounds	2026.12.21-1	omarchy-themes-backgrounds-2026.12.21-1-any.pkg.tar.zst	4793d4a7f9630460bf5330ac67e869e6e786b11a738d23f287c1a6c1f13a10e2	omarchy
 oniguruma	6.9.10-3	oniguruma-6.9.10-3-x86_64.pkg.tar.zst	ddbd116d1f55dc36cab4ce538367c0557de308eb2017304636b4e15f365825fb	extra
 openssl	4.1.1-1	openssl-4.1.1-1-x86_64.pkg.tar.zst	bcacca8db9a301e33791efa8405daddec9de78c3b046b9633d5d1516b1aa0dd1	core
+openssl-3	3.5.10-1	openssl-3-3.5.10-1-x86_64.pkg.tar.zst	7a8b11b3bebb6ede03ec08b48ea15a954fc46b1f825bba9181adc1f4b82b7ca5	core
 opus	1.6.1-1	opus-1.6.1-1-x86_64.pkg.tar.zst	191b1f303950e184bdbe12105d8cb06e69e727e8f9160cfdcf33105f70d05b46	extra
 orc	0.4.44-1	orc-0.4.44-1-x86_64.pkg.tar.zst	87bf68a92af1281feacdccd04f9e3a8494e1da19adc76f2fd3b7080c316f8db5	extra
 p11-kit	0.26.6-1	p11-kit-0.26.6-1-x86_64.pkg.tar.zst	64c16ca1b6eba940050eb774f9a69baaa739bb034d31b083bf1472e299b3081e	core
@@ -300,6 +306,7 @@ pipewire	1:1.6.12-1	pipewire-1:1.6.12-1-x86_64.pkg.tar.zst	46f2f6a21b2ca36d730b8
 pipewire-audio	1:1.6.12-1	pipewire-audio-1:1.6.12-1-x86_64.pkg.tar.zst	63483ed260d32539795f7d7fd0f5d83427c2ac48e7f01d3fc9751d8e5d35b1f7	extra
 pipewire-pulse	1:1.6.12-1	pipewire-pulse-1:1.6.12-1-x86_64.pkg.tar.zst	333cf83f93760ea256b0a97d9a306c02786a2071816c0dabe6653f2efee98abd	extra
 pixman	0.46.4-1	pixman-0.46.4-1-x86_64.pkg.tar.zst	e87e665d25a2230a178d8490202e1d677fde5908f68ebedf7d987308fc26fcb6	extra
+playerctl	2.4.1-5	playerctl-2.4.1-5-x86_64.pkg.tar.zst	fa6f327318ef543d8ed33818c62f8aaa011f4b352a4f8e90892cfd3c1c004b80	extra
 polkit	128-2	polkit-128-2-x86_64.pkg.tar.zst	88f441152eaa917224e44c8220908abc1dd85d6bb83a9e52152ca2fefd3525a2	extra
 popt	1.19-2	popt-1.19-2-x86_64.pkg.tar.zst	877635962b604efa79409c3d423f4fdffc4868776af3e0e804cc94a0b57ca151	core
 procps-ng	4.0.8-1	procps-ng-4.0.8-1-x86_64.pkg.tar.zst	390b3f2a820e47f666a423aaf09ca5253d6b1ed07f99cd9f25231393f4443678	core
@@ -342,12 +349,14 @@ tslib	1.24-1	tslib-1.24-1-x86_64.pkg.tar.zst	8b32452dc81f79e48c1dfbf1bd594a3ba37
 ttf-dejavu	2.37+18+g9b5d1b2f-8	ttf-dejavu-2.37+18+g9b5d1b2f-8-any.pkg.tar.zst	d46da489e776dd3d74def85d6d613509db408e9de7a7e3445c63832fd3798e65	extra
 ttf-jetbrains-mono-nerd	3.5.1-2	ttf-jetbrains-mono-nerd-3.5.1-2-any.pkg.tar.zst	501bc632e2dfa0dbb211be88d224c09f07ad51bd507ccd934649dfbbbc376edd	extra
 tzdata	2026f-1	tzdata-2026f-1-x86_64.pkg.tar.zst	01436856cacfbac7eb539a25a91570f6c6a806d3bd2bfb2bcdf79e8bc49af5f4	core
+upower	1.91.6-1	upower-1.91.6-1-x86_64.pkg.tar.zst	46a8d08108025da2108465efeb0c7261ac06c2187c889804f86f7bc3456f9220	extra
 util-linux	2.42.4-1	util-linux-2.42.4-1-x86_64.pkg.tar.zst	95b7096bf4b45274645f6bb96f5b5508af6ea80e5fccba29244abaa53a341962	core
 util-linux-libs	2.42.4-1	util-linux-libs-2.42.4-1-x86_64.pkg.tar.zst	56075bc7da9be4470da36a040195f98aac0afbc1edcc7e4f27e6d267dcaf9f37	core
 vde2	2.3.3-10	vde2-2.3.3-10-x86_64.pkg.tar.zst	deb9c99fc2334c9410ccf7ac8af68ffb1846df9eb6c02f523c15403052ef1f37	extra
 vulkan-icd-loader	1.4.370.0-1	vulkan-icd-loader-1.4.370.0-1-x86_64.pkg.tar.zst	1e5539cdd1b7efa4921071c26c6a11b2628f2324216ad5d4bb1f26c6b9c4257e	extra
 wayland	1.26.0-1	wayland-1.26.0-1-x86_64.pkg.tar.zst	0bf83ec9dd5b9e4037e7fd7d5ded70838bb50f82aa43e8280c8c0025c92804a9	extra
 wayland-protocols	1.50-1	wayland-protocols-1.50-1-any.pkg.tar.zst	9fc5d6f59513343bf20a994037591373e3d473f005c58c33ed089b01f52a9c84	extra
+wayland-utils	1.3.0-1	wayland-utils-1.3.0-1-x86_64.pkg.tar.zst	a79a3f1ffb59b0eeb1af11b88a44cb9e935623f0b98eee0f901378cd7f3ebd93	extra
 webrtc-audio-processing-1	1.3-6	webrtc-audio-processing-1-1.3-6-x86_64.pkg.tar.zst	6a3096ee762546c6ee0435ccb5471aa98324b4d72448b2a746a53e0f3a8e3761	extra
 wireplumber	0.5.21-1	wireplumber-0.5.21-1-x86_64.pkg.tar.zst	bfe02212fb33523a4d5c06277c1f39f7ab506fba938f79d08d8146a55af0d74b	extra
 wl-clipboard	1:2.3.0-1	wl-clipboard-1:2.3.0-1-x86_64.pkg.tar.zst	3ba82e724f496eeafe16a6e6f2a54f0bbf5e64f28bf8555a0d3ce4efa8c17693	extra

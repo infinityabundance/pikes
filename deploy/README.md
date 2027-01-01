@@ -34,8 +34,8 @@ Every deployment has a package artifact lock alongside its package lock:
 
 | File | Rows | Rows from `omarchy` | SHA-256 |
 |---|---:|---|---|
-| `pikes/package-artifacts.lock` | 373 | `omarchy-themes-backgrounds` | `dba8a9e0d4f46519816cf2817f0c695b60ef6463dc88bc31c7f865730e128323` |
-| `comparison/candidate-artifacts.lock` | 373 | `omarchy-themes-backgrounds` | `dba8a9e0d4f46519816cf2817f0c695b60ef6463dc88bc31c7f865730e128323` |
+| `pikes/package-artifacts.lock` | 382 | `omarchy-themes-backgrounds` | `f5fcf2f706ba1e689e8fbb783c0992fb29ae0f1fa8def76d7091e1d845aeea1a` |
+| `comparison/candidate-artifacts.lock` | 382 | `omarchy-themes-backgrounds` | `f5fcf2f706ba1e689e8fbb783c0992fb29ae0f1fa8def76d7091e1d845aeea1a` |
 | `comparison/reference-artifacts.lock` | 437 | `omarchy-themes-backgrounds` | `057b7e6f496c55b436180b5075f91138aad5d46364174a500974e6f85ea393d7` |
 | `comparison/harness-artifacts.lock` | 359 | none | `e6fbc8ac184c426357f320a344efa2012374034e54d8fc7e112ff8c0f5eec722` |
 | `oracle/package-artifacts.lock` | 437 | `omarchy-themes-backgrounds` | `057b7e6f496c55b436180b5075f91138aad5d46364174a500974e6f85ea393d7` |

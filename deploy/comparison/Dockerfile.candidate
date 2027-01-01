@@ -11,8 +11,8 @@ ARG OMARCHY_COMMIT=470ba00c2fc246eaa5903863d9a81c48225687e1
 ARG OMARCHY_REPO=https://github.com/omacom/omarchy.git
 ARG QUICKSHELL_VERSION=0.3.2-1
 ARG CAGE_VERSION=0.3.1-1
-ARG PACKAGES_LOCK_SHA256=5e89be37e037d2c90cb8b1135bbfdd5f642bb8dc5bd839101deee4a5e317b7bf
-ARG PACKAGE_ARTIFACTS_LOCK_SHA256=dba8a9e0d4f46519816cf2817f0c695b60ef6463dc88bc31c7f865730e128323
+ARG PACKAGES_LOCK_SHA256=b29d01533e1cd6e3b28f49b96fa22eea8fe3ff81f477fa0fc5b939f8b7d637da
+ARG PACKAGE_ARTIFACTS_LOCK_SHA256=f5fcf2f706ba1e689e8fbb783c0992fb29ae0f1fa8def76d7091e1d845aeea1a
 # Default desktop account password for the disposable guest (documented in
 # README.md; change it with --build-arg. No fake unlock path is provided).
 ARG PIKES_DESKTOP_PASSWORD=pikes
@@ -51,7 +51,7 @@ RUN set -eu; \
         quickshell wl-clipboard pipewire pipewire-pulse wireplumber \
         xdg-desktop-portal xdg-desktop-portal-gtk inotify-tools \
         omarchy-themes-backgrounds qt6-imageformats \
-        fastfetch xdg-terminal-exec yyjson socat \
+        fastfetch xdg-terminal-exec yyjson socat playerctl upower wayland-utils \
         lua jq perl util-linux bash coreutils findutils gawk sed grep diffutils \
         fontconfig xkeyboard-config glibc pam polkit xorg-xwayland \
         qemu-system-x86 qemu-hw-display-virtio-gpu qemu-hw-display-virtio-gpu-pci \
