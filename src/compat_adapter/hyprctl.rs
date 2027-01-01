@@ -24,6 +24,11 @@
 //! * `--batch "dispatch EXPR ; dispatch EXPR ..."` for up to 16 bounded
 //!   semicolon-separated closed dispatch requests (one `ok`/error line per
 //!   command, matching the stock window-pop script's batch contract).
+//! * `binds` and `-j binds` forwarded as the bounded adapter `binds`/`j/binds`
+//!   queries (installed configured records: `key`, `keycode`, `modmask`,
+//!   `description`, opaque `dispatcher: __lua`, empty `arg`), with the plain
+//!   response required to be empty or start with `bind` and the JSON response a
+//!   `[...]` array.
 //! * `-j devices` synthetic single fixed static-US keyboard seat (stub-backed;
 //!   Pikes has no physical devices or layout switching).
 //! * `eval <template>` accepts only the exact normalized pinned
@@ -37,7 +42,7 @@
 //!   hex) forwarded to the Lua adapter's bounded private eval socket. No Lua
 //!   is evaluated in the shim, adapter or authority.
 //! * `hyprctl hyprsunset ...`, `keyword`, `reload`, all other `eval` strings,
-//!   `binds`, `instances`, `switchxkblayout`, plain `activeworkspace`/
+//!   `instances`, `switchxkblayout`, plain `activeworkspace`/
 //!   `activewindow`, `layers`, `monitors all`, arbitrary option names and
 //!   malformed/oversized arguments are rejected explicitly (nonzero exit,
 //!   bounded stderr, no stdout, no fabricated success).
@@ -54,7 +59,7 @@ pub const MAX_ARG_BYTES: usize = 2048;
 pub const MAX_TOTAL_ARG_BYTES: usize = 4096;
 pub const MAX_BATCH_OPTIONS: usize = 8;
 pub const MAX_BATCH_DISPATCH: usize = 16;
-pub const MAX_RESPONSE_BYTES: usize = 64 * 1024;
+pub const MAX_RESPONSE_BYTES: usize = 256 * 1024;
 pub const MAX_ERROR_BYTES: usize = 240;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -244,6 +249,7 @@ pub enum Command {
     Devices,
     DevicesPlain,
     PluginList,
+    Binds { json: bool },
     Version { json: bool },
     Reload,
     ConfigErrors,
@@ -481,6 +487,8 @@ pub fn parse_args(args: &[String]) -> Result<Command, ShmError> {
             Ok(Command::PluginList)
         }
         "version" if words.len() == 1 => Ok(Command::Version { json }),
+        "binds" if words.len() == 1 => Ok(Command::Binds { json }),
+        "binds" => Err(ShmError::Usage),
         "cursorpos" if words.len() == 1 => Ok(Command::CursorPos { json }),
         "cursorpos" => Err(ShmError::Usage),
         "getoption" => {
@@ -822,6 +830,25 @@ mod tests {
         );
         assert!(parse_args(&args(&["version", "extra"])).is_err());
         assert_eq!(
+            parse_args(&args(&["binds"])),
+            Ok(Command::Binds { json: false })
+        );
+        assert_eq!(
+            parse_args(&args(&["-j", "binds"])),
+            Ok(Command::Binds { json: true })
+        );
+        assert_eq!(
+            parse_args(&args(&["binds", "-j"])),
+            Ok(Command::Binds { json: true })
+        );
+        for bad in [
+            vec!["binds", "extra"],
+            vec!["-j", "binds", "extra"],
+            vec!["binds", "-j", "-j"],
+        ] {
+            assert!(parse_args(&args(&bad)).is_err(), "accepted {bad:?}");
+        }
+        assert_eq!(
             parse_invocation(&args(&["--instance", "0", "reload"])),
             Ok((Some("0".to_string()), Command::Reload))
         );
@@ -1123,7 +1150,6 @@ mod tests {
             vec!["hyprsunset", "temperature"],
             vec!["hyprsunset", "temperature", "4000"],
             vec!["hyprsunset", "identity"],
-            vec!["-j", "binds"],
             vec!["activeworkspace"],
             vec!["-j", "activewindow", "extra"],
             vec!["-j", "activeworkspace", "extra"],

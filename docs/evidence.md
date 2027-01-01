@@ -20143,3 +20143,29 @@ no host devices, no Python). Artifacts are fresh under `lab/artifacts/`.
   `budget_verdict=PASS` (`budget-1798810737`); targeted clippy clean.
 - **Non-claims.** No behavior change intended or claimed; freed SLOC is headroom
   for measured feature work (binds metadata slice next), not a feature.
+
+## D273 — Pinned `hyprctl binds` / `hyprctl -j binds` consumer contract
+
+- **Validation actually run.** Subagent change independently reviewed and
+  re-verified: `./lab/run fmt` exit 0; lab shell focused targets `pikes-compat-hypr`
+  38/0, `pikes-compat-lua` 4/0, `compat_lua_adapter` 93/0, `hypr_ipc_adapter`
+  37/0, `omarchy_commands` 13/0, `wm` 31/0, `working_day_court` 6/0/1 ignored
+  and `sh /pikes/lab/ipc_consumer_audit.sh`: `rows=107 citations=188
+  content_matches=107 citation_matches=188 evidence_symbols=46
+  uncovered_dynamic=0 uncovered_companion=0 pinned_quickshell=0.3.2
+  verdict=PASS`; full `./lab/run test` PASS (`test-1798812182`, 67 s,
+  peak 538,599,424 B, oom_kill 0) 1,044/0/61; `./lab/run budget` PASS:
+  authority 52,266/52,400, adapter Rust 13,449/13,450, lua shim 2,201/2,250,
+  renderer 2,397/2,400, deployment 72,617/72,800, `budget_verdict=PASS`
+  (`budget-1798812252`); targeted clippy on changed targets clean.
+- **Non-claims.** No live differential oracle/comparison run: Q19 is
+  Implemented, not Verified parity. `dispatcher: __lua` with empty `arg`
+  mirrors Hyprland's opaque Lua-bind report (menu recovers action from its Lua
+  source cache); authority retains no expressions/commands. Hyprland submaps,
+  release, longPress, catch_all and allow_input_capture bind semantics are not
+  modelled (plain `flags: 0`, JSON false); plain/JSON counts cover installed
+  configured records only and Pikes still skips 20 stock binds via separate
+  contracts, so `binds_count` differential remains honestly different. Q83
+  batched `--batch "... ; devices ; binds"` remains Missing. Adapter Rust SLOC
+  is 13,449/13,450 (1 line headroom); further adapter work requires measured
+  consolidation first.

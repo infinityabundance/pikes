@@ -2554,7 +2554,6 @@ fn hyprctl_shim_serves_closed_subset_and_forwards_adapter_requests() {
     // Unsupported/malformed/control/oversized invocations fail closed.
     let oversized = "a".repeat(3000);
     for (args, what) in [
-        (vec!["-j", "binds"], "binds"),
         (vec!["activeworkspace"], "plain activeworkspace"),
         (vec!["-j", "activewindow", "extra"], "activewindow extra"),
         (vec!["cursorpos", "extra"], "cursorpos extra"),
@@ -6147,4 +6146,67 @@ fn hypr_ipc_emits_monitor_removed_and_added_on_output_identity_change() {
     stop.store(true, Ordering::Relaxed);
     let _ = handle.join();
     let _ = fs::remove_dir_all(&runtime);
+}
+
+#[test]
+fn binds_query_reports_metadata_and_shim_forwards_plain_and_json() {
+    let mut sess = SessionProc::launch_wm(1000, 3000, None);
+    sess.wait_epoch_running(1, T);
+    let xdg = create_private_xdg(&sess);
+    let signature = format!("hypr-binds-{}", std::process::id());
+    let adapter = AdapterProc::spawn(&sess, &xdg, &signature);
+    let link = create_hyprctl_symlink(&xdg);
+    let work = create_shim_workdir(&xdg);
+    assert_eq!(adapter.request("binds", false), "");
+    assert_eq!(adapter.request("j/binds", false), "[]");
+    let (ok, stdout, stderr) = run_shim(&link, &work, &["binds"], Some(&xdg), Some(&signature));
+    assert!(
+        ok && stdout.is_empty() && stderr.is_empty(),
+        "empty binds: {stdout:?} {stderr:?}"
+    );
+    let (ok, stdout, stderr) =
+        run_shim(&link, &work, &["-j", "binds"], Some(&xdg), Some(&signature));
+    assert!(
+        ok && stdout == "[]\n" && stderr.is_empty(),
+        "empty j/binds: {stdout:?} {stderr:?}"
+    );
+    let mut script = ScriptActionAdapter::connect(&sess);
+    script.send_line("install 1 2");
+    script.send_line("rec 64 28 alias c1-0 - 52455455524e 5465726d696e616c");
+    script.send_line("rec 64 105 native focus_left - 4c454654 466f637573206c656674");
+    script.send_line("end 1");
+    let reply = script.recv();
+    assert!(
+        reply.starts_with("ok install token=1 gen=1 records=2 native=1 aliases=1 defaults=0"),
+        "install reply: {reply:?}"
+    );
+    let plain = "bind\n\tflags: 0\n\tmodmask: 64\n\tsubmap: \n\tkey: RETURN\n\tkeycode: 36\n\tcatchall: 0\n\tdescription: Terminal\n\tdispatcher: __lua\n\targ: \nbind\n\tflags: 0\n\tmodmask: 64\n\tsubmap: \n\tkey: LEFT\n\tkeycode: 113\n\tcatchall: 0\n\tdescription: Focus left\n\tdispatcher: __lua\n\targ: \n";
+    assert_eq!(adapter.request("binds", false), plain);
+    let json = "[{\"locked\":false,\"mouse\":false,\"release\":false,\"repeat\":false,\"longPress\":false,\"non_consuming\":false,\"auto_consuming\":false,\"has_description\":true,\"modmask\":64,\"submap\":\"\",\"submap_universal\":\"\",\"key\":\"RETURN\",\"keycode\":36,\"catch_all\":false,\"description\":\"Terminal\",\"allow_input_capture\":false,\"dispatcher\":\"__lua\",\"arg\":\"\"},{\"locked\":false,\"mouse\":false,\"release\":false,\"repeat\":false,\"longPress\":false,\"non_consuming\":false,\"auto_consuming\":false,\"has_description\":true,\"modmask\":64,\"submap\":\"\",\"submap_universal\":\"\",\"key\":\"LEFT\",\"keycode\":113,\"catch_all\":false,\"description\":\"Focus left\",\"allow_input_capture\":false,\"dispatcher\":\"__lua\",\"arg\":\"\"}]";
+    assert_eq!(adapter.request("j/binds", false), json);
+    for (args, expected) in [
+        (&["binds"][..], plain.to_string()),
+        (&["-j", "binds"][..], format!("{json}\n")),
+        (&["binds", "-j"][..], format!("{json}\n")),
+    ] {
+        let (ok, stdout, stderr) = run_shim(&link, &work, args, Some(&xdg), Some(&signature));
+        assert!(
+            ok && stderr.is_empty(),
+            "shim {args:?}: {stdout:?} {stderr:?}"
+        );
+        assert_eq!(stdout, expected, "shim {args:?}");
+    }
+    script.send_line("install 2 1");
+    script.send_line("rec 64 30 alias c2-0 - 41 4e6577");
+    script.send_line("end 2");
+    assert!(script
+        .recv()
+        .starts_with("ok install token=2 gen=2 records=1"));
+    let fresh = adapter.request("binds", false);
+    assert!(
+        fresh.contains("\tkey: A\n") && fresh.contains("\tdescription: New\n"),
+        "fresh binds: {fresh:?}"
+    );
+    assert!(!fresh.contains("RETURN"));
+    sess.quit();
 }

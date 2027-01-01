@@ -7,7 +7,8 @@
 //! `.socket2.sock` (persistent events), polls the authority's bounded
 //! `omarchy-state` control response, answers the closed `j/*` queries
 //! (`status`, `monitors`, `workspaces`, `clients`, `activewindow`,
-//! `activeworkspace`, `cursorpos`) plus plain `cursorpos`, and maps the closed
+//! `activeworkspace`, `cursorpos`, `binds`) plus plain `cursorpos`/`binds`,
+//! and maps the closed
 //! dispatch subset onto typed authority control commands. `reload` is one
 //! bounded pending transaction per adapter: the main loop keeps serving
 //! request/event sockets and polling while the authority reload settles, and
@@ -517,6 +518,19 @@ fn monitor_response(runtime_dir: &Path, logger: &mut Logger, plain: Option<bool>
     }
 }
 
+fn binds_response(runtime_dir: &Path, logger: &mut Logger, json: bool) -> String {
+    match ctl::ctl_request_bounded(runtime_dir, "omarchy-binds", CTL_TIMEOUT)
+        .and_then(|r| hypr::parse_binds_response(&r).map_err(|_| "binds_invalid"))
+    {
+        Ok(entries) if json => hypr::binds_json(&entries),
+        Ok(entries) => hypr::binds_plain(&entries),
+        Err(code) => {
+            logger.log(&format!("event binds_unavailable reason={code}"));
+            "err binds unavailable".to_string()
+        }
+    }
+}
+
 fn devices_response(runtime_dir: &Path, logger: &mut Logger, plain: bool) -> String {
     match fetch_snapshot(runtime_dir) {
         Ok(live) => {
@@ -567,6 +581,7 @@ fn handle_request(
         },
         Request::Devices => devices_response(&opts.runtime_dir, logger, false),
         Request::DevicesPlain => devices_response(&opts.runtime_dir, logger, true),
+        Request::Binds { json } => binds_response(&opts.runtime_dir, logger, json),
         Request::PluginList { json } => {
             if json {
                 "[]".to_string()
@@ -1781,6 +1796,21 @@ fn execute_shim(command: hyprctl::Command, instance: Option<&str>) -> Result<Str
         hyprctl::Command::PluginList => {
             validate_instance()?;
             Ok("[]".to_string())
+        }
+        hyprctl::Command::Binds { json } => {
+            let path = resolve(false)?;
+            if json {
+                shim_checked(&path, "j/binds", "binds", |r| {
+                    r.starts_with('[') && r.ends_with(']')
+                })
+            } else {
+                let response = shim_request_text(&path, "binds").map_err(|e| e.to_string())?;
+                if response.is_empty() || response.starts_with("bind") {
+                    Ok(response)
+                } else {
+                    Err(shim_reject("binds", &response))
+                }
+            }
         }
         hyprctl::Command::Version { json } => {
             let path = resolve(false)?;

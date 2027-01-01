@@ -198,7 +198,7 @@ fn wheel_chords_parse_encode_and_reject_reserved_variants() {
     assert_eq!(translation.alias_count, 1);
     assert_eq!(
         encode_install(9, &translation),
-        "install 9 3\nrec 64 1021 native workspace_rel:1\nrec 64 1022 native workspace_rel:-1\nrec 0 1021 alias t1-2\nend 9\n"
+        "install 9 3\nrec 64 1021 native workspace_rel:1 - 6d6f7573655f646f776e 5363726f6c6c20666f7277617264\nrec 64 1022 native workspace_rel:-1 - 6d6f7573655f7570 5363726f6c6c206261636b77617264\nrec 0 1021 alias t1-2 - 6d6f7573655f646f776e 576865656c20616c696173\nend 9\n"
     );
 }
 
@@ -281,7 +281,7 @@ fn mouse_interactive_binds_require_exact_option_and_encode() {
     );
     assert_eq!(
         encode_install(5, &translation),
-        "install 5 2\nrec 64 1019 native window_drag mouse\nrec 64 1020 native window_resize mouse\nend 5\n"
+        "install 5 2\nrec 64 1019 native window_drag mouse 6d6f7573653a323732 4d6f76652077696e646f77\nrec 64 1020 native window_resize mouse 6d6f7573653a323733 526573697a652077696e646f77\nend 5\n"
     );
 }
 
@@ -308,7 +308,7 @@ fn shim_translates_bare_non_typing_keys_and_skips_bare_typing() {
     assert!(translation.bindings.iter().all(|b| b.modifiers == 0));
     assert_eq!(
         encode_install(7, &translation),
-        "install 7 3\nrec 0 99 alias t1-0\nrec 0 115 global omarchy:audio.raise\nrec 0 225 native focus_next\nend 7\n"
+        "install 7 3\nrec 0 99 alias t1-0 - 5052494e54 53637265656e73686f74\nrec 0 115 global omarchy:audio.raise - 58463836417564696f5261697365566f6c756d65 566f6c756d65207570\nrec 0 225 native focus_next - 584638364d6f6e4272696768746e6573735570 4272696768746e657373207570\nend 7\n"
     );
 }
 
@@ -425,8 +425,12 @@ fn native_resize_payloads_translate_all_pinned_records_and_encode() {
     assert!(encoded.starts_with("install 11 12\n"));
     for (keys, payload) in pinned {
         let (mods, key) = parse_chord(keys).unwrap();
+        let label = keys.rsplit('+').next().unwrap().trim();
+        let label_hex: String = label.bytes().map(|b| format!("{b:02x}")).collect();
         assert!(
-            encoded.contains(&format!("rec {mods} {key} native {payload}\n")),
+            encoded.contains(&format!(
+                "rec {mods} {key} native {payload} - {label_hex} 526573697a65\n"
+            )),
             "missing encoded record for {keys}"
         );
     }
@@ -529,7 +533,7 @@ fn native_special_workspace_payloads_translate_the_four_pinned_records() {
     assert_eq!(
         encode_install(7, &translation),
         format!(
-            "install 7 4\nrec {mods} {key} native toggle_special:scratchpad\nrec {alt_mods} {alt_key} native move_special:scratchpad\nrec {q_mods} {q_key} native toggle_special:qconsole\nrec {sq_mods} {sq_key} native move_special:qconsole\nend 7\n"
+            "install 7 4\nrec {mods} {key} native toggle_special:scratchpad - 53 546f67676c652073637261746368706164\nrec {alt_mods} {alt_key} native move_special:scratchpad - 53 4d6f76652077696e646f7720746f2073637261746368706164\nrec {q_mods} {q_key} native toggle_special:qconsole - 636f64653a3439 546f67676c65205175616b6520636f6e736f6c65\nrec {sq_mods} {sq_key} native move_special:qconsole - 636f64653a3439 4d6f76652077696e646f7720746f205175616b6520636f6e736f6c65\nend 7\n"
         )
     );
     assert_eq!(NativeAction::from_shim_payload("workspace_rel:0"), None);
@@ -609,7 +613,7 @@ fn shim_output_translates_supported_subset_and_counts_explicit_gaps() {
     let wire = encode_install(7, &translation);
     assert_eq!(
         wire,
-        "install 7 2\nrec 64 105 native focus_prev\nrec 64 28 alias t1-1\nend 7\n"
+        "install 7 2\nrec 64 105 native focus_prev - 4c454654 466f637573206c656674\nrec 64 28 alias t1-1 - 52455455524e 5465726d696e616c32\nend 7\n"
     );
     assert_eq!(translate(&report, ""), Err("invalid_alias".to_string()));
     assert_eq!(
@@ -651,7 +655,7 @@ fn shim_translates_locked_and_repeating_options_and_rejects_native() {
     assert_eq!(translation.bindings[4].options, OPTION_LOCKED);
     assert_eq!(
         encode_install(7, &translation),
-        "install 7 5\nrec 0 115 alias t1-0 locked,repeating\nrec 64 50 global omarchy:menu.root locked\nrec 64 34 alias t1-2\nrec 64 19 alias t1-3 repeating\nrec 0 113 alias t1-4 locked\nend 7\n"
+        "install 7 5\nrec 0 115 alias t1-0 locked,repeating 58463836417564696f5261697365566f6c756d65 566f6c756d65207570\nrec 64 50 global omarchy:menu.root locked 4d 4d656e75\nrec 64 34 alias t1-2 - 47 506c61696e\nrec 64 19 alias t1-3 repeating 52 526570656174\nrec 0 113 alias t1-4 locked 58463836417564696f4d757465 4d757465\nend 7\n"
     );
 }
 
@@ -691,7 +695,7 @@ fn shim_global_class_translates_valid_targets_and_skips_invalid_or_blocked() {
     );
     assert_eq!(
         encode_install(9, &translation),
-        "install 9 2\nrec 64 50 global omarchy:menu.root\nrec 64 34 global omarchy:panelAt.right:1\nend 9\n"
+        "install 9 2\nrec 64 50 global omarchy:menu.root - 4d 4d656e75\nrec 64 34 global omarchy:panelAt.right:1 - 47 50616e656c\nend 9\n"
     );
 }
 
@@ -5110,7 +5114,7 @@ fn shim_symbol_translates_closed_universal_paste_action() {
     assert_eq!(action.command, encode_callback_target(7));
     assert_eq!(
         encode_install(7, &translation),
-        "install 7 1\nrec 64 30 alias t1-0\naction universal_paste t1-u\nend 7\n"
+        "install 7 1\nrec 64 30 alias t1-0 - 41 53656c65637420616c6c\naction universal_paste t1-u\nend 7\n"
     );
     let absent = parse_shim_output(&shim_text(&[])).expect("parse no symbol");
     assert!(absent.universal_paste.is_none());
@@ -10106,8 +10110,8 @@ hl.bind("SUPER + mouse:272", hl.dsp.window.close(), { mouse = true })
     assert_eq!(reasons.get("window_resize"), Some(&1));
     assert_eq!(reasons.get("option_unsupported"), Some(&3));
     let encoded = encode_install(13, &translation);
-    assert!(encoded.contains("rec 64 1019 native window_drag mouse\n"));
-    assert!(encoded.contains("rec 64 1020 native window_resize mouse\n"));
+    assert!(encoded.contains("rec 64 1019 native window_drag mouse 6d6f7573653a323732 -\n"));
+    assert!(encoded.contains("rec 64 1020 native window_resize mouse 6d6f7573653a323733 -\n"));
     assert!(encoded.contains("cfg binds.drag_threshold 4\n"));
     assert!(encoded.contains("cfg general.extend_border_grab_area 8\n"));
     assert!(encoded.contains("cfg general.resize_on_border true\n"));
@@ -11650,4 +11654,98 @@ fn load_report_open_rule_compiles_and_evaluates_from_26_fields() {
     assert_eq!(result.size, Some((205, 163)));
     assert_eq!(result.move_to, Some((58, 38)));
     assert_eq!(result.tags, vec!["omarchy-mode-opened*".to_string()]);
+}
+
+#[test]
+fn shim_bind_metadata_translates_to_8_token_rec_and_drops_invalid_description() {
+    let text = shim_text(&[
+        "bind\tSUPER + W\tClose window\texec\tomarchy-close\tdescription",
+        "bind\tSUPER + code:20\tResize left\tnative\tresize:-100:0\tdescription",
+        "bind\tSUPER + T\tBad\\nDesc\texec\tcmd\tdescription",
+    ]);
+    let report = parse_shim_output(&text).expect("parse metadata shim");
+    let translation = translate(&report, "t1").expect("translate metadata");
+    assert_eq!(translation.bindings.len(), 3);
+    assert_eq!(translation.bindings[0].key_label, "W");
+    assert_eq!(translation.bindings[0].description, "Close window");
+    assert_eq!(translation.bindings[1].key_label, "code:20");
+    assert_eq!(translation.bindings[1].description, "Resize left");
+    assert_eq!(translation.bindings[2].description, "");
+    assert_eq!(
+        encode_install(3, &translation),
+        "install 3 3\nrec 64 17 alias t1-0 - 57 436c6f73652077696e646f77\nrec 64 12 native resize:-100:0 - 636f64653a3230 526573697a65206c656674\nrec 64 20 alias t1-2 - 54 -\nend 3\n"
+    );
+}
+
+#[cfg(feature = "lab-hooks")]
+#[test]
+fn authority_bind_metadata_is_exposed_atomically_and_keeps_last_good_labels() {
+    let mut sess = SessionProc::launch_wm(1000, 3000, None);
+    sess.wait_epoch_running(1, T);
+    let mut client = AdapterClient::connect(&sess);
+    client.send(HELLO_LINE);
+    assert_eq!(client.recv(), "ok hello\n");
+    assert_eq!(sess.ctl("omarchy-binds"), "ok\nend 0 0\n");
+    let generation = sess.status()["authority_state_generation"].clone();
+    assert_eq!(
+        sess.ctl("omarchy-binds extra"),
+        "err usage: omarchy-binds\n"
+    );
+    let ok = install_records(
+        &mut client,
+        1,
+        &[
+            "rec 64 28 alias c1-0 - 52455455524e 5465726d696e616c",
+            "rec 64 105 native focus_left - 4c454654 466f637573206c656674",
+        ],
+    );
+    assert!(
+        ok.starts_with("ok install token=1 gen=1 records=2 native=1 aliases=1 defaults=0"),
+        "labeled install: {ok}"
+    );
+    let expected = "ok\nbind 64 28 0 52455455524e 5465726d696e616c\nbind 64 105 0 4c454654 466f637573206c656674\nend 2 2\n";
+    assert_eq!(sess.ctl("omarchy-binds"), expected);
+    assert_eq!(sess.status()["authority_state_generation"], generation);
+    let long_key = "61".repeat(65);
+    let long_desc = "61".repeat(257);
+    for (token, record) in [
+        (2u64, "rec 64 30 native focus_next - 20 4e6577".to_string()),
+        (3, "rec 64 30 native focus_next - 4e 0a".to_string()),
+        (4, "rec 64 30 native focus_next - 4 4e6577".to_string()),
+        (
+            5,
+            format!("rec 64 30 native focus_next - {long_key} 4e6577"),
+        ),
+        (6, format!("rec 64 30 native focus_next - 4e {long_desc}")),
+    ] {
+        let reply = install_records(&mut client, token, &[record.as_str()]);
+        assert_eq!(
+            reply,
+            format!("err install token={token} reason=invalid_record\n"),
+            "record {record}"
+        );
+        assert_eq!(sess.ctl("omarchy-binds"), expected);
+    }
+    let rejected = install_records(
+        &mut client,
+        7,
+        &[
+            "rec 64 28 alias c7-0 - 4e 4e6577",
+            "rec 64 28 alias c7-1 - 4f 4f6c64",
+        ],
+    );
+    assert_eq!(rejected, "err install token=7 reason=duplicate_chord\n");
+    assert_eq!(sess.ctl("omarchy-binds"), expected);
+    let ok = install_records(
+        &mut client,
+        8,
+        &["rec 0 99 alias c8-0 - 5052494e54 53637265656e73686f74"],
+    );
+    assert!(ok.starts_with("ok install token=8 gen=2 records=1"));
+    assert_eq!(
+        sess.ctl("omarchy-binds"),
+        "ok\nbind 0 99 0 5052494e54 53637265656e73686f74\nend 1 1\n"
+    );
+    assert_eq!(sess.status()["authority_state_generation"], generation);
+    sess.quit();
 }

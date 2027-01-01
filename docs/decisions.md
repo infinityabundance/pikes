@@ -21433,3 +21433,46 @@ Omarchy edit, no diagnose schema change (`field_count=76`), no minification.
   13,304/13,450, deployment 72,365/72,800; targeted clippy clean.
 - **Reverse if:** any accepted input, reply string, validation order, event
   ordering, descriptor handling or log line differs from the prior behavior.
+
+## D273 — Pinned `hyprctl binds` / `hyprctl -j binds` consumer contract
+
+- **Decision.** Close Q19 with a neutral bounded metadata path rather than
+  authority-side command strings or Hyprland syntax in the authority:
+  - Lua adapter `protocol` derives the pinned menu `split_keys` key token (last
+    trimmed non-modifier token, case preserved) and control-free description,
+    and emits deterministic 8-token `rec <mods> <keycode> <kind> <token>
+    <options|-> <keyhex|-> <deschex|->` records. Existing 5/6-token forms stay
+    accepted with unchanged validation/rejection reasons.
+  - Authority `BindingTable` stores bounded `BindingLabel` metadata keyed by
+    chord atomically with installed records; rejected installs keep previous
+    records and labels. A read-only `omarchy-binds` control query exports only
+    installed configured records (`ok` / `bind <mods> <keycode> <options>
+    <keyhex|-> <deschex|->` / `end <included> <total>` within 32 KiB) without
+    bumping state generation; callers fail closed when `included < total`.
+  - Hyprland adapter parses the export into bounded entries and serves exact
+    `binds`/`j/binds` in pinned plain/JSON field order with `dispatcher: __lua`,
+    empty `arg`, truthful option booleans, evdev+8 xkb keycodes and pointer
+    pseudo-key fallbacks. Plain `flags` is `0` (not represented in authority
+    state; pinned menu ignores it). The `hyprctl` shim forwards both forms and
+    validates plain/JSON response shape; its response cap is 256 KiB.
+  - Q19 moves Missing → Implemented (65 Implemented / 16 Partial / 26 Missing,
+    0 Verified parity). Honest limits: no Hyprland submaps/release/longPress/
+    catch_all bind flags; counts reflect installed configured records only
+    (Pikes still skips 20 stock binds via separate contracts, so `binds_count`
+    differential honestly differs); Q83 batch binds remains Missing.
+- **Alternatives.** Retaining Lua expressions/commands per bind in the
+  authority (rejected: violates the authority boundary and leaks command
+  text); reporting only dispatcher `global` or omitting bind metadata
+  (rejected: diverges from real Hyprland's opaque Lua-bind report); raising
+  budget ceilings (rejected; adapter code kept within existing headroom by
+  consolidating option encoding and formatting).
+- **Acceptance.** Unit tests for label atomicity (`core::bindings`), exact
+  binds classification/parse/plain/JSON formatting and bounds (`hypr_ipc`),
+  `hyprctl` parse/forward; integration tests in `compat_lua_adapter` and
+  `hypr_ipc_adapter` proving 8-token metadata install, `omarchy-binds` export,
+  invalid-metadata rejection, previous-label preservation and shim forwarding;
+  `ipc_consumer_audit.sh` PASS; focused/full lab tests and budget PASS.
+- **Reverse if:** rejected installs mutate labels, `omarchy-binds` exposes
+  command text or bumps state generation, plain/JSON shape diverges from the
+  pinned format strings, truncation is silently accepted, or a stock menu
+  consumer cannot recover its configured bind metadata.

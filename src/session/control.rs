@@ -4,6 +4,14 @@
 //! commands and trusted-locker takeover handshake commands live here. Synthetic
 //! input and fault-injection commands are dispatched from the feature-gated
 //! `hooks` module and are not compiled into production builds.
+//!
+//! `omarchy-binds` is a read-only bounded export of the installed configured
+//! binding records and their non-command metadata (never Lua expressions or
+//! commands): `ok\nbind <mods> <keycode> <options> <keyhex|-> <deschex|->\n`
+//! lines followed by `end <included> <total>\n`. When the table cannot fit in
+//! `MAX_CONTROL_RESPONSE_BYTES`, `included < total` requires the caller to fail
+//! closed instead of presenting a truncated table. It never bumps state
+//! generation and returns an empty table when no configured table is installed.
 
 use super::exec::{self, ExecStatus};
 use super::*;
@@ -14,6 +22,7 @@ use crate::core::wm::{
     MAX_SPECIAL_WORKSPACES,
 };
 use adapter_ipc::AdapterAction;
+use std::fmt::Write as _;
 
 pub(super) enum ControlDispatch {
     Reply(String),
@@ -92,6 +101,17 @@ fn parse_workspace_relative(value: &str) -> Result<i32, ControlDispatch> {
     Ok(if negative { -magnitude } else { magnitude })
 }
 
+fn hex_field(value: &str) -> String {
+    if value.is_empty() {
+        return "-".to_string();
+    }
+    let mut out = String::with_capacity(value.len() * 2);
+    for byte in value.as_bytes() {
+        let _ = write!(out, "{byte:02x}");
+    }
+    out
+}
+
 impl SessionState {
     fn wm_control_ready(&self) -> Result<(), ControlDispatch> {
         if !self.config.wm_enabled {
@@ -148,6 +168,34 @@ impl SessionState {
             return Err("err window fullscreen\n");
         }
         Ok(())
+    }
+
+    fn omarchy_binds_text(&self) -> String {
+        let table = self.adapter.bindings_table();
+        let total = table.record_count();
+        let mut out = String::from("ok\n");
+        let mut included = 0usize;
+        for record in table.records() {
+            let (key, description) = table
+                .label_for(record.keycode, record.modifiers)
+                .map(|label| (label.key_label.as_str(), label.description.as_str()))
+                .unwrap_or(("", ""));
+            let line = format!(
+                "bind {} {} {} {} {}\n",
+                record.modifiers,
+                record.keycode,
+                record.options,
+                hex_field(key),
+                hex_field(description)
+            );
+            if out.len() + line.len() + 24 > super::MAX_CONTROL_RESPONSE_BYTES {
+                break;
+            }
+            out.push_str(&line);
+            included += 1;
+        }
+        let _ = writeln!(out, "end {included} {total}");
+        out
     }
 
     pub(super) fn execute_control(
@@ -325,6 +373,13 @@ impl SessionState {
                         "ok\nconfig_error={}\nend\n",
                         self.adapter.config_error().unwrap_or("-")
                     )
+                }
+            }
+            Some("omarchy-binds") => {
+                if parts.next().is_some() {
+                    "err usage: omarchy-binds\n".to_string()
+                } else {
+                    self.omarchy_binds_text()
                 }
             }
             Some("omarchy-workspace") => {

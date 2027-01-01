@@ -3710,7 +3710,7 @@ claim without evidence. Keep classifications honest and the authority razor-thin
   `input:kb_layout` and `input:kb_variant`, both implemented (Q23/Q24);
   unknown input option names remain rejected. **D259 exhaustive dynamic census
   and dispatch closure:** the independent inventory now has **107 consumer
-  contracts** (`Q01`..`Q107`): **64 Implemented / 16 Partial / 27 Missing**
+  contracts** (`Q01`..`Q107`): **65 Implemented / 16 Partial / 26 Missing**
   (3 also Environment blocked), 0 Verified parity. D269 implemented pinned
   `hl.dsp.layout("togglesplit")` (Q87) and
   `hl.dsp.window.swap({ direction = "l|r|u|d" })` (Q88) via bounded
@@ -3758,8 +3758,25 @@ claim without evidence. Keep classifications honest and the authority razor-thin
   `ok global-shortcut` even when no live shortcut matches (never claiming the
   shortcut ran), while locked/no-WM dispatch is rejected and malformed/extra/
   object/quote/backslash/control forms are rejected. Inventory now
-  **64 Implemented / 16 Partial / 27 Missing**, 0 Verified parity. Q19 `binds`
-  and the remaining 27 Missing / 16 Partial contracts remain open.
+  **65 Implemented / 16 Partial / 26 Missing**, 0 Verified parity. **D273
+  binds-consumer closure:** Q19 `binds` is now Implemented. The Lua adapter
+  derives the pinned non-modifier key token (trimmed last non-modifier token,
+  case preserved) and control-free description into the 8-token `rec` metadata
+  form (existing 5/6-token forms remain accepted); the authority installs
+  bounded `BindingLabel` metadata atomically with the configured binding table
+  (rejected installs preserve previous records and labels) and exposes the
+  read-only `omarchy-binds` query (`ok` / `bind <mods> <keycode> <options>
+  <keyhex|-> <deschex|->` / `end <included> <total>`, ≤32 KiB, fail-closed if
+  truncated, no state-generation bump). The Hyprland adapter serves exact
+  `binds`/`j/binds` in pinned plain/JSON shape (`dispatcher: __lua`, empty
+  `arg`, truthful option booleans, xkb evdev+8 keycodes, pointer pseudo-key
+  fallback labels) and the `hyprctl` shim forwards both (response cap 256 KiB,
+  empty plain table accepted honestly). Inventory now **65 Implemented / 16
+  Partial / 26 Missing**, 0 Verified parity; Q83 batch queries, the
+  `binds_count` differential (Pikes reports installed configured records only
+  and currently skips 20 stock binds via separate contracts),
+  submaps/release/longPress/catch_all bind flags and comparison rows remain
+  open, and no Verified parity is claimed.
 - [ ] **Full-resolution real applications and capture.** Prove at 1440p, 4K and
   5K with real full-screen GTK, Qt, Chromium, wallpaper layer surfaces and
   multiple tiled/overlapping windows, plus capture, resizing, renderer recovery

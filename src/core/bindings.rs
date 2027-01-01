@@ -19,6 +19,8 @@
 //! installed). Duplicate chords inside one installation are rejected.
 #![deny(unsafe_code)]
 
+use std::collections::BTreeMap;
+
 use super::input::MAX_KEYCODE;
 use super::wm::{
     Direction, SpecialWorkspaceName, WmCommand, MAX_GROUP_MEMBERS, MAX_RESIZE_PIXELS, MOD_ALT,
@@ -47,6 +49,9 @@ pub const MAX_ALIAS_BYTES: usize = 64;
 /// Bounded global-shortcut target (`app_id:name`) length and part limits.
 pub const MAX_GLOBAL_TARGET_BYTES: usize = MAX_GLOBAL_TARGET_PART_BYTES * 2 + 1;
 pub const MAX_GLOBAL_TARGET_PART_BYTES: usize = 128;
+/// Bounded per-binding display metadata (never command/expression text).
+pub const MAX_BIND_LABEL_BYTES: usize = 64;
+pub const MAX_BIND_DESCRIPTION_BYTES: usize = 256;
 /// Bounded binding option bits. Only alias/global actions may carry them.
 pub const BINDING_OPTION_LOCKED: u8 = 1;
 pub const BINDING_OPTION_REPEATING: u8 = 2;
@@ -79,6 +84,13 @@ pub struct BindingRecord {
     pub modifiers: u32,
     pub action: BindingAction,
     pub options: u8,
+}
+
+/// Bounded opaque display metadata installed beside a binding record.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct BindingLabel {
+    pub key_label: String,
+    pub description: String,
 }
 
 /// Validation/installation failure reasons (bounded labels for IPC/status).
@@ -449,6 +461,7 @@ fn validate_native_command(command: &WmCommand) -> Result<(), BindError> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BindingTable {
     records: Vec<BindingRecord>,
+    labels: BTreeMap<(u32, u32), BindingLabel>,
     installed: bool,
     generation: u64,
     rejected: u64,
@@ -468,6 +481,7 @@ impl BindingTable {
     pub fn new() -> Self {
         Self {
             records: Vec::new(),
+            labels: BTreeMap::new(),
             installed: false,
             generation: 0,
             rejected: 0,
@@ -490,6 +504,16 @@ impl BindingTable {
     /// Validate and atomically install a complete configured record set.
     /// On any validation failure the previous records and counters remain.
     pub fn install(&mut self, records: Vec<BindingRecord>) -> Result<InstallSummary, BindError> {
+        self.install_with_labels(records, BTreeMap::new())
+    }
+
+    /// Install records and their display metadata atomically; a rejected
+    /// install preserves the previous records and labels unchanged.
+    pub fn install_with_labels(
+        &mut self,
+        records: Vec<BindingRecord>,
+        labels: BTreeMap<(u32, u32), BindingLabel>,
+    ) -> Result<InstallSummary, BindError> {
         self.check(&records)?;
         let mut records = records;
         records.sort_unstable_by_key(|r| packed_key(r.keycode, r.modifiers));
@@ -513,6 +537,7 @@ impl BindingTable {
             .filter(|r| matches!(r.action, BindingAction::GlobalShortcut(_)))
             .count();
         self.records = records;
+        self.labels = labels;
         self.installed = true;
         self.generation = self.generation.saturating_add(1);
         self.native = native;
@@ -621,6 +646,10 @@ impl BindingTable {
 
     pub fn records(&self) -> &[BindingRecord] {
         &self.records
+    }
+
+    pub fn label_for(&self, keycode: u32, modifiers: u32) -> Option<&BindingLabel> {
+        self.labels.get(&(modifiers, keycode))
     }
 
     pub fn record_count(&self) -> usize {
@@ -1385,6 +1414,56 @@ mod tests {
             assert_eq!(table.install(vec![bad]), Err(BindError::InvalidOptions));
         }
         assert_eq!(table.record_count(), 2);
+    }
+
+    #[test]
+    fn labels_install_atomically_and_preserve_previous_on_rejection() {
+        let mut table = BindingTable::new();
+        assert!(table.label_for(28, MOD_SUPER).is_none());
+        let mut labels = std::collections::BTreeMap::new();
+        labels.insert(
+            (MOD_SUPER, 28),
+            BindingLabel {
+                key_label: "RETURN".to_string(),
+                description: "Terminal".to_string(),
+            },
+        );
+        table
+            .install_with_labels(vec![native(28, MOD_SUPER, WmCommand::FocusNext)], labels)
+            .expect("labeled install");
+        assert_eq!(table.record_count(), 1);
+        assert_eq!(
+            table
+                .label_for(28, MOD_SUPER)
+                .map(|label| label.key_label.as_str()),
+            Some("RETURN")
+        );
+        assert_eq!(
+            table
+                .label_for(28, MOD_SUPER)
+                .map(|label| label.description.as_str()),
+            Some("Terminal")
+        );
+        assert_eq!(
+            table.install_with_labels(
+                vec![native(28, 0, WmCommand::FocusNext)],
+                std::collections::BTreeMap::new()
+            ),
+            Err(BindError::InvalidModifiers)
+        );
+        assert_eq!(table.record_count(), 1);
+        assert_eq!(
+            table
+                .label_for(28, MOD_SUPER)
+                .map(|label| label.description.as_str()),
+            Some("Terminal")
+        );
+        table
+            .install(vec![native(105, MOD_SUPER, WmCommand::FocusPrev)])
+            .expect("plain install");
+        assert!(table.label_for(28, MOD_SUPER).is_none());
+        assert!(table.label_for(105, MOD_SUPER).is_none());
+        assert_eq!(table.record_count(), 1);
     }
 
     fn native_with_options(

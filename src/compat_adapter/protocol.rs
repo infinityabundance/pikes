@@ -49,6 +49,7 @@ pub const MAX_ENV_NAME_BYTES: usize = 64;
 pub const MAX_ENV_VALUE_BYTES: usize = 512;
 pub const MAX_ENV_TOTAL_BYTES: usize = 16384;
 pub const MAX_ACTION_TOKEN: u32 = 0x7fff_ffff;
+const KEY_MODIFIERS: [&str; 5] = ["SHIFT", "CTRL", "CONTROL", "ALT", "SUPER"];
 
 pub const MOD_SHIFT: u32 = 1 << 0;
 pub const MOD_CONTROL: u32 = 1 << 2;
@@ -321,6 +322,8 @@ pub struct WireBinding {
     pub keycode: u32,
     pub action: WireAction,
     pub options: u8,
+    pub key_label: String,
+    pub description: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -2837,6 +2840,8 @@ struct Candidate {
     modifiers: u32,
     action: CandidateAction,
     options: u8,
+    key_label: String,
+    description: String,
 }
 
 fn parse_options(raw: &str) -> Result<u8, ()> {
@@ -2856,24 +2861,33 @@ fn parse_options(raw: &str) -> Result<u8, ()> {
 }
 
 fn encode_options(options: u8) -> String {
-    let mut parts = Vec::new();
-    if options & OPTION_LOCKED != 0 {
-        parts.push("locked");
+    let names = [
+        (OPTION_LOCKED, "locked"),
+        (OPTION_REPEATING, "repeating"),
+        (OPTION_NON_CONSUMING, "non_consuming"),
+        (OPTION_MOUSE, "mouse"),
+    ];
+    let parts: Vec<&str> = names
+        .iter()
+        .filter(|(bit, _)| options & bit != 0)
+        .map(|(_, name)| *name)
+        .collect();
+    let s = parts.join(",");
+    (if s.is_empty() { "-" } else { s.as_str() }).to_string()
+}
+
+fn bind_metadata(raw: &RawBind) -> (String, String) {
+    let mut last = "";
+    for token in raw.keys.split('+').map(str::trim) {
+        if !token.is_empty() && !KEY_MODIFIERS.iter().any(|m| token.eq_ignore_ascii_case(m)) {
+            last = token;
+        }
     }
-    if options & OPTION_REPEATING != 0 {
-        parts.push("repeating");
-    }
-    if options & OPTION_NON_CONSUMING != 0 {
-        parts.push("non_consuming");
-    }
-    if options & OPTION_MOUSE != 0 {
-        parts.push("mouse");
-    }
-    if parts.is_empty() {
-        String::new()
-    } else {
-        format!(" {}", parts.join(","))
-    }
+    let valid = |s: &str| s.len() <= 64 && s.bytes().all(|b| (0x21..=0x7e).contains(&b));
+    let key = (if valid(last) { last } else { "" }).to_string();
+    let ok = raw.description.len() <= 256 && !raw.description.chars().any(char::is_control);
+    let description = (if ok { raw.description.as_str() } else { "" }).to_string();
+    (key, description)
 }
 
 enum CandidateAction {
@@ -2974,11 +2988,14 @@ pub fn translate(report: &ShimReport, alias_prefix: &str) -> Result<Translation,
             CandidateAction::Exec(command)
         };
         let chord = (modifiers, keycode);
+        let (key_label, description) = bind_metadata(raw);
         let candidate = Candidate {
             keycode,
             modifiers,
             action,
             options,
+            key_label,
+            description,
         };
         if let Some(&existing) = index.get(&chord) {
             candidates[existing] = candidate;
@@ -3027,6 +3044,8 @@ pub fn translate(report: &ShimReport, alias_prefix: &str) -> Result<Translation,
             keycode: candidate.keycode,
             action,
             options: candidate.options,
+            key_label: candidate.key_label,
+            description: candidate.description,
         });
     }
     let action = match report.universal_paste {
@@ -3118,7 +3137,11 @@ pub fn encode_install_with_env_reload(
                 let _ = write!(out, "global {target}");
             }
         }
-        let _ = writeln!(out, "{}", encode_options(binding.options));
+        let (key, desc) = (
+            encode_hex_field(&binding.key_label, 64).unwrap_or("-".into()),
+            encode_hex_field(&binding.description, 256).unwrap_or("-".into()),
+        );
+        let _ = writeln!(out, " {} {key} {desc}", encode_options(binding.options));
     }
     for (key, value) in &translation.config_values {
         let _ = writeln!(out, "cfg {key} {value}");

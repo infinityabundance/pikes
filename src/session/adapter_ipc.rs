@@ -28,9 +28,10 @@ use super::wayland::{SEAT_REPEAT_DELAY, SEAT_REPEAT_RATE};
 use super::{SessionLockPhase, SessionState, StateError};
 use crate::core::bindings::{
     is_pointer_pseudo_keycode, parse_action_token, supported_keycode, validate_alias,
-    validate_global_target, BindingAction, BindingRecord, BindingTable, BINDING_OPTION_LOCKED,
-    BINDING_OPTION_MOUSE, BINDING_OPTION_NON_CONSUMING, BINDING_OPTION_REPEATING, MAX_ALIAS_BYTES,
-    MAX_BINDINGS, MOD_ALLOWED_MASK,
+    validate_global_target, BindingAction, BindingLabel, BindingRecord, BindingTable,
+    BINDING_OPTION_LOCKED, BINDING_OPTION_MOUSE, BINDING_OPTION_NON_CONSUMING,
+    BINDING_OPTION_REPEATING, MAX_ALIAS_BYTES, MAX_BINDINGS, MAX_BIND_DESCRIPTION_BYTES,
+    MAX_BIND_LABEL_BYTES, MOD_ALLOWED_MASK,
 };
 use crate::core::input::MAX_KEYS_DOWN;
 use crate::core::journal::{BindingTableOutcome, JournalEvent};
@@ -207,6 +208,7 @@ struct PendingInstall {
     token: u64,
     expected: usize,
     records: Vec<BindingRecord>,
+    labels: BTreeMap<(u32, u32), BindingLabel>,
     config: Vec<(String, String)>,
     workspace_layouts: BTreeMap<usize, WorkspaceLayout>,
     env: BTreeMap<String, String>,
@@ -219,6 +221,7 @@ struct PendingInstall {
 struct ReadyInstall {
     token: u64,
     records: Vec<BindingRecord>,
+    labels: BTreeMap<(u32, u32), BindingLabel>,
     config: WmConfig,
     default_layout: WorkspaceLayout,
     workspace_layouts: BTreeMap<usize, WorkspaceLayout>,
@@ -1115,6 +1118,10 @@ impl AdapterBridge {
         self.bindings.record_count()
     }
 
+    pub(super) fn bindings_table(&self) -> &BindingTable {
+        &self.bindings
+    }
+
     pub(super) fn active_env(&self) -> &BTreeMap<String, String> {
         &self.env
     }
@@ -1134,7 +1141,10 @@ impl AdapterBridge {
     fn commit_ready(&mut self, ready: ReadyInstall) {
         let token = ready.token;
         let action = ready.action.clone();
-        match self.bindings.install(ready.records) {
+        match self
+            .bindings
+            .install_with_labels(ready.records, ready.labels)
+        {
             Ok(summary) => {
                 self.config = ready.config;
                 self.env = ready.env;
@@ -1216,7 +1226,10 @@ impl AdapterBridge {
         let token = ready.token;
         let reload = ready.reload.unwrap_or(0);
         let action = ready.action.clone();
-        match self.bindings.install(ready.records) {
+        match self
+            .bindings
+            .install_with_labels(ready.records, ready.labels)
+        {
             Ok(summary) => {
                 self.config = ready.config;
                 self.env = ready.env;
@@ -1889,6 +1902,7 @@ impl AdapterBridge {
                         token,
                         expected,
                         records: Vec::with_capacity(expected.min(MAX_BINDINGS)),
+                        labels: BTreeMap::new(),
                         config: Vec::new(),
                         workspace_layouts: BTreeMap::new(),
                         env: BTreeMap::new(),
@@ -1916,48 +1930,75 @@ impl AdapterBridge {
                     return;
                 };
                 let parsed = match parts.len() {
-                    5 | 6 => match (
-                        parts[1].parse::<u32>(),
-                        parts[2].parse::<u32>(),
-                        parse_rec_options(parts.get(5).copied()),
-                    ) {
-                        (Ok(modifiers), Ok(keycode), Ok(options)) => {
-                            let action = match parts[3] {
-                                "native" => match parse_action_token(parts[4]) {
-                                    Ok(action) => Ok(action),
-                                    Err(err) => Err(err.label()),
-                                },
-                                "alias" => {
-                                    if parts[4].len() > MAX_ALIAS_BYTES
-                                        || validate_alias(parts[4]).is_err()
-                                    {
-                                        Err("invalid_alias")
-                                    } else {
-                                        Ok(BindingAction::DispatchAlias(parts[4].to_string()))
+                    5 | 6 | 8 => {
+                        let options = if parts.len() == 8 && parts[5] == "-" {
+                            Ok(0)
+                        } else {
+                            parse_rec_options(parts.get(5).copied())
+                        };
+                        let label = if parts.len() == 8 {
+                            decode_hex_text(parts[6], MAX_BIND_LABEL_BYTES, true)
+                                .filter(|key| key.bytes().all(|b| (0x21..=0x7e).contains(&b)))
+                                .zip(decode_hex_text(parts[7], MAX_BIND_DESCRIPTION_BYTES, true))
+                                .map(|(key_label, description)| BindingLabel {
+                                    key_label,
+                                    description,
+                                })
+                        } else {
+                            Some(BindingLabel::default())
+                        };
+                        match (
+                            parts[1].parse::<u32>(),
+                            parts[2].parse::<u32>(),
+                            options,
+                            label,
+                        ) {
+                            (Ok(modifiers), Ok(keycode), Ok(options), Some(label)) => {
+                                let action = match parts[3] {
+                                    "native" => match parse_action_token(parts[4]) {
+                                        Ok(action) => Ok(action),
+                                        Err(err) => Err(err.label()),
+                                    },
+                                    "alias" => {
+                                        if parts[4].len() > MAX_ALIAS_BYTES
+                                            || validate_alias(parts[4]).is_err()
+                                        {
+                                            Err("invalid_alias")
+                                        } else {
+                                            Ok(BindingAction::DispatchAlias(parts[4].to_string()))
+                                        }
                                     }
-                                }
-                                "global" => match validate_global_target(parts[4]) {
-                                    Ok(()) => {
-                                        Ok(BindingAction::GlobalShortcut(parts[4].to_string()))
-                                    }
-                                    Err(err) => Err(err.label()),
-                                },
-                                _ => Err("invalid_action"),
-                            };
-                            action.map(|action| BindingRecord {
-                                keycode,
-                                modifiers,
-                                action,
-                                options,
-                            })
+                                    "global" => match validate_global_target(parts[4]) {
+                                        Ok(()) => {
+                                            Ok(BindingAction::GlobalShortcut(parts[4].to_string()))
+                                        }
+                                        Err(err) => Err(err.label()),
+                                    },
+                                    _ => Err("invalid_action"),
+                                };
+                                action.map(|action| {
+                                    (
+                                        BindingRecord {
+                                            keycode,
+                                            modifiers,
+                                            action,
+                                            options,
+                                        },
+                                        label,
+                                    )
+                                })
+                            }
+                            (_, _, Err(reason), _) => Err(reason),
+                            _ => Err("invalid_record"),
                         }
-                        (_, _, Err(reason)) => Err(reason),
-                        _ => Err("invalid_record"),
-                    },
+                    }
                     _ => Err("invalid_record"),
                 };
                 match parsed {
-                    Ok(record) if pending.records.len() < pending.expected => {
+                    Ok((record, label)) if pending.records.len() < pending.expected => {
+                        pending
+                            .labels
+                            .insert((record.modifiers, record.keycode), label);
                         pending.records.push(record);
                     }
                     Ok(_) => pending.error = Some("record_count_mismatch"),
@@ -2152,6 +2193,7 @@ impl AdapterBridge {
                 self.ready = Some(ReadyInstall {
                     token: pending.token,
                     records: pending.records,
+                    labels: pending.labels,
                     config: parsed.config,
                     default_layout: parsed.default_layout,
                     workspace_layouts: pending.workspace_layouts,

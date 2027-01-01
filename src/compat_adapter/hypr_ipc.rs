@@ -11,9 +11,9 @@
 //! `j/workspaces`, `j/clients`, `j/activewindow`, `activewindow`,
 //! `j/activeworkspace`, `j/layers`, `j/instances`, `j/devices`, `devices`,
 //! `plugin list[-j]`, `j/locked`, `locked`, `j/cursorpos`, `cursorpos`,
-//! `j/version`, `version`, `dispatch <expr>`) is served from a live authority
-//! `omarchy-state` snapshot (lock-sensitive monitor/option/device queries
-//! fetch live). `j/version`/`version` report truthful Pikes identity only
+//! `j/version`, `version`, `binds`, `j/binds`, `dispatch <expr>`) is served
+//! from a live authority `omarchy-state` snapshot (lock-sensitive monitor/
+//! option/device queries and the installed `omarchy-binds` table fetch live). `j/version`/`version` report truthful Pikes identity only
 //! (`compositor=pikes`, Cargo package version, unknown commit/date; no
 //! fabricated Hyprland metadata). Plain
 //! `activewindow` returns the Hyprland window text or `Invalid`, plain
@@ -209,6 +209,7 @@ pub enum Request {
     Version { json: bool },
     Locked { json: bool },
     GetProp { window: String, prop: GetPropKind },
+    Binds { json: bool },
     Dispatch(String),
     Reload,
     ConfigErrors,
@@ -474,6 +475,105 @@ pub fn parse_config_errors_response(response: &str) -> Result<Option<String>, &'
         code if code.is_empty() => Ok(None),
         code => Ok(Some(format!("config error: {code}"))),
     }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BindEntry {
+    pub modifiers: u32,
+    pub keycode: u32,
+    pub options: u8,
+    pub key: String,
+    pub description: String,
+}
+
+const PSEUDO_KEYS: [&str; 4] = ["mouse:272", "mouse:273", "mouse_down", "mouse_up"];
+
+/// Parse the authority's bounded `omarchy-binds` export. Malformed, oversized,
+/// truncated or incomplete (`included < total`) responses are rejected.
+pub fn parse_binds_response(response: &str) -> Result<Vec<BindEntry>, &'static str> {
+    (response.len() <= 32768 && response.starts_with("ok\n"))
+        .then_some(())
+        .ok_or(ERR_UNSUPPORTED)?;
+    let num = |v: &str, max: u32| parse_u32_digits(v, max, "b").map_err(|_| ERR_UNSUPPORTED);
+    let decode = |v: &str, max: usize| match v {
+        "-" => Ok(String::new()),
+        hex => decode_hex_text(hex, max).map_err(|_| ERR_UNSUPPORTED),
+    };
+    let mut entries = Vec::new();
+    let mut end = None;
+    for line in response.lines().skip(1) {
+        end.is_none().then_some(()).ok_or(ERR_UNSUPPORTED)?;
+        let f: Vec<&str> = line.split(' ').collect();
+        match f.as_slice() {
+            ["end", included, total] => {
+                end = Some((num(included, 4096)? as usize, num(total, 4096)? as usize));
+            }
+            ["bind", mods, raw, options, key, desc] if entries.len() < 1024 => {
+                let raw = num(raw, 0x3ff)?;
+                let (keycode, fallback) = if raw < 0x3fb {
+                    (raw + 8, format!("code:{}", raw + 8))
+                } else {
+                    let fallback = PSEUDO_KEYS.get(raw as usize - 0x3fb).copied().unwrap_or("");
+                    (0, fallback.to_string())
+                };
+                let label = decode(key, MAX_TOKEN_BYTES)?;
+                if !label.bytes().all(|b| (0x21..=0x7e).contains(&b)) {
+                    return Err(ERR_UNSUPPORTED);
+                }
+                entries.push(BindEntry {
+                    modifiers: num(mods, 0xff)?,
+                    keycode,
+                    options: num(options, 15)? as u8,
+                    key: if label.is_empty() { fallback } else { label },
+                    description: decode(desc, MAX_LABEL_BYTES)?,
+                });
+            }
+            _ => return Err(ERR_UNSUPPORTED),
+        }
+    }
+    let (included, total) = end.ok_or(ERR_UNSUPPORTED)?;
+    (included == entries.len() && included == total)
+        .then_some(entries)
+        .ok_or(ERR_UNSUPPORTED)
+}
+
+/// Pinned Hyprland plain `binds` record shape. Plain `flags` is reported as
+/// `0` (Hyprland's plain flags bitfield is not represented in authority state;
+/// the pinned menu ignores it) while JSON booleans below stay truthful.
+pub fn binds_plain(entries: &[BindEntry]) -> String {
+    let mut out = String::new();
+    for entry in entries {
+        let _ = write!(
+            out,
+            "bind\n\tflags: 0\n\tmodmask: {}\n\tsubmap: \n\tkey: {}\n\tkeycode: {}\n\tcatchall: 0\n\tdescription: {}\n\tdispatcher: __lua\n\targ: \n",
+            entry.modifiers,
+            sanitize_event_text(&entry.key, false),
+            entry.keycode,
+            sanitize_event_text(&entry.description, false)
+        );
+    }
+    out
+}
+
+pub fn binds_json(entries: &[BindEntry]) -> String {
+    let items: Vec<String> = entries
+        .iter()
+        .map(|e| {
+            format!(
+                "{{\"locked\":{},\"mouse\":{},\"release\":false,\"repeat\":{},\"longPress\":false,\"non_consuming\":{},\"auto_consuming\":false,\"has_description\":{},\"modmask\":{},\"submap\":\"\",\"submap_universal\":\"\",\"key\":{},\"keycode\":{},\"catch_all\":false,\"description\":{},\"allow_input_capture\":false,\"dispatcher\":\"__lua\",\"arg\":\"\"}}",
+                e.options & 1 != 0,
+                e.options & 8 != 0,
+                e.options & 2 != 0,
+                e.options & 4 != 0,
+                !e.description.is_empty(),
+                e.modifiers,
+                json_string(&e.key),
+                e.keycode,
+                json_string(&e.description)
+            )
+        })
+        .collect();
+    format!("[{}]", items.join(","))
 }
 
 /// `j/instances` response: the single truthful Pikes authority session as the
@@ -1210,6 +1310,8 @@ pub fn classify_request(bytes: &[u8]) -> Request {
         "version" => Request::Version { json: false },
         "j/locked" => Request::Locked { json: true },
         "locked" => Request::Locked { json: false },
+        "j/binds" => Request::Binds { json: true },
+        "binds" => Request::Binds { json: false },
         "reload" => Request::Reload,
         "configerrors" => Request::ConfigErrors,
         _ => Request::Unknown,
@@ -4067,5 +4169,145 @@ mod tests {
         ] {
             assert_eq!(classify_request(bad), Request::Unknown, "accepted {bad:?}");
         }
+    }
+
+    #[test]
+    fn binds_request_classification_is_exact() {
+        assert_eq!(classify_request(b"binds"), Request::Binds { json: false });
+        assert_eq!(classify_request(b"j/binds"), Request::Binds { json: true });
+        assert_eq!(classify_request(b"binds\n"), Request::Invalid);
+        for bad in [
+            &b"binds extra"[..],
+            &b"j/binds extra"[..],
+            &b"bind"[..],
+            &b"j/bind"[..],
+        ] {
+            assert_eq!(classify_request(bad), Request::Unknown, "accepted {bad:?}");
+        }
+    }
+
+    #[test]
+    fn binds_response_parser_is_bounded_and_resolves_keys() {
+        let parsed = parse_binds_response(
+            "ok\nbind 64 17 0 - -\nbind 64 1019 8 - -\nbind 0 1021 0 - -\nbind 64 12 1 636f64653a3230 526573697a65\nend 4 4\n",
+        )
+        .expect("parse binds");
+        assert_eq!(
+            parsed,
+            vec![
+                BindEntry {
+                    modifiers: 64,
+                    keycode: 25,
+                    options: 0,
+                    key: "code:25".to_string(),
+                    description: String::new(),
+                },
+                BindEntry {
+                    modifiers: 64,
+                    keycode: 0,
+                    options: 8,
+                    key: "mouse:272".to_string(),
+                    description: String::new(),
+                },
+                BindEntry {
+                    modifiers: 0,
+                    keycode: 0,
+                    options: 0,
+                    key: "mouse_down".to_string(),
+                    description: String::new(),
+                },
+                BindEntry {
+                    modifiers: 64,
+                    keycode: 20,
+                    options: 1,
+                    key: "code:20".to_string(),
+                    description: "Resize".to_string(),
+                },
+            ]
+        );
+        assert_eq!(parse_binds_response("ok\nend 0 0\n"), Ok(Vec::new()));
+        for bad in [
+            "",
+            "err\nend 0 0\n",
+            "ok\n",
+            "ok\nbind 64 17 0 - -\nend 0 0\n",
+            "ok\nbind 64 17 0 - -\nend 1 2\n",
+            "ok\nbind 64 17 0 - -\n",
+            "ok\nbind 64 17 0 - -\nend 1 1\nextra\n",
+            "ok\nbind 64 17 0 zz -\nend 1 1\n",
+            "ok\nbind 64 17 0 20 -\nend 1 1\n",
+            "ok\nbind 64 17 0 - 0a\nend 1 1\n",
+            "ok\nbind 64 17 0 ff -\nend 1 1\n",
+            "ok\nbind 64 4000 0 - -\nend 1 1\n",
+            "ok\nbind 64 17 16 - -\nend 1 1\n",
+            "ok\nbind 64 17 0 -\nend 1 1\n",
+        ] {
+            assert!(parse_binds_response(bad).is_err(), "accepted {bad:?}");
+        }
+        let mut oversized = String::from("ok\n");
+        while oversized.len() <= 32 * 1024 {
+            oversized.push_str("bind 64 17 0 - -\n");
+        }
+        assert!(parse_binds_response(&oversized).is_err());
+        let mut many = String::from("ok\n");
+        for _ in 0..1025 {
+            many.push_str("bind 64 17 0 - -\n");
+        }
+        many.push_str("end 1025 1025\n");
+        assert!(parse_binds_response(&many).is_err());
+    }
+
+    #[test]
+    fn binds_plain_and_json_match_pinned_hyprland_shape() {
+        let entries = [
+            BindEntry {
+                modifiers: 64,
+                keycode: 25,
+                options: 15,
+                key: "W".to_string(),
+                description: "Close".to_string(),
+            },
+            BindEntry {
+                modifiers: 0,
+                keycode: 0,
+                options: 0,
+                key: "TAB".to_string(),
+                description: String::new(),
+            },
+        ];
+        assert_eq!(
+            binds_plain(&entries),
+            "bind\n\tflags: 0\n\tmodmask: 64\n\tsubmap: \n\tkey: W\n\tkeycode: 25\n\tcatchall: 0\n\tdescription: Close\n\tdispatcher: __lua\n\targ: \nbind\n\tflags: 0\n\tmodmask: 0\n\tsubmap: \n\tkey: TAB\n\tkeycode: 0\n\tcatchall: 0\n\tdescription: \n\tdispatcher: __lua\n\targ: \n"
+        );
+        assert_eq!(
+            binds_json(&entries),
+            "[{\"locked\":true,\"mouse\":true,\"release\":false,\"repeat\":true,\"longPress\":false,\"non_consuming\":true,\"auto_consuming\":false,\"has_description\":true,\"modmask\":64,\"submap\":\"\",\"submap_universal\":\"\",\"key\":\"W\",\"keycode\":25,\"catch_all\":false,\"description\":\"Close\",\"allow_input_capture\":false,\"dispatcher\":\"__lua\",\"arg\":\"\"},{\"locked\":false,\"mouse\":false,\"release\":false,\"repeat\":false,\"longPress\":false,\"non_consuming\":false,\"auto_consuming\":false,\"has_description\":false,\"modmask\":0,\"submap\":\"\",\"submap_universal\":\"\",\"key\":\"TAB\",\"keycode\":0,\"catch_all\":false,\"description\":\"\",\"allow_input_capture\":false,\"dispatcher\":\"__lua\",\"arg\":\"\"}]"
+        );
+        let stock: Vec<BindEntry> = (0..252)
+            .map(|index| BindEntry {
+                modifiers: 64,
+                keycode: 20 + (index % 60),
+                options: index as u8 & 15,
+                key: "code:20".to_string(),
+                description: "Resize window".to_string(),
+            })
+            .collect();
+        assert!(binds_json(&stock).len() < 256 * 1024);
+        assert!(binds_plain(&stock).len() < 256 * 1024);
+        let weird = [BindEntry {
+            modifiers: 0,
+            keycode: 15,
+            options: 0,
+            key: "a\"b".to_string(),
+            description: "x\ny".to_string(),
+        }];
+        let plain = binds_plain(&weird);
+        assert!(plain.contains("\tkey: a\"b\n\tkeycode: 15\n"));
+        assert!(plain.contains("\tdescription: x y\n"));
+        let json = binds_json(&weird);
+        assert!(json.contains("\"key\":\"a\\\"b\""));
+        assert!(json.contains("\"description\":\"x\\ny\""));
+        assert_eq!(binds_plain(&[]), "");
+        assert_eq!(binds_json(&[]), "[]");
     }
 }
