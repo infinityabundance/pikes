@@ -3739,8 +3739,22 @@ claim without evidence. Keep classifications honest and the authority razor-thin
   `lock_pam_config=present lock_password_auth=pam`, `systemd_cat_shim=present
   journald=absent`, `shell_launcher=autostart_omarchy_launch_shell
   main_shell_running=yes`, `trusted_lockers=/usr/bin/pikes,/usr/bin/quickshell`;
-  actually locking/unlocking with Omarchy's own lock screen, input routing and
-  recovery capture remains NOT RUN (NOT proven by this observation).
+  **Live lock/unlock proof (2027-01-01):** `SUPER+CTRL+L` opened the
+  unmodified stock Quickshell lock screen with the persisted wallpaper, the
+  password field accepted a real typed password through Pikes input routing
+  and PAM (`omarchy-lock-password` from pinned `omarchy-apply-lock`), and the
+  session unlocked back to the live desktop. Root causes found and fixed
+  while proving it: (1) guest tmpfs `/run` hid `/run/faillock` required by
+  pinned `pam_faillock` — all four guest boots now create root:root 0700
+  `/run/faillock` and log `lock_faillock_dir=present`; (2) the read-only 9p
+  hostroot is served by container uid 1000 which could not read root-only
+  `/etc/shadow` — images now stage a root:1234 0640
+  `/opt/pikes-auth/shadow.seed`, compose services grant only supplementary gid
+  1234, and guest boot copies it to root:root 0600 tmpfs and bind-mounts it
+  over `/etc/shadow` (`lock_shadow_bindmount=yes`), preserving stock guest
+  permissions. Still NOT RUN for this item: screen capture while locked and
+  across a renderer replacement/recovery, plus wrong-password/fail-lock
+  bounded retry evidence.
 - [ ] **Persistent user preferences.** Stop resetting fonts on every boot
   (`guest-boot.sh` still runs `omarchy-font-set` unconditionally); use the
   persisted theme `colors.toml` instead of hardcoding Tokyo Night in the Pikes

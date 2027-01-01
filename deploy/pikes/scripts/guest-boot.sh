@@ -60,6 +60,23 @@ export XDG_DATA_DIRS=/usr/local/share:/usr/share
 export OMARCHY_PATH=/usr/share/omarchy
 export PATH="$HOME/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/usr/share/omarchy/bin"
 export LANG=C.UTF-8 LC_ALL=C.UTF-8 TERM=xterm-256color
+
+# The read-only 9p hostroot is served by the unprivileged container QEMU
+# process, which cannot read root-only /etc/shadow. Stage the image's shadow
+# seed (0640 root:1234; container has supplementary gid 1234) into a guest
+# tmpfs file owned root:root 0600 and bind-mount it over /etc/shadow, so PAM
+# runs against the real shadow database with stock guest permissions.
+mkdir -p /run/pikes-auth 2>/dev/null || true
+lock_shadow_bindmount=no
+if [ -f /opt/pikes-auth/shadow.seed ]; then
+    cp /opt/pikes-auth/shadow.seed /run/pikes-auth/shadow 2>/dev/null || true
+    chown 0:0 /run/pikes-auth/shadow 2>/dev/null || true
+    chmod 600 /run/pikes-auth/shadow 2>/dev/null || true
+    if /usr/bin/mount --bind /run/pikes-auth/shadow /etc/shadow 2>/dev/null; then
+        lock_shadow_bindmount=yes
+    fi
+fi
+ev "lock_shadow_bindmount=$lock_shadow_bindmount"
 unset WAYLAND_DISPLAY DISPLAY WAYLAND_SOCKET HYPRLAND_INSTANCE_SIGNATURE || true
 
 mkdir -p "$HOME/.local/bin" "$HOME/.config" "$XDG_STATE_HOME/omarchy/current/theme" \
@@ -257,6 +274,13 @@ ev "lock_pam_config=$([ -f /etc/pam.d/omarchy-lock-password ] && echo present ||
 ev "systemd_cat_shim=$([ -x "$HOME/.local/bin/systemd-cat" ] && echo present || echo missing) journald=absent"
 ev "session_user=pikes uid=$DESKTOP_UID gid=$DESKTOP_GID"
 ev "xdg_runtime_dir=$RUNTIME owner=$(stat -c '%u' "$RUNTIME") mode=$(stat -c '%a' "$RUNTIME")"
+
+# systemd-tmpfiles creates this in a systemd boot; the pinned lock PAM stack
+# has pam_faillock required, and the guest tmpfs /run must provide it.
+mkdir -p /run/faillock 2>/dev/null || true
+chown 0:0 /run/faillock 2>/dev/null || true
+chmod 700 /run/faillock 2>/dev/null || true
+ev "lock_faillock_dir=$([ -d /run/faillock ] && echo present || echo missing) owner=$(stat -c '%u:%g' /run/faillock 2>/dev/null || echo none) mode=$(stat -c '%a' /run/faillock 2>/dev/null || echo none)"
 
 mkdir -p /run/udev 2>/dev/null || true
 /usr/lib/systemd/systemd-udevd --daemon > "$EVIDENCE/udevd.log" 2>&1 &

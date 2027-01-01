@@ -294,7 +294,7 @@ END {
                 else if (key == "cap_drop") listkey = "cap_drop"
                 else if (key == "cap_add") bad(deploy " " svc " has cap_add")
                 else if (key == "devices") bad(deploy " " svc " declares devices")
-                else if (key == "group_add") bad(deploy " " svc " has group_add")
+                else if (key == "group_add") listkey = "group_add"
                 else if (key == "device_cgroup_rules") bad(deploy " " svc " has device_cgroup_rules")
                 else if (key == "cgroup_parent") bad(deploy " " svc " has cgroup_parent")
                 else if (key == "pid" || key == "ipc" || key == "uts") { if (val == "host") bad(deploy " " svc " uses " key " host") }
@@ -314,6 +314,10 @@ END {
                     if (item == "no-new-privileges:true") seopt[svc] = 1
                 } else if (listkey == "cap_drop") {
                     if (item == "ALL") capall[svc] = 1
+                } else if (listkey == "group_add") {
+                    gsub(/["']/, "", item)
+                    if (item != "1234") bad(deploy " " svc " group_add must be only gid 1234")
+                    grp[svc] = item
                 } else if (listkey == "volumes") {
                     if (item ~ /^types?[ \t]*:/ || item ~ /^(source|target|type)[ \t]*:/) bad(deploy " " svc " uses long volume syntax")
                     src = item; sub(/:.*$/, "", src)
@@ -347,6 +351,11 @@ END {
         if (!(s in priv) || priv[s] != "false") bad(deploy " " s " privileged must be false")
         if (!(s in seopt)) bad(deploy " " s " missing no-new-privileges security_opt")
         if (!(s in capall)) bad(deploy " " s " missing cap_drop ALL")
+        if (deploy == "comparison" && s == "harness") {
+            if (s in grp) bad(deploy " harness must not have group_add")
+        } else if (!(s in grp) || grp[s] != "1234") {
+            bad(deploy " " s " must grant only supplementary gid 1234 for guest PAM shadow seed")
+        }
         if (!(s in mem) || !(s in swap)) bad(deploy " " s " missing memory limits")
         else if (mem[s] != swap[s]) bad(deploy " " s " memswap_limit must equal mem_limit (zero extra swap)")
         if (!(s in pids)) bad(deploy " " s " missing pids_limit")
@@ -732,6 +741,57 @@ for pair in \
         pass "$label runs desktop processes as uid 1000 via setpriv"
     else
         fail "$label does not run desktop processes as uid 1000"
+    fi
+done
+
+for pair in \
+    "pikes/scripts/guest-boot.sh:pikes guest boot" \
+    "comparison/scripts/guest-boot-candidate.sh:comparison candidate guest boot" \
+    "comparison/scripts/guest-boot-reference.sh:comparison reference guest boot" \
+    "oracle/scripts/guest-boot.sh:oracle guest boot"; do
+    rel="${pair%%:*}"; label="${pair#*:}"; f="$DEPLOY/$rel"
+    if grep -Fq 'mkdir -p /run/faillock' "$f" && grep -Fq 'chmod 700 /run/faillock' "$f" \
+            && grep -Fq 'lock_faillock_dir=' "$f"; then
+        pass "$label provides the root 0700 /run/faillock directory required by pinned pam_faillock"
+    else
+        fail "$label missing /run/faillock setup for pinned pam_faillock"
+    fi
+done
+
+for pair in \
+    "pikes/scripts/guest-boot.sh:pikes guest boot" \
+    "comparison/scripts/guest-boot-candidate.sh:comparison candidate guest boot" \
+    "comparison/scripts/guest-boot-reference.sh:comparison reference guest boot" \
+    "oracle/scripts/guest-boot.sh:oracle guest boot"; do
+    rel="${pair%%:*}"; label="${pair#*:}"; f="$DEPLOY/$rel"
+    if grep -Fq '/opt/pikes-auth/shadow.seed' "$f" \
+            && grep -Fq '/usr/bin/mount --bind /run/pikes-auth/shadow /etc/shadow' "$f" \
+            && grep -Fq 'chmod 600 /run/pikes-auth/shadow' "$f" \
+            && grep -Fq 'lock_shadow_bindmount=' "$f"; then
+        pass "$label bind-mounts the root 0600 shadow seed so guest PAM can read the real shadow database"
+    else
+        fail "$label missing root-only shadow seed bind mount for PAM"
+    fi
+done
+for pair in \
+    "pikes/Dockerfile|pikes/compose.yaml:desktop" \
+    "comparison/Dockerfile.reference|comparison/compose.yaml:reference" \
+    "comparison/Dockerfile.candidate|comparison/compose.yaml:candidate" \
+    "oracle/Dockerfile|oracle/compose.yaml:oracle"; do
+    df_rel="${pair%%|*}"; rest="${pair#*|}"; service="${rest#*:}"; cf_rel="${rest%%:*}"
+    df="$DEPLOY/$df_rel"; cf="$DEPLOY/$cf_rel"
+    if grep -Fq '/opt/pikes-auth/shadow.seed' "$df" \
+            && grep -Fq 'chown 0:1234 /opt/pikes-auth/shadow.seed' "$df" \
+            && grep -Fq 'chmod 640 /opt/pikes-auth/shadow.seed' "$df" \
+            && awk -v svc="$service" '
+                $0 ~ /^  [a-z][a-z0-9_-]*:$/ { name=$1; sub(":$", "", name) }
+                name == svc && /group_add:/ { ga=1; next }
+                name == svc && ga && /- "1234"/ { found=1 }
+                END { exit !found }
+            ' "$cf" >/dev/null; then
+        pass "$df_rel stages the shadow seed and $cf_rel grants container gid 1234 to $service"
+    else
+        fail "$df_rel/$cf_rel missing shadow seed or supplementary gid 1234 for $service"
     fi
 done
 

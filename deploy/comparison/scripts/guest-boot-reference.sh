@@ -61,6 +61,18 @@ export XDG_DATA_DIRS=/usr/local/share:/usr/share
 export OMARCHY_PATH=/usr/share/omarchy
 export PATH="$HOME/.local/bin:/usr/share/omarchy/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 export LANG=C.UTF-8 LC_ALL=C.UTF-8 TERM=xterm-256color
+
+mkdir -p /run/pikes-auth 2>/dev/null || true
+lock_shadow_bindmount=no
+if [ -f /opt/pikes-auth/shadow.seed ]; then
+    cp /opt/pikes-auth/shadow.seed /run/pikes-auth/shadow 2>/dev/null || true
+    chown 0:0 /run/pikes-auth/shadow 2>/dev/null || true
+    chmod 600 /run/pikes-auth/shadow 2>/dev/null || true
+    if /usr/bin/mount --bind /run/pikes-auth/shadow /etc/shadow 2>/dev/null; then
+        lock_shadow_bindmount=yes
+    fi
+fi
+ev "lock_shadow_bindmount=$lock_shadow_bindmount"
 export DBUS_SESSION_BUS_ADDRESS="unix:path=$RUNTIME/bus"
 export PIPEWIRE_RUNTIME_DIR="$RUNTIME"
 export PULSE_SERVER="unix:$RUNTIME/pulse/native"
@@ -272,6 +284,11 @@ wait_main_shell() {
     done
     return 1
 }
+
+mkdir -p /run/faillock 2>/dev/null || true
+chown 0:0 /run/faillock 2>/dev/null || true
+chmod 700 /run/faillock 2>/dev/null || true
+ev "lock_faillock_dir=$([ -d /run/faillock ] && echo present || echo missing) owner=$(stat -c '%u:%g' /run/faillock 2>/dev/null || echo none) mode=$(stat -c '%a' /run/faillock 2>/dev/null || echo none)"
 
 mkdir -p /run/udev 2>/dev/null || true
 /usr/lib/systemd/systemd-udevd --daemon > "$EVIDENCE/udevd.log" 2>&1 &

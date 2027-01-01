@@ -20807,3 +20807,26 @@ Omarchy edit, no diagnose schema change (`field_count=76`), no minification.
   to hide a hung callback instead of a documented emulated budget, readiness
   passes without `startup_complete`, or live evidence is cited as lock-screen/
   differential/hardware proof.
+
+## D257 — guest PAM shadow visibility over read-only 9p and /run/faillock
+
+- **Decision.** Keep stock guest PAM and shadow permissions intact rather than
+  loosening image files: create `/run/faillock` root:root 0700 in every guest
+  boot (systemd-tmpfiles normally does this), stage `/opt/pikes-auth/shadow.seed`
+  as root:1234 0640 in every desktop image, grant only supplementary gid 1234
+  to QEMU-running container services, and have guest boot copy the seed to a
+  root:root 0600 tmpfs file and bind-mount it over `/etc/shadow`.
+- **Alternatives.** Running QEMU as container root (rejected: changes persisted
+  file ownership and weakens the unprivileged container boundary); making
+  `/etc/shadow` world/group-readable in the image (rejected: exposes hashes to
+  the guest desktop user); bind-mounting the original file (impossible: QEMU
+  uid 1000 cannot open it).
+- **Acceptance.** Static validation PASS=151 FAIL=0 enforces `group_add` only
+  gid 1234 and the seed/bind-mount tokens; live rebuilt image logged
+  `lock_faillock_dir=present owner=0:0 mode=700` and
+  `lock_shadow_bindmount=yes`; stock `SUPER+CTRL+L` lock screen accepted the
+  real password and unlocked the live desktop; host QEMU process groups
+  `1000 1234`.
+- **Reverse if:** any deployment loosens `group_add`, exposes the shadow seed
+  to the guest user, probes PAM with a fake permit, omits `/run/faillock`, or
+  claims capture-during-recovery/lockout-retry evidence without running it.

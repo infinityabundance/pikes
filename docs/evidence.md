@@ -19533,8 +19533,50 @@ no host devices, no Python). Artifacts are fresh under `lab/artifacts/`.
   ready, session bus 11 services, `desktop_capture_settled=ok bytes=164475`,
   `session_ready=yes`, `result=RAN`, host VNC listening on `127.0.0.1:5900`.
 - **Non-claims.** Stock lock-screen locking/unlocking with PAM password auth
-  and input routing remains NOT RUN; menu-driven font/theme/configuration
-  change persistence across restart remains NOT RUN; comparison/oracle image
-  rebuilds and differential parity remain NOT RUN. The 8 s callback deadline
-  is a documented emulated-deployment timeout (default remains 250 ms), not a
+  and input routing initially NOT RUN in the prior entry, then proven live
+  below; menu-driven font/theme/configuration change persistence across
+  restart remains NOT RUN; comparison/oracle image rebuilds and differential
+  parity remain NOT RUN. The 8 s callback deadline is a documented
+  emulated-deployment timeout (default remains 250 ms), not a
   native-hardware latency claim.
+
+## D257 — live interaction, stock lock screen PAM proof and 9p shadow/faillock fixes
+
+- **Live interaction.** Isolated host `Xvnc :5` (not the user's `:0`) attached a
+  VNC viewer to the running Pikes desktop. Real click on the bar menu icon
+  opened the stock Omarchy menu (Apps/Appearance/Trigger/Setup/Install/Remove/
+  Update/Learn/System); Escape and `Super+Space` work after viewer focus;
+  typing `echo second` / `echo three` into the stock foot terminal executed
+  normally. Note: without a host window manager, `xdotool` must focus the
+  viewer window or the first typed character can be lost at the Xvnc layer;
+  this is a host viewer/harness observation, not a guest input loss.
+- **Root causes found by live lock test.** `SUPER+CTRL+L` (Omarchy's stock lock
+  binding) opened the unmodified Quickshell lock screen with the persisted
+  wallpaper, but PAM rejected the password with `Authentication failed (n)`. A
+  guest terminal proved `unix_chkpwd` exits 9 (`AUTHINFO_UNAVAIL`) and `su`
+  fails with `Authentication service cannot retrieve authentication info`
+  because (1) guest init mounts a fresh tmpfs over `/run`, hiding the image's
+  `/run/faillock` required by pinned `pam_faillock`, and (2) the read-only 9p
+  hostroot is served by container uid 1000, which cannot open root-only
+  `/etc/shadow` (verified `docker exec ... head /etc/shadow` -> permission
+  denied).
+- **Fixes.** All four guest boots create `/run/faillock` root:root 0700 and log
+  `lock_faillock_dir=present ...`; all four Dockerfiles stage
+  `/opt/pikes-auth/shadow.seed` (copy of `/etc/shadow`, mode 0640 root:1234);
+  compose services running QEMU (`pikes desktop`, `oracle`, `comparison
+  reference` and `candidate`; harness excluded) grant only supplementary gid
+  `1234` via `group_add`; each guest boot copies the seed to root:root 0600
+  tmpfs and bind-mounts it over `/etc/shadow`, logging
+  `lock_shadow_bindmount=yes`. This preserves stock guest-only root access to
+  the real shadow database. `deploy/validate.sh` statically enforces the
+  group_add/seed/bind-mount contract: PASS=151 FAIL=0.
+- **Live proof.** Rebuilt image with persistent state: observation
+  `lock_faillock_dir=present owner=0:0 mode=700`,
+  `lock_shadow_bindmount=yes`; host `docker exec ... grep Groups /proc/7/status`
+  -> `1000 1234`; `ls -ln /opt/pikes-auth/shadow.seed` -> `0 1234 640`.
+  `SUPER+CTRL+L` -> stock lock screen; typed password `pikes` + Enter ->
+  unlocked to the live desktop (`desktop-unlock4` screenshot observed).
+- **Non-claims / remaining.** Capture while locked and across renderer
+  replacement/recovery, wrong-password/lockout retry bounds, menu-driven
+  font/theme/configuration change persistence across restart, comparison/
+  oracle live rebuilds and differential parity remain NOT RUN.

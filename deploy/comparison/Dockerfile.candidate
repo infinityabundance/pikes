@@ -99,6 +99,10 @@ RUN set -eu; \
     printf 'pikes:%s\n' "$PIKES_DESKTOP_PASSWORD" | chpasswd; \
     chown root:root /etc/pam.d/omarchy-lock-password; \
     chmod 644 /etc/pam.d/omarchy-lock-password; \
+    mkdir -p /opt/pikes-auth; \
+    cp -p /etc/shadow /opt/pikes-auth/shadow.seed; \
+    chown 0:1234 /opt/pikes-auth/shadow.seed; \
+    chmod 640 /opt/pikes-auth/shadow.seed; \
     [ -f /etc/pam.d/system-local-login ] || { echo "missing /etc/pam.d/system-local-login" >&2; exit 1; }; \
     for m in pam_faillock pam_unix pam_permit pam_env; do \
         [ -f "/usr/lib/security/$m.so" ] || { echo "missing PAM module $m" >&2; exit 1; }; \
