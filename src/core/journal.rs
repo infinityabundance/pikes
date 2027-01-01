@@ -151,35 +151,35 @@ pub enum BindingTableOutcome {
     Kept = 4,
 }
 
-/// Closed WM scene transaction outcomes (counts/metadata only).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[repr(u8)]
-pub enum WmSceneOutcome {
-    Accepted = 1,
-    Deferred = 2,
-    Coalesced = 3,
+coded_label_enum! {
+    /// Closed WM scene transaction outcomes (counts/metadata only).
+    pub enum WmSceneOutcome {
+        Accepted = 1 => "accepted",
+        Deferred = 2 => "deferred",
+        Coalesced = 3 => "coalesced",
+    }
 }
 
-/// Closed session-lock lifecycle event codes (counts/opaque ids only).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[repr(u8)]
-pub enum LockEventKind {
-    Requested = 1,
-    RejectedSecond = 2,
-    SurfaceCreated = 3,
-    SurfaceCommitted = 4,
-    SurfaceDestroyed = 5,
-    LockedSent = 6,
-    Unlocked = 7,
-    ClientLost = 8,
-    WorkerFenced = 9,
-    ProtocolRejected = 10,
-    RejectedUnauthorized = 11,
-    RejectedQuarantine = 12,
-    TakeoverChallenge = 13,
-    TakeoverAuthorized = 14,
-    TakeoverRejected = 15,
-    TakeoverStarted = 16,
+coded_label_enum! {
+    /// Closed session-lock lifecycle event codes (counts/opaque ids only).
+    pub enum LockEventKind {
+        Requested = 1 => "requested",
+        RejectedSecond = 2 => "rejected_second",
+        SurfaceCreated = 3 => "surface_created",
+        SurfaceCommitted = 4 => "surface_committed",
+        SurfaceDestroyed = 5 => "surface_destroyed",
+        LockedSent = 6 => "locked_sent",
+        Unlocked = 7 => "unlocked",
+        ClientLost = 8 => "client_lost",
+        WorkerFenced = 9 => "worker_fenced",
+        ProtocolRejected = 10 => "protocol_rejected",
+        RejectedUnauthorized = 11 => "rejected_unauthorized",
+        RejectedQuarantine = 12 => "rejected_quarantine",
+        TakeoverChallenge = 13 => "takeover_challenge",
+        TakeoverAuthorized = 14 => "takeover_authorized",
+        TakeoverRejected = 15 => "takeover_rejected",
+        TakeoverStarted = 16 => "takeover_started",
+    }
 }
 
 /// Closed input-source lifecycle/event codes (opaque typed input delivery path;
@@ -243,16 +243,16 @@ pub enum IpcRejectReason {
     UnexpectedAuthorityMessage = 2,
 }
 
-/// Closed failure reason codes.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[repr(u8)]
-pub enum FailureCode {
-    Exit = 1,
-    Stall = 2,
-    Protocol = 3,
-    SpawnFailed = 4,
-    WorkerError = 5,
-    PresenterClosed = 6,
+coded_label_enum! {
+    /// Closed failure reason codes.
+    pub enum FailureCode {
+        Exit = 1 => "exit",
+        Stall = 2 => "stall",
+        Protocol = 3 => "protocol",
+        SpawnFailed = 4 => "spawn_failed",
+        WorkerError = 5 => "worker_error",
+        PresenterClosed = 6 => "presenter_closed",
+    }
 }
 
 /// Closed state error codes.
@@ -293,69 +293,33 @@ pub fn state_error_code(err: &StateError) -> StateErrorCode {
 
 /// Reverse closed label for a lock event code stored in a journal record.
 pub fn lock_event_label(code: u64) -> &'static str {
-    match code {
-        1 => "requested",
-        2 => "rejected_second",
-        3 => "surface_created",
-        4 => "surface_committed",
-        5 => "surface_destroyed",
-        6 => "locked_sent",
-        7 => "unlocked",
-        8 => "client_lost",
-        9 => "worker_fenced",
-        10 => "protocol_rejected",
-        11 => "rejected_unauthorized",
-        12 => "rejected_quarantine",
-        13 => "takeover_challenge",
-        14 => "takeover_authorized",
-        15 => "takeover_rejected",
-        16 => "takeover_started",
-        _ => "unknown",
-    }
+    LockEventKind::from_code(code).map_or("unknown", LockEventKind::label)
 }
 
 /// Reverse closed label for a WM scene transaction outcome code.
 pub fn wm_scene_outcome_label(code: u64) -> &'static str {
-    match code {
-        1 => "accepted",
-        2 => "deferred",
-        3 => "coalesced",
-        _ => "unknown",
-    }
+    WmSceneOutcome::from_code(code).map_or("unknown", WmSceneOutcome::label)
 }
 
 /// Reverse closed label for a worker failure code.
 pub fn failure_code_label(code: u64) -> &'static str {
-    match code {
-        1 => "exit",
-        2 => "stall",
-        3 => "protocol",
-        4 => "spawn_failed",
-        5 => "worker_error",
-        6 => "presenter_closed",
-        _ => "unknown",
-    }
+    FailureCode::from_code(code).map_or("unknown", FailureCode::label)
 }
 
 /// Reverse closed label for a presenter mode code.
 pub fn presenter_mode_label(code: u64) -> &'static str {
-    match code {
-        1 => "software",
-        2 => "accelerated",
-        3 => "guest",
-        4 => "nested",
-        _ => "unknown",
-    }
+    code.checked_sub(1)
+        .and_then(|index| usize::try_from(index).ok())
+        .and_then(|index| PresenterMode::ALL.get(index))
+        .map_or("unknown", |mode| mode.label())
 }
 
 /// Reverse closed label for a presenter fallback reason code.
 pub fn fallback_reason_label(code: u64) -> &'static str {
-    match code {
-        1 => "startup_failure",
-        2 => "consecutive_failures",
-        3 => "failure_rate",
-        _ => "unknown",
-    }
+    code.checked_sub(1)
+        .and_then(|index| usize::try_from(index).ok())
+        .and_then(|index| FallbackReason::ALL.get(index))
+        .map_or("unknown", |reason| reason.label())
 }
 
 coded_label_enum! {

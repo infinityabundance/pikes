@@ -384,8 +384,13 @@ impl SessionState {
                 if count_tx {
                     self.wm_tx_accepted = self.wm_tx_accepted.saturating_add(1);
                 }
-                if let Some(commit) = target.commit {
-                    self.track_commit_callbacks(&effects, commit.connection, commit.callbacks);
+                if let Some(mut commit) = target.commit {
+                    self.track_commit(
+                        &effects,
+                        commit.connection,
+                        commit.callbacks,
+                        &mut commit.feedback,
+                    );
                 }
                 // Every accepted WM/layer/scene target is an authoritative
                 // state transition, even when only WM focus/workspace or layer
@@ -1314,6 +1319,7 @@ impl SessionState {
         key: SurfaceKey,
         mut layer: Layer,
         callbacks: Vec<wl_callback::WlCallback>,
+        pending: &mut Vec<presentation::FeedbackRecord>,
     ) {
         let was_new = !self.wm.contains(key);
         let (output, area) = self.wm_geometry();
@@ -1347,7 +1353,7 @@ impl SessionState {
                 }
             }
             Err(err) => {
-                self.reject_commit_callbacks(&err, callbacks, layer.snapshot);
+                self.reject_commit(&err, callbacks, layer.snapshot, pending);
             }
         }
     }
@@ -1364,6 +1370,7 @@ impl SessionState {
         connection: ConnectionId,
         layer: Layer,
         callbacks: Vec<wl_callback::WlCallback>,
+        pending: &mut Vec<presentation::FeedbackRecord>,
     ) {
         if self.pending_target.is_some() {
             let _ = self.wm_retry_pending();
@@ -1376,8 +1383,15 @@ impl SessionState {
             return;
         }
         let was_new = !self.wm.contains(key);
-        if self.pending_maps.iter().any(|pending| pending.key == key) {
-            self.wm_coalesce_pending_map(key, connection, layer, callbacks, false);
+        if self.pending_maps.iter().any(|entry| entry.key == key) {
+            self.wm_coalesce_pending_map(
+                key,
+                connection,
+                layer,
+                callbacks,
+                std::mem::take(pending),
+                false,
+            );
             return;
         }
         if was_new && self.wm_unlocked() && self.adapter.rules_active() {
@@ -1402,6 +1416,7 @@ impl SessionState {
                         connection,
                         layer,
                         callbacks,
+                        feedback: std::mem::take(pending),
                         token,
                         generation,
                         deadline: Instant::now()
@@ -1416,7 +1431,7 @@ impl SessionState {
                     .note_policy_fallback(adapter_ipc::PolicyFallback::QueueFull);
             }
         }
-        self.wm_apply_commit_with_policy(key, connection, layer, callbacks, None);
+        self.wm_apply_commit_with_policy(key, connection, layer, callbacks, None, pending);
     }
 
     /// Stage one single-toplevel hierarchy first-commit map under the same
@@ -1429,9 +1444,17 @@ impl SessionState {
         layer: Layer,
         callbacks: Vec<wl_callback::WlCallback>,
         geometry_changed: bool,
+        pending: &mut Vec<presentation::FeedbackRecord>,
     ) -> Result<(), Vec<wl_callback::WlCallback>> {
-        if self.pending_maps.iter().any(|pending| pending.key == key) {
-            self.wm_coalesce_pending_map(key, connection, layer, callbacks, true);
+        if self.pending_maps.iter().any(|entry| entry.key == key) {
+            self.wm_coalesce_pending_map(
+                key,
+                connection,
+                layer,
+                callbacks,
+                std::mem::take(pending),
+                true,
+            );
             if geometry_changed {
                 self.bump_layout_generation();
             }
@@ -1466,6 +1489,7 @@ impl SessionState {
             connection,
             layer,
             callbacks,
+            feedback: std::mem::take(pending),
             token,
             generation,
             deadline: Instant::now() + Duration::from_millis(adapter_ipc::POLICY_DEADLINE_MS),
@@ -1485,6 +1509,7 @@ impl SessionState {
         connection: ConnectionId,
         layer: Layer,
         callbacks: Vec<wl_callback::WlCallback>,
+        feedback: Vec<presentation::FeedbackRecord>,
         hierarchy: bool,
     ) {
         let Some(index) = self
@@ -1505,6 +1530,7 @@ impl SessionState {
                 connection,
                 layer,
                 callbacks,
+                feedback,
                 token,
                 generation,
                 deadline,
@@ -1512,6 +1538,7 @@ impl SessionState {
             },
         );
         self.complete_callbacks_now(old.callbacks);
+        self.presentation_discard_all(old.feedback);
         self.release_snapshot(old.layer.snapshot);
         self.adapter.note_policy_coalesced();
         self.bump_state_generation();
@@ -1519,13 +1546,16 @@ impl SessionState {
 
     fn wm_finish_pending_map(&mut self, pending: PendingMap, policy: Option<&WindowPolicy>) {
         let hierarchy = pending.hierarchy;
+        let mut feedback = pending.feedback;
         self.wm_apply_commit_with_policy(
             pending.key,
             pending.connection,
             pending.layer,
             pending.callbacks,
             policy,
+            &mut feedback,
         );
+        self.presentation_discard_all(std::mem::take(&mut feedback));
         if hierarchy {
             self.sync_layer_input();
             self.sync_hierarchy_pointer_input();
@@ -1543,6 +1573,7 @@ impl SessionState {
         mut layer: Layer,
         callbacks: Vec<wl_callback::WlCallback>,
         policy: Option<&WindowPolicy>,
+        pending: &mut Vec<presentation::FeedbackRecord>,
     ) {
         let was_new = !self.wm.contains(key);
         let (output, area) = self.wm_geometry();
@@ -1600,7 +1631,7 @@ impl SessionState {
                 }
                 // Hidden-workspace commits retain their snapshot but are not
                 // presented; permit client progress without blocking.
-                self.track_commit_callbacks(&effects, connection, callbacks);
+                self.track_commit(&effects, connection, callbacks, pending);
                 self.wm_note_scene_accepted(before_generation, before_coalesced, true);
                 self.apply_effects(effects, 0);
                 if was_new {
@@ -1611,7 +1642,7 @@ impl SessionState {
                 }
             }
             Err(err) => {
-                self.reject_commit_callbacks(&err, callbacks, layer.snapshot);
+                self.reject_commit(&err, callbacks, layer.snapshot, pending);
             }
         }
     }

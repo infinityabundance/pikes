@@ -160,6 +160,7 @@ mod input_source;
 mod keymap;
 mod lock_auth;
 mod pointer_constraints;
+mod presentation;
 mod relative_pointer;
 mod screencopy;
 mod selection;
@@ -621,6 +622,7 @@ pub(crate) struct StagedCommit {
     pub buffer: Option<BufferAssignment>,
     pub callbacks: Vec<wl_callback::WlCallback>,
     pub damage: CommittedDamage,
+    pub feedback: Vec<presentation::FeedbackRecord>,
 }
 
 pub(crate) struct XdgSurfaceRecord {
@@ -756,6 +758,7 @@ struct PendingLayerCommit {
     layer: Layer,
     connection: ConnectionId,
     callbacks: Vec<wl_callback::WlCallback>,
+    feedback: Vec<presentation::FeedbackRecord>,
 }
 
 /// Single coalesced desired scene/WM target deferred by D42 admission
@@ -781,6 +784,7 @@ struct PendingMap {
     connection: ConnectionId,
     layer: Layer,
     callbacks: Vec<wl_callback::WlCallback>,
+    feedback: Vec<presentation::FeedbackRecord>,
     token: u64,
     generation: u64,
     deadline: Instant,
@@ -1296,6 +1300,7 @@ pub struct SessionState {
     pub(crate) pointer_constraints: pointer_constraints::PointerConstraintsState,
     pub(crate) screencopy: screencopy::ScreencopyState,
     pub(crate) virtual_pointer: virtual_pointer::VirtualPointerState,
+    presentation: presentation::PresentationState,
     pub(crate) idle: idle::IdleAuthority,
     pub(crate) focus_grab: focus_grab::FocusGrabState,
     pub(crate) foreign_toplevel: foreign_toplevel::ForeignToplevelState,
@@ -1560,6 +1565,7 @@ impl SessionState {
         if !commit.callbacks.is_empty() {
             self.complete_callbacks_now(commit.callbacks);
         }
+        self.presentation_discard_all(commit.feedback);
         self.release_snapshot(commit.layer.snapshot);
     }
 
@@ -1567,6 +1573,7 @@ impl SessionState {
         if !pending.callbacks.is_empty() {
             self.complete_callbacks_now(pending.callbacks);
         }
+        self.presentation_discard_all(pending.feedback);
         self.release_snapshot(pending.layer.snapshot);
     }
 
@@ -2105,6 +2112,7 @@ impl SessionState {
                 callback.done(now);
             }
         }
+        self.presentation_complete_seq(seq);
     }
 
     /// Account for a message that actually reached the worker socket. Arena
@@ -3130,18 +3138,6 @@ impl SessionState {
             && self.clients.is_disconnect_pending(connection)
     }
 
-    fn reject_commit_callbacks(
-        &mut self,
-        err: &StateError,
-        callbacks: Vec<wl_callback::WlCallback>,
-        snapshot: SnapshotId,
-    ) {
-        self.note_commit_rejected(err);
-        self.set_last_error(format!("commit rejected: {err:?}"));
-        self.complete_callbacks_now(callbacks);
-        self.release_snapshot(snapshot);
-    }
-
     fn sync_layer_state_change(&mut self, key: SurfaceKey, state: LayerState, mapped: bool) {
         let before = self.layer_stack.get(key).cloned();
         self.layer_stack.set_state(key, state);
@@ -3554,6 +3550,7 @@ impl SessionState {
             self.forget_relative_pointer_connection(connection);
             self.forget_pointer_constraints_connection(connection);
             self.forget_virtual_pointer_connection(connection);
+            self.forget_presentation_connection(connection);
             self.forget_global_shortcuts_connection(connection);
             self.forget_idle_connection(connection);
             self.forget_screencopy_connection(connection);
@@ -3572,6 +3569,9 @@ impl SessionState {
     }
 
     pub(crate) fn remove_surface_key(&mut self, key: SurfaceKey) {
+        if let Some(surface_id) = self.surfaces.get(&key).map(|surface| surface.id()) {
+            self.presentation_surface_gone(key.connection, &surface_id);
+        }
         self.cancel_pending_map_for_key(key);
         self.on_surface_forgotten(key);
         self.forget_focus_grab_surface(key);
@@ -4088,6 +4088,7 @@ impl SessionState {
         key: SurfaceKey,
         buffer: Option<BufferAssignment>,
         callbacks: Vec<wl_callback::WlCallback>,
+        pending: &mut Vec<presentation::FeedbackRecord>,
     ) {
         let surface_id = surface.id();
         let Some((lock_surface, handshake, connection, output)) =
@@ -4191,7 +4192,7 @@ impl SessionState {
             (0, 0, self.output_width(), self.output_height()),
         );
         let visible = self.lock_visible_layers(Some(layer));
-        let callback_pending = !callbacks.is_empty();
+        let callback_pending = !callbacks.is_empty() || !pending.is_empty();
         match self.core.reduce(Event::LockScene {
             commit: Some(layer),
             visible,
@@ -4231,7 +4232,7 @@ impl SessionState {
                     self.lock_surface_commits as u32,
                 );
                 if callback_pending {
-                    self.track_commit_callbacks(&effects, connection, callbacks);
+                    self.track_commit(&effects, connection, callbacks, pending);
                 }
                 self.apply_effects(effects, 0);
                 self.maybe_confirm_lock();
@@ -4647,6 +4648,7 @@ impl SessionState {
         state: LayerState,
         connection: ConnectionId,
         callbacks: Vec<wl_callback::WlCallback>,
+        pending: &mut Vec<presentation::FeedbackRecord>,
     ) {
         if self.core.lock_active() && self.lock_phase != SessionLockPhase::Unlocked {
             match self.core.reduce(Event::RetainCommit { layer }) {
@@ -4686,6 +4688,7 @@ impl SessionState {
             if !existing.callbacks.is_empty() {
                 self.complete_callbacks_now(existing.callbacks);
             }
+            self.presentation_discard_all(existing.feedback);
             self.release_snapshot(existing.layer.snapshot);
         }
         target.layers.set_state(key, state);
@@ -4695,6 +4698,7 @@ impl SessionState {
             layer,
             connection,
             callbacks,
+            feedback: std::mem::take(pending),
         });
         self.apply_scene_target_reported(target, had_pending, "layer commit");
     }
@@ -4775,6 +4779,7 @@ impl SessionState {
         buffer: Option<BufferAssignment>,
         callbacks: Vec<wl_callback::WlCallback>,
         damage: CommittedDamage,
+        pending: &mut Vec<presentation::FeedbackRecord>,
     ) {
         let surface_id = surface.id();
         let Some((
@@ -4932,7 +4937,14 @@ impl SessionState {
                     format,
                     (geometry.x, geometry.y, geometry.width, geometry.height),
                 );
-                self.layer_commit_transaction(key, layer, pending_state, key.connection, callbacks);
+                self.layer_commit_transaction(
+                    key,
+                    layer,
+                    pending_state,
+                    key.connection,
+                    callbacks,
+                    pending,
+                );
             }
             None => {
                 // State-only commit (initial bufferless configure, or a later
@@ -4954,6 +4966,17 @@ impl SessionState {
         let Some(key) = self.surface_keys.get(&surface.id()).copied() else {
             return;
         };
+        let mut pending = self.presentation_take_pending(key.connection, &surface.id());
+        self.commit_surface(surface, key, &mut pending);
+        self.presentation_discard_all(pending);
+    }
+
+    fn commit_surface(
+        &mut self,
+        surface: &wl_surface::WlSurface,
+        key: SurfaceKey,
+        pending: &mut Vec<presentation::FeedbackRecord>,
+    ) {
         self.apply_pointer_constraint_commit(key);
         self.committed_surfaces.insert(key);
         let (buffer, callbacks, damage) = damage::take_surface_commit_state(surface);
@@ -4972,11 +4995,11 @@ impl SessionState {
             }
         }
         if is_layer {
-            self.on_layer_commit(surface, key, buffer, callbacks, damage);
+            self.on_layer_commit(surface, key, buffer, callbacks, damage, pending);
             return;
         }
         if is_lock_surface {
-            self.on_lock_surface_commit(surface, key, buffer, callbacks);
+            self.on_lock_surface_commit(surface, key, buffer, callbacks, pending);
             return;
         }
         if is_sync_subsurface(surface) && get_parent(surface).is_some() {
@@ -4985,6 +5008,7 @@ impl SessionState {
                 buffer,
                 callbacks,
                 damage,
+                feedback: std::mem::take(pending),
             });
             return;
         }
@@ -5002,7 +5026,7 @@ impl SessionState {
                 .is_some_and(|node| !matches!(node.role, surface::NodeRole::Toplevel));
         if hierarchy_complex {
             let staged = std::mem::take(&mut self.staged_commits);
-            self.apply_hierarchy_commit(surface, key, buffer, callbacks, damage, staged);
+            self.apply_hierarchy_commit(surface, key, buffer, callbacks, damage, staged, pending);
             return;
         }
         let has_buffer = matches!(buffer, Some(BufferAssignment::NewBuffer(_)));
@@ -5092,7 +5116,7 @@ impl SessionState {
                             // without presentation; callbacks complete now so
                             // invisible clients cannot drive repaint loops.
                             if self.config.wm_enabled {
-                                self.wm_commit_locked_toplevel(key, layer, callbacks);
+                                self.wm_commit_locked_toplevel(key, layer, callbacks, pending);
                             } else {
                                 let was_new = !self.window_ids.contains_key(&key);
                                 match self.core.reduce(Event::RetainCommit { layer }) {
@@ -5109,14 +5133,14 @@ impl SessionState {
                                         self.sync_layer_input();
                                     }
                                     Err(err) => {
-                                        self.reject_commit_callbacks(&err, callbacks, snapshot_id);
+                                        self.reject_commit(&err, callbacks, snapshot_id, pending);
                                     }
                                 }
                             }
                             return;
                         }
                         if self.config.wm_enabled {
-                            self.wm_commit_toplevel(key, connection, layer, callbacks);
+                            self.wm_commit_toplevel(key, connection, layer, callbacks, pending);
                             return;
                         }
                         if self.layer_stack.mapped_count() > 0 || self.pending_target.is_some() {
@@ -5153,7 +5177,7 @@ impl SessionState {
                                 Ok(effects) => {
                                     self.mark_hierarchy_node_mapped(key, layer_w, layer_h);
                                     self.wm_tx_accepted = self.wm_tx_accepted.saturating_add(1);
-                                    self.track_commit_callbacks(&effects, connection, callbacks);
+                                    self.track_commit(&effects, connection, callbacks, pending);
                                     self.wm_note_scene_accepted(
                                         before_generation,
                                         before_coalesced,
@@ -5165,7 +5189,7 @@ impl SessionState {
                                     return;
                                 }
                                 Err(err) => {
-                                    self.reject_commit_callbacks(&err, callbacks, snapshot_id);
+                                    self.reject_commit(&err, callbacks, snapshot_id, pending);
                                     return;
                                 }
                             }
@@ -5182,7 +5206,7 @@ impl SessionState {
                                 let has_committed = effects
                                     .iter()
                                     .any(|e| matches!(e, Effect::Committed { .. }));
-                                self.track_commit_callbacks(&effects, connection, callbacks);
+                                self.track_commit(&effects, connection, callbacks, pending);
                                 self.apply_effects(effects, 0);
                                 if has_committed {
                                     self.update_input_after_commit(surface, key, &layer);
@@ -5193,7 +5217,7 @@ impl SessionState {
                                 // held by the scene in that case.
                             }
                             Err(err) => {
-                                self.reject_commit_callbacks(&err, callbacks, snapshot_id);
+                                self.reject_commit(&err, callbacks, snapshot_id, pending);
                             }
                         }
                     }
@@ -5204,28 +5228,6 @@ impl SessionState {
                     }
                 }
             }
-        }
-    }
-
-    /// Track a client's frame callbacks against a commit effect batch: when
-    /// the batch allocated a commit sequence with callbacks pending, attach
-    /// them to that sequence, otherwise complete them immediately. Empty
-    /// callback lists are a no-op (never stored).
-    fn track_commit_callbacks(
-        &mut self,
-        effects: &[Effect],
-        connection: ConnectionId,
-        callbacks: Vec<wl_callback::WlCallback>,
-    ) {
-        let Some(seq) = effects.iter().find_map(|effect| match effect {
-            Effect::Committed { seq } => Some(*seq),
-            _ => None,
-        }) else {
-            self.complete_callbacks_now(callbacks);
-            return;
-        };
-        if !callbacks.is_empty() {
-            self.callbacks.insert(seq, (connection, callbacks));
         }
     }
 
@@ -5892,6 +5894,7 @@ pub fn run_session(mut config: SessionConfig) -> Result<(), String> {
     pointer_constraints::create_global(&dh);
     screencopy::create_global(&dh);
     virtual_pointer::create_global(&dh);
+    presentation::create_global(&dh);
     idle::create_global(&dh);
     let output_manager_state = OutputManagerState::new_with_xdg_output::<SessionState>(&dh);
 
@@ -5961,6 +5964,7 @@ pub fn run_session(mut config: SessionConfig) -> Result<(), String> {
         pointer_constraints: pointer_constraints::PointerConstraintsState::default(),
         screencopy: screencopy::ScreencopyState::default(),
         virtual_pointer: virtual_pointer::VirtualPointerState::default(),
+        presentation: presentation::PresentationState::default(),
         idle: idle::IdleAuthority::default(),
         focus_grab: focus_grab::FocusGrabState::default(),
         foreign_toplevel: foreign_toplevel::ForeignToplevelState::default(),
@@ -6278,6 +6282,7 @@ pub fn run_session(mut config: SessionConfig) -> Result<(), String> {
             if let Some(i) = retired_index {
                 state.drain_retired(i);
             }
+            state.presentation_flush_immediate();
             state.drain_disconnects();
             state.drain_worker_outbound();
             state.service_control(Instant::now());
@@ -6494,6 +6499,7 @@ mod tests {
         pointer_constraints::create_global(&dh);
         screencopy::create_global(&dh);
         virtual_pointer::create_global(&dh);
+        presentation::create_global(&dh);
         let output_manager_state = OutputManagerState::new_with_xdg_output::<SessionState>(&dh);
         let output = Output::new(
             "HEADLESS-1".to_string(),
@@ -6548,6 +6554,7 @@ mod tests {
             pointer_constraints: pointer_constraints::PointerConstraintsState::default(),
             screencopy: screencopy::ScreencopyState::default(),
             virtual_pointer: virtual_pointer::VirtualPointerState::default(),
+            presentation: presentation::PresentationState::default(),
             idle: idle::IdleAuthority::default(),
             focus_grab: focus_grab::FocusGrabState::default(),
             foreign_toplevel: foreign_toplevel::ForeignToplevelState::default(),

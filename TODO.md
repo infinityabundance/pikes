@@ -4141,6 +4141,53 @@ claim without evidence. Keep classifications honest and the authority razor-thin
   differential/live `wayland-info` run (D282 measured 22 interfaces; current
   code advertises 25 by construction); no Verified parity claim;
   `requirements-v3.tsv`, budgets and adapter untouched.
+  **D286 `wp_presentation` (v1):** the authority now advertises `wp_presentation`
+  at v1 and sends `clock_id(1)` (Linux `CLOCK_MONOTONIC`) on every bind from
+  `src/session/presentation.rs`. `feedback(surface, callback)` validates a live
+  same-connection `wl_surface`, snapshots up to 8 bound `wl_output` instances
+  for the connection, and associates the feedback object with that surface's
+  next `wl_surface.commit` (same pending-commit model as frame callbacks).
+  `presented` is delivered only from real presentation-ack evidence: feedback
+  attaches to `Effect::Committed { seq }` (including commits with no frame
+  callback; `callback_pending` is true when feedback is pending) and completes
+  in `complete_callbacks(seq)` when the worker acknowledges that commit's
+  presentation, including a restored-frame watermark ack after worker failure.
+  Each completed sequence sends one `CLOCK_MONOTONIC` sample shared by all
+  feedback on that commit, preceded by `sync_output` for each still-live
+  snapshotted output; `refresh=0`, `seq_hi=seq_lo=0`, `flags=0` because Pikes has
+  no vblank/refresh model and makes no vsync/hardware/zero-copy claim. Commit
+  acceptance, frame-callback scheduling, rejection, locked/hidden/unpresented
+  commits, superseding and surface destruction never produce `presented`:
+  pending feedback on those paths is `discarded` (or silently dropped on
+  disconnect); `destroy` on the manager is a no-op and feedback stays valid;
+  invalid surfaces and over-limit requests (64 session / 16 per connection)
+  receive immediate `discarded`; a shared delivery guard guarantees exactly one
+  destructor event even across clonable pending targets. Tests:
+  `tests/presentation.rs` (10 tests: bind/clock_id/destroy/rebind, basic
+  presented with sync_output ordering and monotonic timestamp window, multiple
+  feedback sharing one presented, output snapshot/no-output/multiple bound
+  outputs, feedback without and with frame callbacks, locked commit discard,
+  hidden WM commit discard, surface destroy + disconnect silence, bounds, and
+  worker replacement completing at restore ack without duplicates). Measured
+  consolidation freed ~430 authority SLOC (shared `src/hex.rs` bounded hex
+  helpers replacing six parsers/encoders, shared control request `check`/
+  `field_u64` helpers and canonical op label, `#[inline(never)]` JSON helpers
+  for binary-size stability, closed enum reverse labels, adapter reload
+  cleanup helper, `InFlight::from_layer`/`send_scene_pending`, commit
+  callback/feedback helpers moved into `presentation.rs`). Fresh orchestrator
+  verification: fmt PASS (`fmt-1798838154`), focused suites 129 passed /
+  1 ignored (`shell-1798838162`), full `./lab/run test` 1,136/0/61
+  (`test-1798838186`), budget PASS (`budget-1798838317`): authority
+  52,377/52,400 (23 headroom), max module 5,565/6,000, `session/mod.rs` raw
+  6,994/7,130, renderer 2,367/2,400, adapter 13,364/13,450 unchanged,
+  deployment 72,613/72,800, stripped authority 4,695,272/4,700,000 B (4,728 B
+  headroom), deployment stripped 6,532,904/6,650,000 B, RSS 5,744/6,656 KiB,
+  idle CPU 0 ns / 0 context switches; consumer audit PASS
+  (`shell-1798838421`, manifest unchanged). No real compositor presentation
+  timing certification, no vblank/refresh/vsync claim, no hardware flag, no
+  composite-metadata claim, no differential/live `wayland-info` run (D282
+  measured 22 interfaces; current code advertises 26 by construction); no
+  Verified parity claim; `requirements-v3.tsv`, budgets and adapter untouched.
 - [ ] **Full-resolution real applications and capture.** Prove at 1440p, 4K and
   5K with real full-screen GTK, Qt, Chromium, wallpaper layer surfaces and
   multiple tiled/overlapping windows, plus capture, resizing, renderer recovery
@@ -4558,14 +4605,15 @@ claim without evidence. Keep classifications honest and the authority razor-thin
   authority relative-motion semantics, so the current missing list is also
   minus `zwp_relative_pointer_manager_v1`; the 18/71 counts remain the
   historical pre-D276..D279 measurement (no new oracle `wayland-info` run).
-  **D283/D284/D285 note:** `zwp_pointer_constraints_v1` (D283),
+  **D283/D284/D285/D286 note:** `zwp_pointer_constraints_v1` (D283),
   `zwlr_screencopy_manager_v1` v3 (D284, wl_shm Xrgb8888 only, no cursor
-  overlay/dmabuf) and `zwlr_virtual_pointer_manager_v1` v2 (D285, immediate
-  synthetic pointer application, no fabricated axis metadata events) are now
-  advertised, so the current missing list is also minus those three; the
-  18/71 counts remain the historical pre-D276..D285 measurement (D282 live
-  `wayland-info` measured 22 interfaces; current code advertises 25 by
-  construction, not live-measured). Still
+  overlay/dmabuf), `zwlr_virtual_pointer_manager_v1` v2 (D285, immediate
+  synthetic pointer application, no fabricated axis metadata events) and
+  `wp_presentation` v1 (D286, `presented` only from worker acks, refresh/seq
+  zero, flags zero) are now advertised, so the current missing list is also
+  minus those four; the 18/71 counts remain the historical pre-D276..D286
+  measurement (D282 live `wayland-info` measured 22 interfaces; current code
+  advertises 26 by construction, not live-measured). Still
   open: comparison/harness image builds and live comparison run, the named
   workflow rows, protocol closure, and differential parity claims (none
   claimed).
@@ -4600,9 +4648,10 @@ claim without evidence. Keep classifications honest and the authority razor-thin
   visual/pixel comparison NOT_RUN (`visual_parity_claim=NO`,
   `performance_claim=NO`); single TCG timing observation reference 2242 ms /
   candidate 149 ms is not a certification. D283 subsequently added
-  `zwp_pointer_constraints_v1`, D284 added `zwlr_screencopy_manager_v1` v3 and
-  D285 added `zwlr_virtual_pointer_manager_v1` v2 in code (25 interfaces by
-  construction; not live-measured in the comparison).
+  `zwp_pointer_constraints_v1`, D284 added `zwlr_screencopy_manager_v1` v3,
+  D285 added `zwlr_virtual_pointer_manager_v1` v2 and D286 added
+  `wp_presentation` v1 in code (26 interfaces by construction; not
+  live-measured in the comparison).
 - [ ] **Fair timing comparison in the same emulator.** Time menu open, workspace
   switch and wallpaper change on Hyprland and Pikes under identical emulated
   hardware, reporting medians and tail observations honestly (emulator/TCG

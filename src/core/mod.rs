@@ -799,6 +799,17 @@ pub struct InFlight {
     pub scene_generation: u64,
 }
 
+impl InFlight {
+    fn from_layer(layer: &Layer, scene_generation: u64) -> Self {
+        Self {
+            snapshot: layer.snapshot,
+            surface: layer.surface,
+            generation: layer.generation,
+            scene_generation,
+        }
+    }
+}
+
 /// In-progress restoration of a restarted worker. `watermark` is the highest
 /// sequence allocated before the restoration `Hello` snapshot was captured;
 /// only those pending callbacks are satisfied by the restored frame.
@@ -1342,15 +1353,7 @@ impl SessionCore {
                 self.uncompleted.insert(seq);
                 effects.push(Effect::Committed { seq });
                 if self.phase == WorkerPhase::Running {
-                    self.in_flight.insert(
-                        seq,
-                        InFlight {
-                            snapshot: layer.snapshot,
-                            surface: layer.surface,
-                            generation: layer.generation,
-                            scene_generation: 0,
-                        },
-                    );
+                    self.in_flight.insert(seq, InFlight::from_layer(&layer, 0));
                     effects.push(Effect::SendPresent { seq, layer });
                 } else if restoring {
                     // The restoration Hello already captured an earlier scene
@@ -1571,15 +1574,7 @@ impl SessionCore {
                     // frame, keeping their callbacks pending until then.
                     let pending = std::mem::take(&mut self.restore_commits);
                     for PendingPresent { seq: pseq, layer } in pending {
-                        self.in_flight.insert(
-                            pseq,
-                            InFlight {
-                                snapshot: layer.snapshot,
-                                surface: layer.surface,
-                                generation: layer.generation,
-                                scene_generation: 0,
-                            },
-                        );
+                        self.in_flight.insert(pseq, InFlight::from_layer(&layer, 0));
                         effects.push(Effect::SendPresent { seq: pseq, layer });
                     }
                     // WM geometry-only updates deferred during restoration are
@@ -1590,15 +1585,7 @@ impl SessionCore {
                             && self.scene.get(&surface) == Some(&layer)
                         {
                             let sseq = self.alloc_seq()?;
-                            self.in_flight.insert(
-                                sseq,
-                                InFlight {
-                                    snapshot: layer.snapshot,
-                                    surface: layer.surface,
-                                    generation: layer.generation,
-                                    scene_generation: 0,
-                                },
-                            );
+                            self.in_flight.insert(sseq, InFlight::from_layer(&layer, 0));
                             effects.push(Effect::SendPresent { seq: sseq, layer });
                         }
                     }
@@ -1620,20 +1607,7 @@ impl SessionCore {
                         .scene_acked_generation
                         .max(restoration.scene_generation);
                     if let Some(pending) = self.pending_scene.take() {
-                        let seq = self.alloc_seq()?;
-                        let snapshots = unique_snapshots(&pending.layers);
-                        self.scene_in_flight.insert(
-                            seq,
-                            SceneInFlight {
-                                generation: pending.generation,
-                                snapshots,
-                                callbacks: pending.callbacks,
-                            },
-                        );
-                        effects.push(Effect::SendScene {
-                            seq,
-                            layers: pending.layers,
-                        });
+                        self.send_scene_pending(&mut effects, pending)?;
                     }
                 } else if let Some(scene_use) = self.scene_in_flight.remove(&seq) {
                     self.presented_seq = self.presented_seq.max(seq);
@@ -1884,15 +1858,8 @@ impl SessionCore {
                             self.uncompleted.insert(seq);
                             effects.push(Effect::Committed { seq });
                         }
-                        self.in_flight.insert(
-                            seq,
-                            InFlight {
-                                snapshot: layer.snapshot,
-                                surface: layer.surface,
-                                generation: layer.generation,
-                                scene_generation: generation,
-                            },
-                        );
+                        self.in_flight
+                            .insert(seq, InFlight::from_layer(&layer, generation));
                         effects.push(Effect::SendPresent { seq, layer });
                     } else {
                         self.send_visible_scene(
@@ -2166,16 +2133,11 @@ impl SessionCore {
         Ok(effects)
     }
 
-    /// Flush the one coalesced lock/unlock override scene once the in-flight
-    /// budget frees. Keeps worker messages bounded while converging to the
-    /// latest authority-visible scene.
-    fn flush_pending_override(&mut self, effects: &mut Vec<Effect>) -> Result<(), StateError> {
-        if self.phase != WorkerPhase::Running || self.in_flight_len() >= MAX_IN_FLIGHT {
-            return Ok(());
-        }
-        let Some(pending) = self.pending_override_scene.take() else {
-            return Ok(());
-        };
+    fn send_scene_pending(
+        &mut self,
+        effects: &mut Vec<Effect>,
+        pending: PendingScene,
+    ) -> Result<(), StateError> {
         let seq = self.alloc_seq()?;
         let snapshots = unique_snapshots(&pending.layers);
         self.scene_in_flight.insert(
@@ -2191,6 +2153,19 @@ impl SessionCore {
             layers: pending.layers,
         });
         Ok(())
+    }
+
+    /// Flush the one coalesced lock/unlock override scene once the in-flight
+    /// budget frees. Keeps worker messages bounded while converging to the
+    /// latest authority-visible scene.
+    fn flush_pending_override(&mut self, effects: &mut Vec<Effect>) -> Result<(), StateError> {
+        if self.phase != WorkerPhase::Running || self.in_flight_len() >= MAX_IN_FLIGHT {
+            return Ok(());
+        }
+        let Some(pending) = self.pending_override_scene.take() else {
+            return Ok(());
+        };
+        self.send_scene_pending(effects, pending)
     }
 }
 

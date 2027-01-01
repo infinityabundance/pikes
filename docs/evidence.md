@@ -20829,3 +20829,66 @@ no host devices, no Python). Artifacts are fresh under `lab/artifacts/`.
   adapter untouched; full clippy not run (pre-existing unrelated
   `unusual_byte_groupings` in `src/session/adapter_ipc.rs` and `manual_map`
   in `src/session/pointer_constraints.rs` at unchanged code).
+
+## D286 — Bounded `wp_presentation` (v1) presentation-time authority global
+
+- **Commands run (orchestrator, bounded lab).** `./lab/run fmt`
+  (`fmt-1798838154`, exit 0); focused suites (presentation 13,
+  architecture_budget 6, input 12, layer_shell 8, screencopy 14, session_lock
+  22/1 ignored, snapshot_incremental 11, virtual_pointer 12, wm 31;
+  `shell-1798838162`, 129 passed / 0 failed / 1 ignored); full `./lab/run
+  test` (`test-1798838186`, exit 0, 1,136 passed / 0 failed / 61 ignored);
+  `./lab/run budget` (`budget-1798838317`, `budget_verdict=PASS`); consumer
+  audit (`shell-1798838421`, `verdict=PASS`, unchanged manifest); no live
+  desktop/oracle/comparison run in this increment.
+- **Budget evidence (`budget-1798838317`).** Authority SLOC 52,377/52,400
+  (23 headroom); max module 5,565/6,000; `session/mod.rs` raw 6,994/7,130;
+  `core/control.rs` 2,832/3,400; `control_presentation.rs` 493/500; renderer
+  2,367/2,400; nested presenter 1,339/1,365; adapter Rust 13,364/13,450; Lua
+  shim 2,201/2,250; client presentation 3,166/3,300; deployment
+  72,613/72,800; authority stripped 4,695,272/4,700,000 B; hypr adapter
+  stripped 695,256/695,800 B; deployment stripped 6,532,904/6,650,000 B;
+  authority ready RSS 5,744/6,656 KiB; idle CPU 0 ns / 0 context switches;
+  budget container peak 1,240,408,064 B, oom_kill 0.
+- **Behavior-preservation evidence.** Consolidation changed only equivalent
+  code: `src/hex.rs` reproduces the exact nibble table, even-length/length
+  bounds, `as_chunks` pair decoding and lowercase hex encoding of the six
+  helpers it replaces (`exec`, `keymap`, `adapter_ipc`, `omarchy`, `status`,
+  `session/control`; the empty-string `-` sentinel and non-UTF-8/control
+  rejection paths are unchanged); `parse_ranged` preserves the exact
+  parse/error/range messages for u32/i32 parsers; `parse_digits_bounded`
+  preserves the digit/length/max checks of positive, size, move, border,
+  unsupported-count and opacity fields (including leading-zero rejection and
+  `-0` behaviour); `drop_local_staged` performs the same staged-reload
+  cleanup counters and error strings in each caller; control request `check`
+  and `field_u64` closures produce the same error codes and validation order,
+  and `op_label` is looked up in the canonical `OPERATIONS` names (identical
+  labels for the eight operations and `unknown` otherwise); enum macros
+  preserve every discriminant/label and reverse `from_code` mapping;
+  `InFlight::from_layer`, `send_scene_pending`, `track_commit` and
+  `reject_commit` reproduce the previous inline code exactly. All existing
+  tests pass unchanged; no wire format, error literal, event order or journal
+  format changed. Only the D286 additions plus the idempotent delivery guard
+  in `presentation.rs` are new behaviour.
+- **Protocol semantics/bounds.** Global v1; bind sends `clock_id(1)`; `destroy`
+  no-op; `feedback(surface, callback)` validates live same-connection
+  `wl_surface`, snapshots up to 8 bound outputs, bounds 64 session-wide / 16
+  per connection; invalid/over-limit objects are initialized and receive
+  `discarded` drained in the same tick; feedback attaches to
+  `Effect::Committed { seq }` with `callback_pending` true when only feedback
+  is present; non-attached paths discard (rejection, lock-retained commits,
+  hidden workspace, coalescing, unmap, null buffer, snapshot failure,
+  hierarchy item failures, surface destroy); completion in
+  `complete_callbacks(seq)` sends one shared `CLOCK_MONOTONIC` sample per seq,
+  `sync_output` per live snapshotted output then `presented` with refresh 0,
+  seq 0 and empty flags; disconnect silently drops records; the shared
+  `Arc<AtomicBool>` delivery guard ensures exactly one destructor event per
+  feedback object across clonable pending targets.
+- **Non-claims.** No vblank/refresh/vsync/hardware-timing/zero-copy claim, no
+  compositor presentation-timing certification, no composite-metadata (v2)
+  claim, no real video-player/gtk latency measurement, outputs snapshotted at
+  request time, no differential/oracle or live `wayland-info` measurement
+  (D282 measured 22 interfaces; current code advertises 26 by construction);
+  no Verified parity claim; `requirements-v3.tsv`, budgets and adapter
+  untouched; full clippy not run (pre-existing unrelated warnings noted in
+  D285).

@@ -1674,6 +1674,7 @@ pub use super::control_presentation::SCHEMAS;
 // Bounded JSON writer + schema-validating object builder.
 // ---------------------------------------------------------------------------
 
+#[inline(never)]
 pub fn push_json_string(out: &mut String, value: &str) {
     out.push('"');
     for ch in value.chars() {
@@ -1693,6 +1694,7 @@ pub fn push_json_string(out: &mut String, value: &str) {
 }
 
 /// Append one lossless 64-bit integer JSON value (no key or separator).
+#[inline(never)]
 pub fn push_json_u64(out: &mut String, name: &str, value: u64) {
     if is_lossless_u64_token_field(name) || value > MAX_SAFE_JSON_INTEGER {
         let _ = write!(out, "\"{value}\"");
@@ -1703,6 +1705,7 @@ pub fn push_json_u64(out: &mut String, name: &str, value: u64) {
 
 /// Append `"name":value` where token fields are always quoted decimal strings
 /// and other 64-bit integers are quoted only when outside safe-number range.
+#[inline(never)]
 fn push_json_u64_member(out: &mut String, name: &str, value: u64) {
     out.push(',');
     push_json_string(out, name);
@@ -1710,6 +1713,7 @@ fn push_json_u64_member(out: &mut String, name: &str, value: u64) {
     push_json_u64(out, name, value);
 }
 
+#[inline(never)]
 fn push_expected_request_members(
     out: &mut String,
     expected_layout_generation: Option<u64>,
@@ -1728,6 +1732,7 @@ fn push_expected_request_members(
     }
 }
 
+#[inline(never)]
 fn valid_label(value: &str) -> bool {
     !value.is_empty()
         && value.len() <= 128
@@ -2340,6 +2345,7 @@ pub fn parse_json(input: &str, max_bytes: usize) -> Result<JsonValue, String> {
 // Closed request/action parsing.
 // ---------------------------------------------------------------------------
 
+#[inline(never)]
 fn check_keys(value: &JsonValue, allowed: &[&str]) -> Result<(), ()> {
     let Some(entries) = value.as_object() else {
         return Err(());
@@ -2377,6 +2383,7 @@ pub fn parse_surface_ref(value: &str) -> Result<SurfaceRef, String> {
     })
 }
 
+#[inline(never)]
 fn presence_mask<const N: usize>(flags: [bool; N]) -> u16 {
     flags
         .iter()
@@ -2509,6 +2516,7 @@ pub fn parse_action_json(input: &str) -> Result<ControlAction, ControlErrorCode>
     parse_action_value(&value)
 }
 
+#[inline(never)]
 fn parse_input_coord(value: &JsonValue) -> Result<i32, ControlErrorCode> {
     let coord = value.as_i64().ok_or(ControlErrorCode::InvalidAction)?;
     if coord.unsigned_abs() > u64::from(MAX_SURFACE_DIM) {
@@ -2708,18 +2716,19 @@ pub fn parse_request_json(input: &str) -> Result<ControlCommand, RequestError> {
             );
         }
     }
-    let op_label = match op {
-        Some("capabilities") => "capabilities",
-        Some("inspect") => "inspect",
-        Some("events") => "events",
-        Some("validate") => "validate",
-        Some("apply") => "apply",
-        Some("rollback") => "rollback",
-        Some("capture") => "capture",
-        Some("input") => "input",
-        _ => "unknown",
-    };
+    let op_label = op
+        .and_then(|name| OPERATIONS.iter().find(|def| def.name == name))
+        .map_or("unknown", |def| def.name);
     let err = |code: ControlErrorCode| request_error(code, op_label);
+    let check = |allowed: &[&str]| {
+        check_keys(&value, allowed).map_err(|_| err(ControlErrorCode::InvalidRequest))
+    };
+    let field_u64 = |name: &str, code: ControlErrorCode| {
+        value
+            .field(name)
+            .and_then(JsonValue::as_u64)
+            .ok_or_else(|| err(code))
+    };
     if let Some(version) = value.field("protocol_version") {
         let version = version
             .as_u64()
@@ -2731,20 +2740,11 @@ pub fn parse_request_json(input: &str) -> Result<ControlCommand, RequestError> {
     let op = op.ok_or_else(|| err(ControlErrorCode::InvalidRequest))?;
     match op {
         "capabilities" => {
-            if check_keys(&value, &["protocol_version", "op"]).is_err() {
-                return Err(err(ControlErrorCode::InvalidRequest));
-            }
+            check(&["protocol_version", "op"])?;
             Ok(ControlCommand::Capabilities)
         }
         "inspect" => {
-            if check_keys(
-                &value,
-                &["protocol_version", "op", "target", "surface", "explain"],
-            )
-            .is_err()
-            {
-                return Err(err(ControlErrorCode::InvalidRequest));
-            }
+            check(&["protocol_version", "op", "target", "surface", "explain"])?;
             let target = value
                 .field("target")
                 .and_then(JsonValue::as_str)
@@ -2783,9 +2783,7 @@ pub fn parse_request_json(input: &str) -> Result<ControlCommand, RequestError> {
             Ok(ControlCommand::Inspect { target: inspect })
         }
         "events" => {
-            if check_keys(&value, &["protocol_version", "op", "since"]).is_err() {
-                return Err(err(ControlErrorCode::InvalidRequest));
-            }
+            check(&["protocol_version", "op", "since"])?;
             let since = match value.field("since") {
                 Some(v) => v
                     .as_u64()
@@ -2795,20 +2793,13 @@ pub fn parse_request_json(input: &str) -> Result<ControlCommand, RequestError> {
             Ok(ControlCommand::Events { since })
         }
         "validate" => {
-            if check_keys(
-                &value,
-                &[
-                    "protocol_version",
-                    "op",
-                    "action",
-                    "expected_layout_generation",
-                    "expected_session_id",
-                ],
-            )
-            .is_err()
-            {
-                return Err(err(ControlErrorCode::InvalidRequest));
-            }
+            check(&[
+                "protocol_version",
+                "op",
+                "action",
+                "expected_layout_generation",
+                "expected_session_id",
+            ])?;
             let action = value
                 .field("action")
                 .ok_or_else(|| err(ControlErrorCode::InvalidAction))?;
@@ -2823,20 +2814,13 @@ pub fn parse_request_json(input: &str) -> Result<ControlCommand, RequestError> {
             })
         }
         "apply" => {
-            if check_keys(
-                &value,
-                &[
-                    "protocol_version",
-                    "op",
-                    "action",
-                    "expected_layout_generation",
-                    "expected_session_id",
-                ],
-            )
-            .is_err()
-            {
-                return Err(err(ControlErrorCode::InvalidRequest));
-            }
+            check(&[
+                "protocol_version",
+                "op",
+                "action",
+                "expected_layout_generation",
+                "expected_session_id",
+            ])?;
             let action = value
                 .field("action")
                 .ok_or_else(|| err(ControlErrorCode::InvalidAction))?;
@@ -2850,24 +2834,14 @@ pub fn parse_request_json(input: &str) -> Result<ControlCommand, RequestError> {
             })
         }
         "rollback" => {
-            if check_keys(
-                &value,
-                &[
-                    "protocol_version",
-                    "op",
-                    "txn",
-                    "expected_layout_generation",
-                    "expected_session_id",
-                ],
-            )
-            .is_err()
-            {
-                return Err(err(ControlErrorCode::InvalidRequest));
-            }
-            let txn = value
-                .field("txn")
-                .and_then(JsonValue::as_u64)
-                .ok_or_else(|| err(ControlErrorCode::InvalidRequest))?;
+            check(&[
+                "protocol_version",
+                "op",
+                "txn",
+                "expected_layout_generation",
+                "expected_session_id",
+            ])?;
+            let txn = field_u64("txn", ControlErrorCode::InvalidRequest)?;
             let expected_layout_generation = required_expected_u64(&value, op_label)?;
             let expected_session_id = required_expected_session(&value, op_label)?;
             Ok(ControlCommand::Rollback {
@@ -2877,25 +2851,15 @@ pub fn parse_request_json(input: &str) -> Result<ControlCommand, RequestError> {
             })
         }
         "capture" => {
-            if check_keys(
-                &value,
-                &[
-                    "protocol_version",
-                    "op",
-                    "window_id",
-                    "expected_layout_generation",
-                    "expected_hierarchy_generation",
-                    "expected_session_id",
-                ],
-            )
-            .is_err()
-            {
-                return Err(err(ControlErrorCode::InvalidRequest));
-            }
-            let window_id = value
-                .field("window_id")
-                .and_then(JsonValue::as_u64)
-                .ok_or_else(|| err(ControlErrorCode::InvalidTarget))?;
+            check(&[
+                "protocol_version",
+                "op",
+                "window_id",
+                "expected_layout_generation",
+                "expected_hierarchy_generation",
+                "expected_session_id",
+            ])?;
+            let window_id = field_u64("window_id", ControlErrorCode::InvalidTarget)?;
             reject_if(window_id == 0, err(ControlErrorCode::InvalidTarget))?;
             let expected_layout_generation =
                 optional_expected_u64(&value, "expected_layout_generation", op_label)?;
@@ -2910,26 +2874,16 @@ pub fn parse_request_json(input: &str) -> Result<ControlCommand, RequestError> {
             })
         }
         "input" => {
-            if check_keys(
-                &value,
-                &[
-                    "protocol_version",
-                    "op",
-                    "window_id",
-                    "expected_layout_generation",
-                    "expected_hierarchy_generation",
-                    "expected_session_id",
-                    "action",
-                ],
-            )
-            .is_err()
-            {
-                return Err(err(ControlErrorCode::InvalidRequest));
-            }
-            let window_id = value
-                .field("window_id")
-                .and_then(JsonValue::as_u64)
-                .ok_or_else(|| err(ControlErrorCode::InvalidTarget))?;
+            check(&[
+                "protocol_version",
+                "op",
+                "window_id",
+                "expected_layout_generation",
+                "expected_hierarchy_generation",
+                "expected_session_id",
+                "action",
+            ])?;
+            let window_id = field_u64("window_id", ControlErrorCode::InvalidTarget)?;
             reject_if(window_id == 0, err(ControlErrorCode::InvalidTarget))?;
             let expected_session_id = required_expected_session(&value, op_label)?;
             let expected_layout_generation =

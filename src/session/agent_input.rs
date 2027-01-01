@@ -262,10 +262,8 @@ impl SessionState {
         if self.session_locked() {
             return reject(self, ControlErrorCode::Locked);
         }
-        if let Some(expected) = expected_layout_generation {
-            if expected != self.layout_generation {
-                return reject(self, ControlErrorCode::StaleLayoutGeneration);
-            }
+        if expected_layout_generation.is_some_and(|expected| expected != self.layout_generation) {
+            return reject(self, ControlErrorCode::StaleLayoutGeneration);
         }
         let Some(root) = self.resolve_window_id(window_id) else {
             return reject(self, ControlErrorCode::UnknownWindow);

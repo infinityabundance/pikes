@@ -104,14 +104,7 @@ fn parse_workspace_relative(value: &str) -> Result<i32, ControlDispatch> {
 }
 
 fn hex_field(value: &str) -> String {
-    if value.is_empty() {
-        return "-".to_string();
-    }
-    let mut out = String::with_capacity(value.len() * 2);
-    for byte in value.as_bytes() {
-        let _ = write!(out, "{byte:02x}");
-    }
-    out
+    crate::hex::encode(value)
 }
 
 fn parse_key_fields(mods: &str, keycode: &str) -> Result<(u32, u32), ControlDispatch> {

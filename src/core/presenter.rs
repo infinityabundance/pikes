@@ -56,14 +56,13 @@ label_enum! {
 }
 
 impl PresenterMode {
-    /// Stable bounded code used in the fixed-layout diagnostic journal.
+    /// Stable bounded code used in the fixed-layout diagnostic journal. Codes
+    /// follow the closed `ALL` order starting at one.
     pub fn code(self) -> u64 {
-        match self {
-            Self::Software => 1,
-            Self::Accelerated => 2,
-            Self::Guest => 3,
-            Self::Nested => 4,
-        }
+        Self::ALL
+            .iter()
+            .position(|mode| *mode == self)
+            .map_or(0, |index| index as u64 + 1)
     }
 
     /// Fallback target for this presenter preference, if any.
@@ -91,13 +90,13 @@ label_enum! {
 }
 
 impl FallbackReason {
-    /// Stable bounded code used in the fixed-layout diagnostic journal.
+    /// Stable bounded code used in the fixed-layout diagnostic journal. Codes
+    /// follow the closed `ALL` order starting at one.
     pub fn code(self) -> u64 {
-        match self {
-            Self::StartupFailure => 1,
-            Self::ConsecutiveFailures => 2,
-            Self::FailureRate => 3,
-        }
+        Self::ALL
+            .iter()
+            .position(|reason| *reason == self)
+            .map_or(0, |index| index as u64 + 1)
     }
 }
 

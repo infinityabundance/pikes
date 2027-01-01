@@ -2464,6 +2464,7 @@ impl SessionState {
             if let Some(BufferAssignment::NewBuffer(buffer)) = item.buffer.take() {
                 buffer.release();
             }
+            self.presentation_discard_all(std::mem::take(&mut item.feedback));
         }
         self.complete_callbacks_now(root_callbacks);
         let taken: Vec<_> = items
@@ -2487,6 +2488,7 @@ impl SessionState {
         root_callbacks: Vec<wl_callback::WlCallback>,
         root_damage: CommittedDamage,
         mut staged: Vec<StagedCommit>,
+        pending: &mut Vec<presentation::FeedbackRecord>,
     ) {
         let root_sid = root_surface.id();
         let Some(root_node) = self.hierarchy.nodes.get(&root_key).cloned() else {
@@ -2636,7 +2638,7 @@ impl SessionState {
                         if !callback_pending {
                             self.hidden_commits = self.hidden_commits.saturating_add(1);
                         }
-                        self.track_commit_callbacks(&effects, root_key.connection, root_callbacks);
+                        self.track_commit(&effects, root_key.connection, root_callbacks, pending);
                         if self.core.scene_generation != before_generation
                             || self.core.scene_coalesced > before_coalesced
                         {
@@ -2682,6 +2684,7 @@ impl SessionState {
             buffer: root_buffer,
             callbacks: root_callbacks,
             damage: root_damage,
+            feedback: Vec::new(),
         });
         items.append(&mut staged);
         let connection = root_key.connection;
@@ -2700,6 +2703,7 @@ impl SessionState {
                 if let Some(BufferAssignment::NewBuffer(buffer)) = item.buffer.take() {
                     buffer.release();
                 }
+                self.presentation_discard_all(std::mem::take(&mut item.feedback));
                 complete_now.append(&mut item.callbacks);
                 continue;
             }
@@ -2707,6 +2711,7 @@ impl SessionState {
                 Some(BufferAssignment::NewBuffer(buffer)) => {
                     if item_failed {
                         buffer.release();
+                        self.presentation_discard_all(std::mem::take(&mut item.feedback));
                         complete_now.append(&mut item.callbacks);
                         continue;
                     }
@@ -2715,11 +2720,13 @@ impl SessionState {
                     );
                     if dismissed_popup {
                         buffer.release();
+                        self.presentation_discard_all(std::mem::take(&mut item.feedback));
                         complete_now.append(&mut item.callbacks);
                         continue;
                     }
                     let Some(layer) = self.snapshot_commit_layer(key, buffer, &item.damage) else {
                         item_failed = true;
+                        self.presentation_discard_all(std::mem::take(&mut item.feedback));
                         complete_now.append(&mut item.callbacks);
                         continue;
                     };
@@ -2748,13 +2755,15 @@ impl SessionState {
                                 );
                             }
                             self.release_snapshot(layer.snapshot);
-                            complete_now.append(&mut item.callbacks);
                             item_failed = true;
+                            self.presentation_discard_all(std::mem::take(&mut item.feedback));
+                            complete_now.append(&mut item.callbacks);
                             continue;
                         }
                     }
                     commits.push(layer);
                     callbacks.append(&mut item.callbacks);
+                    pending.append(&mut item.feedback);
                 }
                 Some(BufferAssignment::Removed) => {
                     let popup_flags = candidate.nodes.get(&key).and_then(|node| match &node.role {
@@ -2763,6 +2772,7 @@ impl SessionState {
                     });
                     if let Some((mapped, dismissed)) = popup_flags {
                         if dismissed {
+                            self.presentation_discard_all(std::mem::take(&mut item.feedback));
                             complete_now.append(&mut item.callbacks);
                             continue;
                         }
@@ -2771,6 +2781,7 @@ impl SessionState {
                             // the popup's first buffer: preserve the node,
                             // configured/applied state and lifecycle; the
                             // initial configure (if due) already ran above.
+                            self.presentation_discard_all(std::mem::take(&mut item.feedback));
                             complete_now.append(&mut item.callbacks);
                             continue;
                         }
@@ -2783,6 +2794,7 @@ impl SessionState {
                         } else {
                             remove_keys.push(key);
                         }
+                        self.presentation_discard_all(std::mem::take(&mut item.feedback));
                         complete_now.append(&mut item.callbacks);
                         continue;
                     }
@@ -2797,9 +2809,11 @@ impl SessionState {
                     } else {
                         remove_keys.push(key);
                     }
+                    self.presentation_discard_all(std::mem::take(&mut item.feedback));
                     complete_now.append(&mut item.callbacks);
                 }
                 None => {
+                    self.presentation_discard_all(std::mem::take(&mut item.feedback));
                     complete_now.append(&mut item.callbacks);
                 }
             }
@@ -3085,6 +3099,7 @@ impl SessionState {
                     commits[0],
                     callbacks,
                     geometry_changed,
+                    pending,
                 ) {
                     Ok(()) => {
                         self.hierarchy = candidate;
@@ -3163,7 +3178,7 @@ impl SessionState {
                 self.pending_target = None;
                 self.hierarchy = candidate;
                 self.commit_hierarchy_geometry(&root_sid, committed_geometry);
-                self.track_commit_callbacks(&effects, connection, callbacks);
+                self.track_commit(&effects, connection, callbacks, pending);
                 self.complete_callbacks_now(complete_now);
                 if self.core.scene_generation != before_generation
                     || self.core.scene_coalesced > before_coalesced

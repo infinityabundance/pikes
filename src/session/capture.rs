@@ -478,15 +478,11 @@ impl SessionState {
         if self.pending_target.is_some() {
             return Err(reject(self, ControlErrorCode::Busy));
         }
-        if let Some(expected) = expected_session_id {
-            if expected != self.authority_session_id {
-                return Err(reject(self, ControlErrorCode::StaleSession));
-            }
+        if expected_session_id.is_some_and(|expected| expected != self.authority_session_id) {
+            return Err(reject(self, ControlErrorCode::StaleSession));
         }
-        if let Some(expected) = expected_layout_generation {
-            if expected != self.layout_generation {
-                return Err(reject(self, ControlErrorCode::StaleLayoutGeneration));
-            }
+        if expected_layout_generation.is_some_and(|expected| expected != self.layout_generation) {
+            return Err(reject(self, ControlErrorCode::StaleLayoutGeneration));
         }
         let Some(key) = self.resolve_window_id(window_id) else {
             return Err(reject(self, ControlErrorCode::UnknownWindow));

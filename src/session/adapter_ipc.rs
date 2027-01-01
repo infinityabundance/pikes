@@ -10,7 +10,6 @@
 //! binding table remain active.
 
 use std::collections::{BTreeMap, VecDeque};
-use std::fmt::Write as _;
 use std::io::{Read, Write};
 use std::net::Shutdown;
 use std::os::unix::fs::PermissionsExt;
@@ -404,61 +403,36 @@ fn hex_text(value: &str, max_bytes: usize) -> Option<String> {
     if value.len() > max_bytes || value.chars().any(char::is_control) {
         return None;
     }
-    if value.is_empty() {
-        return Some("-".to_string());
-    }
-    let mut out = String::with_capacity(value.len() * 2);
-    for byte in value.as_bytes() {
-        let _ = write!(out, "{byte:02x}");
-    }
-    Some(out)
-}
-
-fn hex_val(byte: u8) -> Option<u8> {
-    match byte {
-        b'0'..=b'9' => Some(byte - b'0'),
-        b'a'..=b'f' => Some(byte - b'a' + 10),
-        b'A'..=b'F' => Some(byte - b'A' + 10),
-        _ => None,
-    }
+    Some(crate::hex::encode(value))
 }
 
 fn decode_hex_text(value: &str, max_bytes: usize, dash_empty: bool) -> Option<String> {
     if dash_empty && value == "-" {
         return Some(String::new());
     }
-    if value.is_empty() || !value.len().is_multiple_of(2) || value.len() > max_bytes * 2 {
-        return None;
-    }
-    let raw = value.as_bytes();
-    let mut bytes = Vec::with_capacity(raw.len() / 2);
-    let mut i = 0;
-    while i < raw.len() {
-        let hi = hex_val(raw[i])?;
-        let lo = hex_val(raw[i + 1])?;
-        bytes.push((hi << 4) | lo);
-        i += 2;
-    }
+    let bytes = crate::hex::decode_bounded(value, max_bytes)?;
     let text = String::from_utf8(bytes).ok()?;
     (!text.chars().any(char::is_control)).then_some(text)
 }
 
-fn parse_positive(raw: &str) -> Option<u64> {
-    if raw.is_empty() || raw.len() > 20 || !raw.bytes().all(|b| b.is_ascii_digit()) {
+fn parse_digits_bounded(raw: &str, max_len: usize, max: u64) -> Option<u64> {
+    if raw.is_empty() || raw.len() > max_len || !raw.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
     let value: u64 = raw.parse().ok()?;
+    (value <= max).then_some(value)
+}
+
+fn parse_positive(raw: &str) -> Option<u64> {
+    let value = parse_digits_bounded(raw, 20, u64::MAX)?;
     (value != 0).then_some(value)
 }
 
 fn parse_policy_size(raw: &str) -> Option<(u32, u32)> {
     let (w, h) = raw.split_once('x')?;
     let parse = |part: &str| -> Option<u32> {
-        if part.is_empty() || part.len() > 5 || !part.bytes().all(|b| b.is_ascii_digit()) {
-            return None;
-        }
-        let n: u32 = part.parse().ok()?;
-        (n > 0 && n <= MAX_SURFACE_DIM).then_some(n)
+        let n = parse_digits_bounded(part, 5, u64::from(MAX_SURFACE_DIM))?;
+        (n > 0).then_some(n as u32)
     };
     Some((parse(w)?, parse(h)?))
 }
@@ -467,15 +441,12 @@ fn parse_policy_move(raw: &str) -> Option<(i32, i32)> {
     let (x, y) = raw.split_once('x')?;
     let parse = |part: &str| -> Option<i32> {
         let digits = part.strip_prefix('-').unwrap_or(part);
-        if digits.is_empty()
-            || digits.len() > 5
-            || !digits.bytes().all(|b| b.is_ascii_digit())
-            || (digits.len() > 1 && digits.starts_with('0'))
-        {
+        let magnitude = parse_digits_bounded(digits, 5, MAX_POLICY_COORD as u64)?;
+        if digits.len() > 1 && digits.starts_with('0') {
             return None;
         }
-        let n: i32 = part.parse().ok()?;
-        (n.unsigned_abs() <= MAX_POLICY_COORD as u32).then_some(n)
+        let n = i32::try_from(magnitude).ok()?;
+        Some(if part.starts_with('-') { -n } else { n })
     };
     Some((parse(x)?, parse(y)?))
 }
@@ -530,48 +501,17 @@ fn parse_policy_reply_line(line: &str) -> Option<PolicyReply> {
     };
     let border_size = match fields[9] {
         "-" => None,
-        raw => {
-            if raw.len() > 3 || !raw.bytes().all(|b| b.is_ascii_digit()) {
-                return None;
-            }
-            let n: u32 = raw.parse().ok()?;
-            if n > MAX_WINDOW_BORDER {
-                return None;
-            }
-            Some(n)
-        }
+        raw => Some(parse_digits_bounded(raw, 3, u64::from(MAX_WINDOW_BORDER))? as u32),
     };
     let no_initial_focus = flag(fields[10])?;
-    if fields[11].is_empty()
-        || fields[11].len() > 5
-        || !fields[11].bytes().all(|b| b.is_ascii_digit())
-    {
-        return None;
-    }
-    let unsupported: u32 = fields[11].parse().ok()?;
-    if unsupported > 4096 {
-        return None;
-    }
+    let unsupported = parse_digits_bounded(fields[11], 5, 4096)? as u32;
     let opacity = if fields.len() >= 14 {
         match (fields[12], fields[13]) {
             ("-", "-") => None,
             (active_raw, inactive_raw) => {
-                if active_raw.is_empty()
-                    || active_raw.len() > 4
-                    || !active_raw.bytes().all(|b| b.is_ascii_digit())
-                    || inactive_raw.is_empty()
-                    || inactive_raw.len() > 4
-                    || !inactive_raw.bytes().all(|b| b.is_ascii_digit())
-                {
-                    return None;
-                }
-                let active: u16 = active_raw.parse().ok()?;
-                let inactive: u16 = inactive_raw.parse().ok()?;
-                if active > crate::core::wm::MAX_WINDOW_OPACITY_MILLI
-                    || inactive > crate::core::wm::MAX_WINDOW_OPACITY_MILLI
-                {
-                    return None;
-                }
+                let max = u64::from(crate::core::wm::MAX_WINDOW_OPACITY_MILLI);
+                let active = parse_digits_bounded(active_raw, 4, max)? as u16;
+                let inactive = parse_digits_bounded(inactive_raw, 4, max)? as u16;
                 Some((active, inactive))
             }
         }
@@ -1405,6 +1345,22 @@ impl AdapterBridge {
         self.push_failed_reload_outcome(token, reason);
     }
 
+    fn drop_local_staged(&mut self, reason: &str, rejected: bool) {
+        if self
+            .staged
+            .take_if(|staged| staged.reload == Some(0))
+            .is_none()
+        {
+            return;
+        }
+        self.local_deadline = None;
+        self.reloads_rolled_back = self.reloads_rolled_back.saturating_add(1);
+        if rejected {
+            self.reloads_rejected = self.reloads_rejected.saturating_add(1);
+        }
+        self.config_error = Some(reason.to_string());
+    }
+
     pub(super) fn expire_reload(&mut self, now: Instant) {
         if self
             .reload_pending
@@ -1427,14 +1383,8 @@ impl AdapterBridge {
             self.local_deadline = None;
             if let Some(committed) = self.committed.take_if(|committed| committed.reload == 0) {
                 self.note_committed_partial("reload_timeout", committed);
-            } else if self
-                .staged
-                .take_if(|staged| staged.reload == Some(0))
-                .is_some()
-            {
-                self.reloads_rejected = self.reloads_rejected.saturating_add(1);
-                self.reloads_rolled_back = self.reloads_rolled_back.saturating_add(1);
-                self.config_error = Some("reload_timeout".to_string());
+            } else {
+                self.drop_local_staged("reload_timeout", true);
             }
         }
     }
@@ -1456,16 +1406,7 @@ impl AdapterBridge {
             self.reject_pending_reload(pending.token, reason, true);
             return;
         }
-        if self
-            .staged
-            .take_if(|staged| staged.reload == Some(0))
-            .is_some()
-        {
-            self.local_deadline = None;
-            self.reloads_rejected = self.reloads_rejected.saturating_add(1);
-            self.reloads_rolled_back = self.reloads_rolled_back.saturating_add(1);
-            self.config_error = Some(reason.to_string());
-        }
+        self.drop_local_staged(reason, true);
     }
 
     fn fail_pending_reload(&mut self, reason: &'static str) {
@@ -1479,15 +1420,7 @@ impl AdapterBridge {
         if let Some(pending) = self.reload_pending.take() {
             self.reject_pending_reload(pending.token, reason, false);
         }
-        if self
-            .staged
-            .take_if(|staged| staged.reload == Some(0))
-            .is_some()
-        {
-            self.local_deadline = None;
-            self.config_error = Some(reason.to_string());
-            self.reloads_rolled_back = self.reloads_rolled_back.saturating_add(1);
-        }
+        self.drop_local_staged(reason, false);
         if self
             .ready
             .as_ref()
@@ -1540,13 +1473,7 @@ impl AdapterBridge {
             self.note_committed_partial(&reason, committed);
             return;
         }
-        if let Some(staged) = self.staged.take_if(|staged| staged.reload == Some(0)) {
-            let _ = staged;
-            self.local_deadline = None;
-            self.reloads_rolled_back = self.reloads_rolled_back.saturating_add(1);
-            self.reloads_rejected = self.reloads_rejected.saturating_add(1);
-            self.config_error = Some(reason);
-        }
+        self.drop_local_staged(&reason, true);
     }
 
     fn finish_reload_error(&mut self, token: u64, reason: Option<String>) {

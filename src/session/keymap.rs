@@ -374,7 +374,7 @@ impl KeymapState {
             self.note_rejected("keymap_chunk");
             return false;
         }
-        let Some(chunk) = decode_hex(hex) else {
+        let Some(chunk) = crate::hex::decode_pairs(hex) else {
             self.note_rejected("keymap_hex");
             return false;
         };
@@ -437,20 +437,6 @@ impl KeymapState {
     pub(super) fn last_error(&self) -> &'static str {
         self.last_error.unwrap_or("-")
     }
-}
-
-fn decode_hex(hex: &[u8]) -> Option<Vec<u8>> {
-    let digit = |byte: u8| match byte {
-        b'0'..=b'9' => Some(byte - b'0'),
-        b'a'..=b'f' => Some(byte - b'a' + 10),
-        b'A'..=b'F' => Some(byte - b'A' + 10),
-        _ => None,
-    };
-    let mut out = Vec::with_capacity(hex.len() / 2);
-    for pair in hex.as_chunks::<2>().0 {
-        out.push((digit(pair[0])? << 4) | digit(pair[1])?);
-    }
-    Some(out)
 }
 
 /// One bounded temporary text transaction: up to nine deterministic ONE_LEVEL

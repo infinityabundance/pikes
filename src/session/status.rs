@@ -71,9 +71,7 @@ fn bounded_status_text(mut text: String) -> String {
 }
 
 fn push_hex(out: &mut String, input: &str) {
-    for byte in input.as_bytes() {
-        let _ = write!(out, "{byte:02x}");
-    }
+    crate::hex::encode_into(out, input);
 }
 
 fn write_focus_field(out: &mut String, name: &str, focus: Option<SurfaceKey>) {

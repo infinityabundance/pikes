@@ -1354,15 +1354,11 @@ impl SessionState {
         if self.pending_target.is_some() {
             errors.push(ControlErrorCode::Busy.code());
         }
-        if let Some(expected) = expected_session_id {
-            if expected != self.authority_session_id {
-                errors.push(ControlErrorCode::StaleSession.code());
-            }
+        if expected_session_id.is_some_and(|expected| expected != self.authority_session_id) {
+            errors.push(ControlErrorCode::StaleSession.code());
         }
-        if let Some(expected) = expected_layout_generation {
-            if expected != self.layout_generation {
-                errors.push(ControlErrorCode::StaleLayoutGeneration.code());
-            }
+        if expected_layout_generation.is_some_and(|expected| expected != self.layout_generation) {
+            errors.push(ControlErrorCode::StaleLayoutGeneration.code());
         }
         let output = self.wm_output_rect();
         let area = self.usable_area_for(&self.layer_stack);

@@ -111,23 +111,19 @@ fn main() -> ExitCode {
     }
 }
 
+fn report_error(name: &str, error: impl std::fmt::Display) -> ExitCode {
+    eprintln!("{name} failed: {error}");
+    ExitCode::from(1)
+}
+
 fn report_command(name: &str, result: Result<(), String>) -> ExitCode {
-    match result {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(e) => {
-            eprintln!("{name} failed: {e}");
-            ExitCode::from(1)
-        }
-    }
+    report_code(name, result.map(|()| 0))
 }
 
 fn report_code(name: &str, result: Result<u8, String>) -> ExitCode {
     match result {
         Ok(code) => ExitCode::from(code),
-        Err(e) => {
-            eprintln!("{name} failed: {e}");
-            ExitCode::from(1)
-        }
+        Err(error) => report_error(name, error),
     }
 }
 
@@ -141,10 +137,7 @@ fn report_response(name: &str, result: Result<String, String>) -> ExitCode {
                 ExitCode::from(1)
             }
         }
-        Err(e) => {
-            eprintln!("{name} failed: {e}");
-            ExitCode::from(1)
-        }
+        Err(error) => report_error(name, error),
     }
 }
 
@@ -154,10 +147,7 @@ fn report_cli(name: &str, result: Result<(String, u8), String>) -> ExitCode {
             print!("{text}");
             ExitCode::from(code)
         }
-        Err(e) => {
-            eprintln!("{name} failed: {e}");
-            ExitCode::from(1)
-        }
+        Err(error) => report_error(name, error),
     }
 }
 

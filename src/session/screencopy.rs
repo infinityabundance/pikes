@@ -60,6 +60,7 @@ use smithay::reexports::wayland_server::{
 };
 use smithay::wayland::shm::{with_buffer_contents, with_buffer_contents_mut, BufferData};
 
+use super::presentation::monotonic_timestamp;
 use super::{
     capture, retain_other_connections, ConnectionId, PresenterMode, SessionLockPhase, SessionState,
     WorkerPhase,
@@ -192,18 +193,6 @@ impl Dispatch<ZwlrScreencopyFrameV1, ScreencopyFrameData, SessionState> for Sess
     ) {
         state.screencopy_frame_gone(&resource.id(), data.connection);
     }
-}
-
-/// `ready` timestamp in the `CLOCK_MONOTONIC` timebase shared with
-/// `wp_presentation` and wlroots screencopy implementations.
-fn screencopy_timestamp() -> (u32, u32, u32) {
-    let ts = rustix::time::clock_gettime(rustix::time::ClockId::Monotonic);
-    let secs = u64::try_from(ts.tv_sec).unwrap_or(0);
-    let nsec = u32::try_from(ts.tv_nsec)
-        .ok()
-        .filter(|n| *n < 1_000_000_000)
-        .unwrap_or(0);
-    ((secs >> 32) as u32, secs as u32, nsec)
 }
 
 fn screencopy_shm_matches(
@@ -586,7 +575,7 @@ impl SessionState {
             frame.damage(0, 0, width, height);
         }
         frame.flags(screencopy_frame::Flags::empty());
-        let (sec_hi, sec_lo, nsec) = screencopy_timestamp();
+        let (sec_hi, sec_lo, nsec) = monotonic_timestamp();
         frame.ready(sec_hi, sec_lo, nsec);
     }
 

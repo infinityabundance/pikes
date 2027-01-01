@@ -21,6 +21,7 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use crate::core::control::push_json_string;
 use crate::core::reject_if;
 use crate::ctl::ctl_request;
 
@@ -150,28 +151,12 @@ fn validate_key(value: &str) -> Result<String, String> {
     Ok(value.to_string())
 }
 
-fn hex_val(byte: u8) -> Option<u8> {
-    match byte {
-        b'0'..=b'9' => Some(byte - b'0'),
-        b'a'..=b'f' => Some(byte - b'a' + 10),
-        b'A'..=b'F' => Some(byte - b'A' + 10),
-        _ => None,
-    }
-}
-
 fn decode_hex_text(value: &str, max_bytes: usize) -> Result<String, String> {
     if !value.len().is_multiple_of(2) || value.len() > max_bytes.saturating_mul(2) {
         return Err("invalid hex text length".to_string());
     }
-    let raw = value.as_bytes();
-    let mut bytes = Vec::with_capacity(raw.len() / 2);
-    let mut i = 0;
-    while i < raw.len() {
-        let hi = hex_val(raw[i]).ok_or_else(|| "invalid hex text".to_string())?;
-        let lo = hex_val(raw[i + 1]).ok_or_else(|| "invalid hex text".to_string())?;
-        bytes.push((hi << 4) | lo);
-        i += 2;
-    }
+    let bytes =
+        crate::hex::decode_pairs(value.as_bytes()).ok_or_else(|| "invalid hex text".to_string())?;
     let text = String::from_utf8(bytes).map_err(|_| "hex text is not utf-8".to_string())?;
     if text.chars().any(char::is_control) {
         return Err("hex text contains control characters".to_string());
@@ -187,34 +172,31 @@ fn parse_bool01(value: &str, what: &str) -> Result<bool, String> {
     }
 }
 
-fn parse_u32_bounded(value: &str, max: u32, what: &str) -> Result<u32, String> {
-    let parsed: u32 = value
+fn parse_ranged<T: Copy + Ord + std::str::FromStr>(
+    value: &str,
+    min: T,
+    max: T,
+    what: &str,
+) -> Result<T, String> {
+    let parsed: T = value
         .parse()
         .map_err(|_| format!("invalid {what} number"))?;
-    if parsed > max {
+    if parsed < min || parsed > max {
         return Err(format!("{what} out of range"));
     }
     Ok(parsed)
+}
+
+fn parse_u32_bounded(value: &str, max: u32, what: &str) -> Result<u32, String> {
+    parse_ranged(value, 0, max, what)
 }
 
 fn parse_i32_nonneg(value: &str, max: i32, what: &str) -> Result<i32, String> {
-    let parsed: i32 = value
-        .parse()
-        .map_err(|_| format!("invalid {what} number"))?;
-    if parsed < 0 || parsed > max {
-        return Err(format!("{what} out of range"));
-    }
-    Ok(parsed)
+    parse_ranged(value, 0, max, what)
 }
 
 fn parse_i32_signed_bounded(value: &str, max: i32, what: &str) -> Result<i32, String> {
-    let parsed: i32 = value
-        .parse()
-        .map_err(|_| format!("invalid {what} number"))?;
-    if parsed.unsigned_abs() > max as u32 {
-        return Err(format!("{what} out of range"));
-    }
-    Ok(parsed)
+    parse_ranged(value, -max, max, what)
 }
 
 fn validate_hex_rgb(value: &str) -> Result<String, String> {
@@ -478,24 +460,6 @@ pub fn parse_state_response(response: &str) -> Result<Snapshot, String> {
         windows_total,
         truncated,
     })
-}
-
-fn push_json_string(out: &mut String, value: &str) {
-    out.push('"');
-    for ch in value.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if c.is_control() || c == '\u{7f}' => {
-                let _ = write!(out, "\\u{:04x}", c as u32);
-            }
-            c => out.push(c),
-        }
-    }
-    out.push('"');
 }
 
 fn push_opt_string(out: &mut String, value: Option<&str>) {

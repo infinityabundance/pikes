@@ -22304,3 +22304,70 @@ Omarchy edit, no diagnose schema change (`field_count=76`), no minification.
   differential/oracle or live `wayland-info` run (D282 measured 22 interfaces;
   current code advertises 25 by construction); no Verified parity claim;
   `requirements-v3.tsv`, budgets and adapter untouched.
+
+## D286 — Bounded `wp_presentation` (v1) presentation-time authority global
+
+- **Decision.** Implement standard `wp_presentation` v1 in the authority
+  (`src/session/presentation.rs`) and derive every `presented` event from the
+  authority's existing real presentation-ack evidence (worker `Presented` →
+  `Effect::CompleteCallbacks { seq }` → `complete_callbacks(seq)`), never from
+  commit acceptance or frame-callback scheduling. This directly reinforces the
+  ownership rule that commit, frame callback, presentation and buffer release
+  are distinct.
+- **Semantics.** Global v1 in both display constructors; every bind sends
+  `clock_id(1)` (`CLOCK_MONOTONIC`) before any feedback event. `destroy` is a
+  no-op; existing feedback objects remain valid. `feedback(surface, callback)`
+  validates a live same-connection `wl_surface`; invalid or over-limit
+  requests (64 session-wide, 16 per connection) initialize the object and
+  receive `discarded` (drained after dispatch because sending a destructor
+  event on the just-created object inside its creating request is rejected by
+  the Wayland backend). Bound `wl_output` instances are snapshotted at request
+  time (max 8, covering multiple binds of the single output). Feedback is
+  associated with the surface's next commit: at `on_commit` the pending list
+  is taken, attached to `Effect::Committed { seq }` at the same points as
+  frame callbacks (with `callback_pending` true when only feedback exists),
+  and left to the outer wrapper to `discard` when the commit is rejected,
+  hidden/unpresented, coalesced, unmapped, degraded or surface-destroyed.
+  On `complete_callbacks(seq)` each attached feedback gets one shared
+  `CLOCK_MONOTONIC` sample (once per sequence), `sync_output` for each live
+  snapshotted output, then `presented(tv_sec_hi, tv_sec_lo, tv_nsec, 0, 0, 0,
+  0)`; no vblank, refresh or hardware flag is claimed. A shared atomic delivery
+  guard makes `presented`/`discarded` exactly-once across clonable pending
+  targets. Surface destroy discards pending/in-flight feedback; disconnect
+  silently drops the connection's records; lock rejects ordinary commits so
+  their feedback is discarded, while lock-surface commits report only on
+  secure-frame acknowledgement.
+- **Alternatives.** Sending `presented` when a commit is accepted or when
+  frame callbacks fire (rejected: false presentation claims); adding a new
+  core event/effect variant (rejected: existing `Committed`/`CompleteCallbacks`
+  evidence already distinguishes presented from accepted/rejected);
+  fabricating refresh/sequence/vsync flags (rejected: Pikes has no vblank or
+  hardware completion model); deferring feedback until an output refresh
+  timer (rejected: no refresh model and no extra wakeups); bounding feedback
+  by silently dropping over-limit objects (rejected: clients would wait
+  forever; immediate `discarded` is honest and bounded); editing ceilings or
+  excluding code (rejected: measured consolidation keeps every gate under
+  budget).
+- **Acceptance.** New `tests/presentation.rs` (10 real-client tests): bind/
+  clock_id/destroy/rebind; basic presented with `sync_output` before
+  `presented`, monotonic timestamp inside the client window, zero
+  refresh/seq/flags; multiple feedbacks sharing one presented sample; output
+  snapshot/no-output/multiple bound instances; feedback without and with frame
+  callbacks; locked commit discard; hidden WM commit discard; surface destroy
+  + disconnect silence; bounds; worker replacement completing presented at the
+  restoration ack with no duplicate. Fresh orchestrator gates: fmt PASS
+  (`fmt-1798838154`); focused suites 129 passed / 1 ignored
+  (`shell-1798838162`); full `./lab/run test` 1,136 passed / 0 failed / 61
+  ignored (`test-1798838186`); budget PASS (`budget-1798838317`): authority
+  52,377/52,400 (23 headroom), max module 5,565/6,000, `session/mod.rs` raw
+  6,994/7,130, renderer 2,367/2,400, adapter Rust 13,364/13,450 unchanged,
+  deployment 72,613/72,800, authority stripped 4,695,272/4,700,000 B, deployment
+  stripped 6,532,904/6,650,000 B, ready RSS 5,744/6,656 KiB, idle CPU 0 ns /
+  0 context switches; consumer audit PASS (`shell-1798838421`, manifest
+  unchanged).
+- **Non-claims.** No vblank/refresh model, no `vsync`/`hw_clock`/
+  `hw_completion`/`zero_copy` flag, no compositor presentation-timing
+  certification, no composite-metadata (v2) claim, outputs snapshotted at
+  request time, no differential/oracle or live `wayland-info` run (D282
+  measured 22 interfaces; current code advertises 26 by construction), no
+  Verified parity claim; `requirements-v3.tsv`, budgets and adapter untouched.

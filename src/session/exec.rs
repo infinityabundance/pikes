@@ -31,29 +31,8 @@ const MAX_RECENT_GROUPS: usize = 128;
 pub(super) const REAP_POLL_INTERVAL: Duration = Duration::from_millis(50);
 pub(super) const MAX_SIGNATURE_BYTES: usize = 64;
 
-fn hex_digit(byte: u8) -> Option<u8> {
-    match byte {
-        b'0'..=b'9' => Some(byte - b'0'),
-        b'a'..=b'f' => Some(byte - b'a' + 10),
-        b'A'..=b'F' => Some(byte - b'A' + 10),
-        _ => None,
-    }
-}
-
 fn decode_hex(hex: &str, max_bytes: usize) -> Result<Vec<u8>, &'static str> {
-    if hex.is_empty() || !hex.len().is_multiple_of(2) || hex.len() > max_bytes.saturating_mul(2) {
-        return Err("invalid");
-    }
-    let raw = hex.as_bytes();
-    let mut out = Vec::with_capacity(raw.len() / 2);
-    let mut index = 0;
-    while index < raw.len() {
-        let hi = hex_digit(raw[index]).ok_or("invalid")?;
-        let lo = hex_digit(raw[index + 1]).ok_or("invalid")?;
-        out.push((hi << 4) | lo);
-        index += 2;
-    }
-    Ok(out)
+    crate::hex::decode_bounded(hex, max_bytes).ok_or("invalid")
 }
 
 pub(super) fn valid_env_name(name: &str) -> bool {
