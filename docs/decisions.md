@@ -20974,3 +20974,50 @@ Omarchy edit, no diagnose schema change (`field_count=76`), no minification.
   72,619/72,800).
 - **Reverse if:** any added field claims a capability Pikes does not have,
   package/artifact locks diverge, or a stock command dependency is removed.
+
+## D257 — live differential comparison laboratory run and harness fixes
+
+- **Decision.** Keep the shared comparison workload identical for both guests;
+  add a bounded `hctl_json` retry for the same `hyprctl` queries so a transient
+  TCG IPC timeout is retried rather than recorded as a value. The reference
+  guest requires both `omarchy-background` and `omarchy-bar`, performs the same
+  bounded clean reload if a first-boot config error appears, and settles
+  before the workload. The harness image creates `/evidence/{reference,candidate}`
+  owned by uid 1000 so creating its container cannot re-initialize the shared
+  evidence volumes root-owned (a real compose bug that made both guests fail
+  their writable-volume checks), and pins the missing `diffutils` artifact in
+  its locks. The harness strips only the trailing `wait_tenths=` timing
+  diagnostic before semantic row comparison, never inventing values or
+  claiming pixel/visual/performance parity.
+- **Alternatives.** Changing only the harness to ignore whole values (rejected:
+  hides real semantic differences); leaving the shared workload without retries
+  (rejected: reference had transient TCG IPC timeouts misreported as missing
+  rows); dropping evidence volume mounts from the harness (rejected: harness
+  needs the isolated evidence for comparison); running with
+  `--abort-on-container-exit` (rejected: candidate finishing early killed the
+  still-running reference).
+- **Acceptance.** All three comparison images built with digest verification;
+  `docker compose -f deploy/comparison/compose.yaml up` completed reference and
+  candidate (`result=RAN` both) with frames captured and workspace change
+  detected both; harness report `comparison_complete=yes rows=9 match=9 diff=0
+  unknown=0`. `deploy/validate.sh` PASS=151.
+- **Reverse if:** retries alter query semantics, the harness masks real
+  differences, or any comparison image/volume requires root/privileged access.
+
+## D257 — harness diffutils pin and evidence directory ownership
+
+- **Decision.** Pin `diffutils 3.12-2` in the comparison harness package and
+  artifact locks (it is installed by the harness Dockerfile but was missing
+  from its lock), update the harness artifact/package hashes and ARGs, and
+  chown the harness image's `/evidence/reference` and `/evidence/candidate`
+  mount points to uid 1000 so shared named-volume initialization preserves
+  writable ownership.
+- **Alternatives.** Removing the harness evidence mounts (rejected: needed for
+  the independent comparison report); skipping the harness lock check
+  (rejected: violates artifact digest pinning); running containers as root
+  (rejected by the isolation contract).
+- **Acceptance.** `./lab/run shell -- sh /pikes/deploy/validate.sh` PASS=151;
+  reference/candidate/harness images built and ran; shared volumes owned
+  1000:1000.
+- **Reverse if:** harness locks diverge from pinned snapshot or any compose
+  volume is initialized with non-uid-1000 ownership.

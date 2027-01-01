@@ -19800,3 +19800,33 @@ no host devices, no Python). Artifacts are fresh under `lab/artifacts/`.
 - **Non-claims.** No live lock/PAM re-test in this rebuild (previous live
   proof stands); no visual parity claim for expanded QML fallbacks; no
   differential parity claim; comparison/harness images remain NOT RUN.
+
+## D257 — live differential comparison run (reference vs candidate)
+
+- **What changed.** Comparison harness image chowns `/evidence/reference` and
+  `/evidence/candidate` to 1000:1000; `deploy/comparison/harness-packages.lock`
+  and `harness-artifacts.lock` add pinned `diffutils 3.12-2` (hashes
+  `bb75f0e0…` / `48e19471…`, artifact rows 360); `deploy/comparison/scripts/guest-boot-reference.sh`
+  waits for `omarchy-background`+`omarchy-bar`, bounded clean reload/settle;
+  `scripts/workload.sh` adds bounded `hctl_json` query retries (identical
+  queries both roles); `scripts/compare-evidence.sh` strips trailing
+  `wait_tenths=` diagnostics before semantic comparison. All lock hashes/ARGs
+  and deployment.lock values updated.
+- **Validation actually run (authorized host Docker phase).**
+  `docker compose -f deploy/comparison/compose.yaml build reference`,
+  `build candidate`, `build harness` all PASSED with pinned package digest
+  verification. `docker compose -f deploy/comparison/compose.yaml up` completed
+  both isolated guests (`result=RAN` both), captured
+  `frame-before.png`/`frame-after.png` on both with workspace change detected,
+  and ran the harness to exit 0: `comparison_complete=yes rows=9 match=9
+  diff=0 unknown=0`; rows match `omarchy_release`, `theme_name`,
+  `theme_colors_sha256`, `quickshell_version`, `client_foot_mapped=yes`,
+  `workspace_switch_result=ok`, `active_workspace_after=2`,
+  `result=RAN`, `evidence_complete=yes`; frames captured both, hashes differ
+  (clock/diagnostic pixels) and `frame_before_hash_equality=no`. Harness still
+  prints `pixel_comparison=NOT_RUN visual_parity_claim=NO
+  performance_claim=NO`. `deploy/validate.sh` PASS=151.
+- **Non-claims.** No pixel/visual/performance parity claim; reference runs
+  Hyprland directly on virtio-gpu while candidate runs Pikes through nested
+  presenter + cage (documented condition difference); no oracle/comparison
+  live PAM lock-screen test in this run.

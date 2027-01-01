@@ -459,10 +459,11 @@ main_shell_pid >/dev/null 2>&1 || fail_guest "omarchy_launch_shell_failed"
 
 i=0
 shell_ready=no
-while [ "$i" -lt 600 ]; do
+while [ "$i" -lt 900 ]; do
     main_shell_pid >/dev/null 2>&1 || break
-    if as_desktop /usr/bin/hyprctl -j layers 2>/dev/null \
-            | grep -Eq '"namespace"[[:space:]]*:[[:space:]]*"omarchy-bar"'; then
+    layers_now="$(as_desktop /usr/bin/hyprctl -j layers 2>/dev/null || true)"
+    if printf '%s' "$layers_now" | grep -Eq '"namespace"[[:space:]]*:[[:space:]]*"omarchy-bar"' \
+            && printf '%s' "$layers_now" | grep -Eq '"namespace"[[:space:]]*:[[:space:]]*"omarchy-background"'; then
         shell_ready=yes
         break
     fi
@@ -476,6 +477,20 @@ ev "shell_pid=${shell_pid:-none} alive=$shell_alive wait_quarters=$i"
 printf '%s\n' "$hypr_pid" > "$EVIDENCE/compositor-pids.txt"
 [ "$shell_alive" = yes ] || fail_guest "shell_not_running"
 [ "$shell_ready" = yes ] || fail_guest "shell_layers_not_ready"
+
+# TCG first-boot config loading can outlast Hyprland's reload budget and leave
+# the stock error overlay while the compositor is still busy; perform a
+# bounded clean reload and settle so identical workload queries are answered.
+reload_attempts=0
+config_errors="$(as_desktop /usr/bin/hyprctl configerrors 2>/dev/null | tr -d '\n' || true)"
+while [ -n "$config_errors" ] && [ "$reload_attempts" -lt 3 ]; do
+    reload_attempts=$((reload_attempts + 1))
+    as_desktop /usr/bin/hyprctl reload >/dev/null 2>&1 || true
+    sleep 4
+    config_errors="$(as_desktop /usr/bin/hyprctl configerrors 2>/dev/null | tr -d '\n' || true)"
+done
+ev "config_reload_attempts=$reload_attempts config_errors=${config_errors:-none}"
+sleep 5
 
 export COMPOSITOR_RUNTIME="$RUNTIME"
 export COMPOSITOR_WAYLAND="$RUNTIME/$wl"

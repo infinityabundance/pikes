@@ -3949,9 +3949,19 @@ claim without evidence. Keep classifications honest and the authority razor-thin
   `xdg-terminal-exec`, `yyjson`, fonts, PipeWire/portal packages; Pikes and
   candidate locks identical, reference and oracle locks identical) and all
   lock SHA-256 fields updated. Static `sh -n`, `deploy/validate.sh` and
-  `git diff --check` pass in the bounded lab; image builds, Compose execution,
-  QEMU boot, live session services, PAM lock/unlock and the stock launcher
-  path remain NOT RUN here and are not claimed as proven.
+  `git diff --check` pass in the bounded lab. **Live execution ran 2027-01-01
+  (authorized host Docker phase):** oracle and both comparison images built
+  with digest verification and booted; comparison reference/candidate both
+  completed the shared workload (`result=RAN`), fixing live defects found on
+  the way (transient python artifact pin, oracle initramfs deployment arg,
+  harness artifact lock missing `diffutils`, harness image evidence dirs
+  root-owned initializing shared volumes root-owned, reference shell readiness
+  requiring background+bar and clean-reload settle, shared workload bounded
+  `hyprctl` retry on TCG IPC timeouts, harness semantic normalization of
+  `wait_tenths`); harness report
+  `comparison_complete=yes rows=9 match=9 diff=0 unknown=0`. PAM lock/unlock
+  live proof remains the earlier standalone Pikes run; oracle/comparison live
+  PAM and pixel comparison remain NOT RUN.
 - [x] **Package artifact digest pinning.** Pin downloaded Omarchy package
   artifacts by cryptographic digest in addition to installed name/version
   (`SigLevel Optional TrustAll` alone does not verify package contents), with
@@ -4047,6 +4057,22 @@ claim without evidence. Keep classifications honest and the authority razor-thin
   open: comparison/harness image builds and live comparison run, the named
   workflow rows, protocol closure, and differential parity claims (none
   claimed).
+  **D257 live comparison run (2027-01-01):** all three comparison images
+  built with pinned digest verification and `docker compose -f
+  deploy/comparison/compose.yaml up` completed reference and candidate
+  (`result=RAN` both, frames captured both before/after workspace switch,
+  `changed=yes` both) with harness report
+  `comparison_complete=yes rows=9 match=9 diff=0 unknown=0`; report remains
+  `pixel_comparison=NOT_RUN visual_parity_claim=NO performance_claim=NO`.
+  Fixes required to get there: harness image owns `/evidence/{reference,candidate}`
+  as uid 1000 so shared volumes are not re-initialized root-owned; harness
+  artifact lock pins `diffutils`; reference guest waits for `omarchy-background`
+  and `omarchy-bar`, clean-reloads/settles before workload; shared workload
+  retries identical `hyprctl` queries with a bounded deadline under TCG;
+  harness normalizes only the trailing `wait_tenths=` diagnostic before
+  semantic comparison. Named workflow rows (800×600, tiled drop, `hl.env`
+  reload, workspace count, protocols) and visual/performance parity claims
+  remain open.
 - [ ] **Fair timing comparison in the same emulator.** Time menu open, workspace
   switch and wallpaper change on Hyprland and Pikes under identical emulated
   hardware, reporting medians and tail observations honestly (emulator/TCG

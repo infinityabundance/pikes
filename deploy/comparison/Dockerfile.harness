@@ -4,8 +4,8 @@
 ARG BASE_IMAGE=archlinux@sha256:ff915a70e9b20e35d4bd0b596df4d5955ad252c3df03b9fcc8f71890ea5ae334
 FROM ${BASE_IMAGE}
 
-ARG PACKAGES_LOCK_SHA256=cf8288e75b5f095abe34ffd7097899951b8efaa534c06416fb87edf28c314f2d
-ARG PACKAGE_ARTIFACTS_LOCK_SHA256=e6fbc8ac184c426357f320a344efa2012374034e54d8fc7e112ff8c0f5eec722
+ARG PACKAGES_LOCK_SHA256=bb75f0e04aa7fb1e1d9f058ce56fb436e4b5a519d7a1879d9ce2e6e6424528b6
+ARG PACKAGE_ARTIFACTS_LOCK_SHA256=48e19471a1ee937d5d693bc1c4a7121b8aa9d4653e71a88de98187dffcf9a0c7
 
 ENV LANG=C.UTF-8 LC_ALL=C.UTF-8
 COPY pacman.conf /etc/pacman.conf
@@ -43,7 +43,7 @@ RUN set -eu; \
     (groupadd -g 1000 pikes 2>/dev/null || true); \
     (useradd -u 1000 -g 1000 -M -d /tmp -s /bin/sh pikes 2>/dev/null || true); \
     mkdir -p /report /evidence/reference /evidence/candidate /tmp; \
-    chown 1000:1000 /report; \
+    chown 1000:1000 /report /evidence/reference /evidence/candidate; \
     pacman -Scc --noconfirm >/dev/null; \
     rm -rf /tmp/* /var/cache/pacman/pkg/*
 

@@ -34,6 +34,24 @@ hctl() {
         HYPRLAND_INSTANCE_SIGNATURE="$SIG" \
         HOME="$HOME" PATH="$PATH" hyprctl "$@"
 }
+# Bounded retry for the shared queries: under TCG the real reference compositor
+# can legitimately exceed hyprctl's IPC timeout while the stock shell finishes
+# its boot animation; a timed-out query is retried unchanged and never
+# invented.
+hctl_json() {
+    dest="$1"
+    shift
+    tries=0
+    while [ "$tries" -lt 60 ]; do
+        if hctl "$@" > "$dest" 2>/dev/null && [ -s "$dest" ] \
+                && ! grep -q "didn't respond\|Couldn't read" "$dest" 2>/dev/null; then
+            return 0
+        fi
+        tries=$((tries + 1))
+        sleep 0.5
+    done
+    return 1
+}
 grim_view() {
     env XDG_RUNTIME_DIR="$VIEWER_RUNTIME" \
         WAYLAND_DISPLAY="$VIEWER_WAYLAND" \
@@ -46,11 +64,10 @@ put "workload=comparison-identical-workload-v1"
 put "theme_name=tokyo-night"
 put "theme_colors_sha256=$(sha256sum "$XDG_STATE_HOME/omarchy/current/theme/colors.toml" 2>/dev/null | cut -c1-64)"
 put "quickshell_version=$(quickshell --version 2>&1 | head -n1)"
-put "compositor_query_ready=$(hctl -j version 2>/dev/null | grep -q 'compositor\|version\|commit\|date' && echo yes || echo no)"
-hctl -j version > "$EVIDENCE/hyprctl-version.json" 2>/dev/null || true
-hctl -j monitors > "$EVIDENCE/monitors-before.json" 2>/dev/null || true
-hctl -j workspaces > "$EVIDENCE/workspaces-before.json" 2>/dev/null || true
-hctl -j layers > "$EVIDENCE/layers.json" 2>/dev/null || true
+put "compositor_query_ready=$(hctl_json "$EVIDENCE/hyprctl-version.json" -j version && grep -q 'compositor\|version\|commit\|date' "$EVIDENCE/hyprctl-version.json" && echo yes || echo no)"
+hctl_json "$EVIDENCE/monitors-before.json" -j monitors || true
+hctl_json "$EVIDENCE/workspaces-before.json" -j workspaces || true
+hctl_json "$EVIDENCE/layers.json" -j layers || true
 put "layers_json_bytes=$(stat -c %s "$EVIDENCE/layers.json" 2>/dev/null || echo 0)"
 put "layer_namespaces=$(grep -oE '"namespace"[[:space:]]*:[[:space:]]*"[^"]*"' "$EVIDENCE/layers.json" 2>/dev/null | sed 's/.*"\([^"]*\)"$/\1/' | tr '\n' ',' | sed 's/,$//')"
 
@@ -80,21 +97,21 @@ while [ "$i" -lt 100 ]; do
 done
 put "client_foot_pid=$foot_pid"
 put "client_foot_mapped=$mapped wait_tenths=$i"
-hctl -j clients > "$EVIDENCE/clients.json" 2>/dev/null || true
+hctl_json "$EVIDENCE/clients.json" -j clients || true
 
 DISP="$(hctl dispatch 'hl.dsp.focus({ workspace = "2" })' 2>&1 | tr '\n' ' ' | sed 's/[[:space:]]*$//' | head -c 120)"
 put "workspace_switch_result=${DISP:-empty}"
 i=0
 ACTIVE_AFTER=""
-while [ "$i" -lt 60 ]; do
-    hctl -j monitors > "$EVIDENCE/monitors-after.json" 2>/dev/null || true
+while [ "$i" -lt 120 ]; do
+    hctl_json "$EVIDENCE/monitors-after.json" -j monitors || true
     ACTIVE_AFTER="$(tr '\n' ' ' < "$EVIDENCE/monitors-after.json" 2>/dev/null | sed -n 's/.*"activeWorkspace": *{[^}]*"id": *\([0-9]*\).*/\1/p' | head -n1)"
     [ "$ACTIVE_AFTER" = "2" ] && break
-    sleep 0.1
+    sleep 0.2
     i=$((i + 1))
 done
 put "active_workspace_after=${ACTIVE_AFTER:-unknown} wait_tenths=$i"
-hctl -j workspaces > "$EVIDENCE/workspaces-after.json" 2>/dev/null || true
+hctl_json "$EVIDENCE/workspaces-after.json" -j workspaces || true
 if grim_view "$EVIDENCE/frame-after.png" >/dev/null 2>&1; then
     b="$(sha256sum "$EVIDENCE/frame-before.png" 2>/dev/null | cut -c1-64)"
     a="$(sha256sum "$EVIDENCE/frame-after.png" 2>/dev/null | cut -c1-64)"

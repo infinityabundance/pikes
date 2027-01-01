@@ -49,6 +49,7 @@ dconf	51.0-1	dconf-51.0-1-x86_64.pkg.tar.zst	ec49323f17349376e57b9b51dc0fe817fb5
 default-cursors	3-1	default-cursors-3-1-any.pkg.tar.zst	ae52028372c3b2f66547baab41f1614b25472489d927b1a50b596bb8df7c056e	extra
 desktop-file-utils	0.29-1	desktop-file-utils-0.29-1-x86_64.pkg.tar.zst	e5d0131fdab462fee9b0576adf71026e9fcd3770d8308bb002efecbf70048548	extra
 device-mapper	2.03.44-1	device-mapper-2.03.44-1-x86_64.pkg.tar.zst	8cdc3e90c1ad75ea0c3e563645ac519b5517ee5dd0f817fb39e54f16d79678b1	core
+diffutils	3.12-2	diffutils-3.12-2-x86_64.pkg.tar.zst	53830e09d46ceccde48a0fc1dcee026902e2a639a1b8a5e2a091d2a9d90b6967	core
 double-conversion	3.4.0-1	double-conversion-3.4.0-1-x86_64.pkg.tar.zst	37a22e79d8725fff6a2ca36342bec4c5b64027944cfaba8bfea448c426fe98e8	extra
 dtc	1:1.8.1-1	dtc-1:1.8.1-1-x86_64.pkg.tar.zst	c377d325b42c4250102615e779cdeb67816a176cd0c55c018f7c81920057eb43	extra
 duktape	2.7.0-7	duktape-2.7.0-7-x86_64.pkg.tar.zst	92452979e8cc6f34558ee4d9c3f34f8b7e0d7a8ebff94296b68c7926f00895cd	extra

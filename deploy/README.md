@@ -37,7 +37,7 @@ Every deployment has a package artifact lock alongside its package lock:
 | `pikes/package-artifacts.lock` | 382 | `omarchy-themes-backgrounds` | `f5fcf2f706ba1e689e8fbb783c0992fb29ae0f1fa8def76d7091e1d845aeea1a` |
 | `comparison/candidate-artifacts.lock` | 382 | `omarchy-themes-backgrounds` | `f5fcf2f706ba1e689e8fbb783c0992fb29ae0f1fa8def76d7091e1d845aeea1a` |
 | `comparison/reference-artifacts.lock` | 437 | `omarchy-themes-backgrounds` | `057b7e6f496c55b436180b5075f91138aad5d46364174a500974e6f85ea393d7` |
-| `comparison/harness-artifacts.lock` | 359 | none | `e6fbc8ac184c426357f320a344efa2012374034e54d8fc7e112ff8c0f5eec722` |
+| `comparison/harness-artifacts.lock` | 360 | none | `48e19471a1ee937d5d693bc1c4a7121b8aa9d4653e71a88de98187dffcf9a0c7` |
 | `oracle/package-artifacts.lock` | 437 | `omarchy-themes-backgrounds` | `057b7e6f496c55b436180b5075f91138aad5d46364174a500974e6f85ea393d7` |
 
 Each data line is tab-separated
@@ -75,11 +75,12 @@ a filename and 64-hex SHA-256, Pikes/candidate artifact locks are identical,
 and every Dockerfile has the post-install cache verification and omarchy
 artifact requirement before `pacman -Scc`. The cache-verification shell logic
 was also exercised offline in the bounded lab with synthetic matched, unpinned,
-tampered-digest and missing-omarchy cases. **Live image rebuilds and package
-download verification against the real network repositories are NOT RUN** in
-this bounded lab (no Docker socket; no package downloads performed); the
-already-built base image and previously built deployment images are not
-revalidated by these changes.
+tampered-digest and missing-omarchy cases. **Live image builds and package
+download/digest verification were RUN on 2027-01-01 through the explicitly
+authorized host Docker phase** for the standalone Pikes deployment, oracle
+and all three comparison images (reference, candidate, harness); see each
+deployment README and `docs/evidence.md` for the exact results. The bounded
+lab container itself still has no Docker socket.
 
 ## Isolation contract (all deployments)
 

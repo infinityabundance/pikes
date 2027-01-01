@@ -28,6 +28,7 @@ log() { printf 'PIKES-COMPARISON-HARNESS: %s\n' "$*"; }
     fi
     awk -v rfile="$REF" -v cfile="$CAND" -F= '
         function trim(v) { sub(/^[ \t\r]+/, "", v); sub(/[ \t\r]+$/, "", v); return v }
+        function semantic(v) { sub(/ wait_tenths=[0-9]+$/, "", v); return v }
         function parse(file, map, meta,    line, k, v) {
             while ((getline line < file) > 0) {
                 sub(/\r$/, "", line)
@@ -59,8 +60,8 @@ log() { printf 'PIKES-COMPARISON-HARNESS: %s\n' "$*"; }
             rows = 0; matched = 0; diffs = 0; unknown = 0
             for (i = 1; i <= n; i++) {
                 k = keys[i]
-                rv = (k in r) ? r[k] : "missing"
-                cv = (k in c) ? c[k] : "missing"
+                rv = (k in r) ? semantic(r[k]) : "missing"
+                cv = (k in c) ? semantic(c[k]) : "missing"
                 if (rv == "missing" || cv == "missing" || rv == "unknown" || cv == "unknown") {
                     st = "UNKNOWN"; unknown++
                 } else if (rv == cv) {

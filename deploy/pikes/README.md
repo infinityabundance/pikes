@@ -81,11 +81,13 @@ The package lock is the exact pinned image closure (no `waybar`/`gpsd` transitiv
 pulling Python; no Python package). `package-artifacts.lock` pins every
 package filename and SHA-256 from the pinned Arch snapshot and Omarchy
 databases (SHA-256
-`dba8a9e0d4f46519816cf2817f0c695b60ef6463dc88bc31c7f865730e128323`); the
+`f5fcf2f706ba1e689e8fbb783c0992fb29ae0f1fa8def76d7091e1d845aeea1a`); the
 Dockerfile checks the lock hash and verifies every cached downloaded
 `.pkg.tar.zst` plus the required pinned `omarchy-themes-backgrounds` artifact
-before `pacman -Scc`. Static validation passes; live image rebuild/download
-verification is NOT RUN.
+before `pacman -Scc`. Static validation passes; the live image rebuild with
+package download/digest verification PASSED (2027-01-01, authorized host
+Docker phase) including the D257 stock command dependency additions and
+expanded software-renderer QML fallback patch.
 
 ## Honest status (D251) — live deployment verified
 

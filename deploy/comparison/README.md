@@ -36,14 +36,15 @@ builds its own `pikes-comparison-reference`, `pikes-comparison-candidate` and
   the pinned Arch snapshot and Omarchy databases (reference
   `057b7e6f496c55b436180b5075f91138aad5d46364174a500974e6f85ea393d7`,
   candidate
-  `dba8a9e0d4f46519816cf2817f0c695b60ef6463dc88bc31c7f865730e128323`,
+  `f5fcf2f706ba1e689e8fbb783c0992fb29ae0f1fa8def76d7091e1d845aeea1a`,
   harness
-  `e6fbc8ac184c426357f320a344efa2012374034e54d8fc7e112ff8c0f5eec722`).
+  `48e19471a1ee937d5d693bc1c4a7121b8aa9d4653e71a88de98187dffcf9a0c7`).
   Each Dockerfile verifies its copied artifact lock, every cached downloaded
   `.pkg.tar.zst` filename/digest, and the required pinned
   `omarchy-themes-backgrounds` artifact (where present in the lock) before
-  `pacman -Scc`. Static validation passes; live image rebuild/download
-  verification is NOT RUN.
+  `pacman -Scc`. Static validation passes; all three comparison images built
+  successfully with download/digest verification on 2027-01-01 and the live
+  differential laboratory ran end-to-end (see below).
 
 ## Build/run
 
@@ -76,7 +77,7 @@ records process RSS. The harness compares normalized observations and
 preserves raw JSON/frames; it does **not** claim pixel, visual, compatibility
 or performance parity (no image decoder; pixel comparison is `NOT_RUN`).
 
-## D257 equivalent pinned environment (sources only; live execution NOT RUN)
+## D257 equivalent pinned environment (live execution RAN 2027-01-01)
 
 Both guest scripts were ported independently from the proven standalone Pikes
 startup corrections without any runtime coupling:
@@ -109,7 +110,25 @@ One condition difference is recorded, not hidden: the reference runs
 Hyprland directly on virtio-gpu, while the candidate runs Pikes through its
 replaceable nested presenter into the pinned cage viewer host on the same
 virtio-gpu/llvmpipe stack. This viewer-host overhead is part of the candidate
-measurement and must be accounted for in any later analysis. Also **NOT RUN**:
-all image builds, Compose execution, QEMU boots and differential measurements
-(bounded lab has no Docker socket). Pikes binaries were not built here; only
-static `sh -n`, `deploy/validate.sh` and `git diff --check` verification ran.
+measurement and must be accounted for in any later analysis.
+
+**Live differential laboratory run (2027-01-01, authorized host Docker
+phase):** all three images built with pinned digest verification after two
+latent fixes: the harness artifact lock was missing `diffutils`, and the
+harness image's `/evidence/{reference,candidate}` directories were root-owned
+so creating the harness container could initialize the shared evidence
+volumes root-owned (it now creates them owned by uid 1000 like the reference
+and candidate images). The reference guest now waits for both
+`omarchy-background` and `omarchy-bar`, performs the bounded clean reload if
+TCG first boot leaves the stock error overlay, and settles before the workload;
+the shared workload retries the identical `hyprctl` queries with a bounded
+deadline instead of treating a TCG IPC timeout as a value, and the harness
+normalises the trailing `wait_tenths=` timing diagnostic before semantic
+comparison. The live run completed both isolated guests (`result=RAN` for
+reference and candidate), captured `frame-before.png` and `frame-after.png` on
+both (workspace change detected in both), and produced
+`comparison_complete=yes rows=9 match=9 diff=0 unknown=0`
+(`pikes-comparison-report/comparison-report.txt`). The harness still reports
+`pixel_comparison=NOT_RUN`, `visual_parity_claim=NO` and
+`performance_claim=NO`; the frames are preserved for separate analysis and
+no visual or performance parity is claimed from this run.
