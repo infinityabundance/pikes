@@ -4937,6 +4937,37 @@ claim without evidence. Keep classifications honest and the authority razor-thin
   `zwlr_screencopy_manager_v1` (wl_shm Xrgb8888 path; no cursor overlay, no
   dmabuf). Oracle/comparison images were not rebuilt in this increment; no
   parity/performance claim.
+  **D301 live refresh (HEAD `f260e61`, D299 viewporter/fractional scale +
+  D300 general eval):** `deploy/validate.sh` PASS=151/FAIL=0
+  (`shell-1798868330`); `sh deploy/pikes/scripts/build-context.sh` staged the
+  HEAD binaries (`shell-1798868333`; context `pikes_sha256=0174180d…`, lua
+  `8d9c7f97…`, hypr `ab621bec…`, Cargo.lock `47da123a…`, rust 1.100.1);
+  `docker compose -f deploy/pikes/compose.yaml build` succeeded first attempt
+  (image `555a54f7…`, previously `664e0ae9…`) and `up -d --no-build`
+  recreated `pikes-desktop-desktop-1` over the persisted volumes (started
+  2027-01-02T05:40:46Z, `127.0.0.1:5900->5900/tcp`, banner `RFB 003.008`).
+  Guest evidence: `result=RAN`, `session_ready=yes`,
+  `pikes_session_ready=yes` (`wayland-1`), entrypoint and observation binary
+  SHA-256 match `context.lock`, `theme_source=persisted
+  theme_name=vantablack`, Quickshell 0.3.2 shell alive (pid reported), 5/5
+  mapped layers, 46 global shortcuts, 232 bindings, terminal mapped, 11
+  session-bus services with notifications present, PipeWire/Pulse ready,
+  portals started, `pikes-status.txt` `phase=running` `epoch=1`
+  `worker_presenter=nested` 0 failures, `pikes_screencopy_grim=ok
+  bytes=80484
+  sha256=d17184c06b51f4280a1a2ef1e9abb3061e433860d6ad5dd29f11623eab7cc78e`.
+  Comparison candidate rebuilt only (`pikes-comparison-candidate` image
+  `f16196f8…`, new `deploy/comparison/context` `pikes_sha256=0174180d…`,
+  `shell-1798868548`); reference/harness/oracle images unchanged. Documented
+  plain `docker compose -f deploy/comparison/compose.yaml up` run completed:
+  `rows=19 match=16 diff=3 unknown=0`, `result=RAN` both guests,
+  `protocol_count` reference=71 / candidate=34, `binds_count` reference=252 /
+  candidate=232 (protocol-count/binds-count/interface-hash rows remain
+  expected DIFFs, no parity claim). Candidate live `wayland-info` now
+  advertises 34 interfaces (up from 29 measured at D289/D290) including
+  `wp_viewporter` (v1) and `wp_fractional_scale_manager_v1` (v1);
+  `pixel_comparison=NOT_RUN`,
+  `visual_parity_claim=NO`, `performance_claim=NO`.
 - [ ] **Pause packaging expansion once the above image fixes are done.** The
   next value is desktop behaviour, not more package scaffolding.
 

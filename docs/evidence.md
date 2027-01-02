@@ -21587,3 +21587,31 @@ no host devices, no Python). Artifacts are fresh under `lab/artifacts/`.
   no `hl.monitor`/`hl.device`/cursor config runtime semantics; no new os/io
   side effects; `requirements-v3.tsv`, `lab/budgets.env` and ceilings
   untouched.
+
+## D301 — Live standalone desktop and comparison candidate refreshed to D300
+
+- **Commands run (deployment phase, authorised host Docker only for the live
+  deployment/comparison).** `./lab/run doctor` (`doctor-1798868327`, PASS);
+  `./lab/run shell -- sh /pikes/deploy/validate.sh` (`shell-1798868330`,
+  PASS=151 FAIL=0); `sh deploy/pikes/scripts/build-context.sh`
+  (`shell-1798868333`, `pikes_sha256=0174180d…`); `docker compose -f
+  deploy/pikes/compose.yaml build` (image `555a54f7…`) and `up -d --no-build`
+  (container up at 2027-01-02T05:40:46Z, port 5900, banner `RFB 003.008`);
+  `sh deploy/comparison/scripts/build-context.sh` (`shell-1798868548`);
+  `docker compose -f deploy/comparison/compose.yaml build candidate` (image
+  `f16196f8…`); `docker compose -f deploy/comparison/compose.yaml up` (plain,
+  exit 0).
+- **Guest verification.** Desktop: `result=RAN`, `session_ready=yes`,
+  `pikes_session_ready=yes`, `pikes_binary_sha256=0174180d…` matches
+  `context.lock`, `theme_source=persisted theme_name=vantablack`,
+  `theme_background=persisted file=0-dot-hands.webp`, `font_seed=skipped
+  font_persisted=yes`, Quickshell 0.3.2 alive, 5 mapped layers, 46 global
+  shortcuts, 232 bindings, terminal mapped, 11 session-bus services with
+  notifications, PipeWire/Pulse/portals ready, `pikes-status.txt` phase
+  running/epoch 1/nested/0 failures, `pikes_screencopy_grim=ok bytes=80484`.
+  Comparison: `rows=19 match=16 diff=3 unknown=0`, reference/candidate both
+  `RAN`; candidate `wayland-info` 34 interfaces including `wp_viewporter` v1
+  and `wp_fractional_scale_manager_v1` v1; `protocol_count` 71/34,
+  `binds_count` 252/232 (DIFF rows), `pixel_comparison=NOT_RUN`.
+- **Non-claims.** No volume deletion; oracle/comparison reference unchanged;
+  no physical/pixel/performance parity claim; no new host display or GPUs.

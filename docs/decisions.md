@@ -23358,3 +23358,33 @@ Omarchy edit, no diagnose schema change (`field_count=76`), no minification.
   os/io side effects beyond existing shim config patches; runtime rule property
   coverage remains the documented adapter subset; no oracle differential
   claim; `requirements-v3.tsv`, `lab/budgets.env` and ceilings untouched.
+
+## D301 — Live standalone desktop and comparison candidate refreshed to D300
+
+- **Decision.** Rebuild the standalone Omarchy-on-Pikes image and the comparison
+  candidate from the same current HEAD (`f260e61`, binaries including D299
+  `wp_viewporter`/`wp_fractional_scale_manager_v1` and D300 bounded general
+  eval), recreating the running desktop over the persisted volumes and running
+  the documented plain comparison procedure. Reference/harness/oracle images
+  are unchanged; the stock oracle stays the unmodified upstream reference.
+- **Evidence.** `deploy/validate.sh` PASS=151 / FAIL=0 (`shell-1798868330`);
+  both contexts staged from HEAD (`shell-1798868333`, `shell-1798868548`;
+  `pikes_sha256=0174180d…`, lua `8d9c7f97…`, hypr `ab621bec…`, Cargo.lock
+  `47da123a…`, rust 1.100.1). Images built on first attempt: standalone
+  `555a54f7…` (previously `664e0ae9…`), candidate `f16196f8…` (previously
+  `a0164dd5…`). Desktop recreated at `127.0.0.1:5900` with persisted
+  `theme_source=persisted theme_name=vantablack`, `font_seed=skipped
+  font_persisted=yes`, matching guest binary hash, `result=RAN`,
+  `session_ready=yes`, Quickshell 0.3.2 shell alive, 5/5 mapped layers, 46
+  global shortcuts, 232 bindings, terminal mapped, 11 session-bus services
+  with notifications, PipeWire/Pulse/portals ready, `pikes-status.txt`
+  running/epoch 1/nested presenter/0 failures, `pikes_screencopy_grim=ok`
+  80,484 bytes, VNC banner `RFB 003.008`. Comparison run: `rows=19 match=16
+  diff=3 unknown=0`, both guests `result=RAN`; candidate live `wayland-info`
+  **34** interfaces (up from 29 at D289/D290) including `wp_viewporter` v1
+  and `wp_fractional_scale_manager_v1` v1; expected open DIFFs remain
+  `protocol_count` 71/34, interface hash, and `binds_count` 252/232;
+  `pixel_comparison=NOT_RUN`, no visual/performance claim.
+- **Non-claims.** No live click/type session or physical GPU claim; no
+  differential pixel or performance certification; volumes preserved; no
+  oracle/comparison-reference change.
