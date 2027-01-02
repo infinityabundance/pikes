@@ -4424,6 +4424,25 @@ claim without evidence. Keep classifications honest and the authority razor-thin
   evidence_symbols=50). Consolidation freed ~84 authority lines. Non-claims:
   no physical DPMS hardware, multi-output/output-manager, hypridle/sleep or
   differential oracle claim; no manifest change (Q79 remains Implemented).
+  **D305 `hyprland_lock_notify_v1` (v1):** pinned upstream XML
+  (`protocols/hyprland/hyprland-lock-notify-v1.xml`, hyprland-protocols commit
+  `5c2317e0…`, SHA-256 `360589bc…04fc`) plus bounded authority support in
+  `src/session/lock_notify.rs`: manager `hyprland_lock_notifier_v1` v1 and
+  32/8 notification objects, over-limit inert, manager destroy no-op,
+  object/disconnect cleanup. Events come only from the existing
+  `SessionLockPhase` state machine: creation in Locked/Lost sends `locked`
+  immediately, `maybe_confirm_lock` broadcasts `locked` after verification,
+  `Lost` notifies only not-yet-locked objects, `unlock_session_lock`
+  broadcasts `unlocked`, per-object `locked_sent` enforces strict alternation
+  and `Engaging` is silent. Tests: `tests/lock_notify.rs` 9/0 (6 new real
+  lock-fixture tests incl. worker SIGKILL no duplicate) + unit test. ~101
+  authority lines freed via shared protocol-error helpers; authority
+  52,369/52,400. Fresh verification: fmt PASS (`fmt-1798874695`); focused
+  (`shell-1798874700`); full `./lab/run test` 1,275/0/61 (`test-1798874704`);
+  budget PASS (`budget-1798874780`): authority 52,369, deployment 72,729,
+  stripped authority 4,232,432 B, deployment 5,961,488 B, RSS 5,456, idle
+  0/0; audit PASS (`shell-1798874789`, evidence_symbols=50). Non-claims: no
+  new lock mechanism, PAM/physical/live run or differential oracle run.
   **D293 Q85 pinned Dock multiline Lua function dispatch:** the pinned
   consumer `shell/plugins/dock/Dock.qml:287-293` sends raw `dispatch
   function() … end` over the Hyprland request socket (Quickshell 0.3.2
