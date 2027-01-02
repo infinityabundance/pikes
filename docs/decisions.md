@@ -22590,3 +22590,92 @@ Omarchy edit, no diagnose schema change (`field_count=76`), no minification.
   live measured 29 interfaces at D289; current code advertises 31 by
   construction); no Verified parity claim; `requirements-v3.tsv`, budgets and
   adapter untouched.
+
+## D292 — Bounded `wp_alpha_modifier_v1` with opacity integration and consolidation
+
+- **Decision.** Implement staging `wp_alpha_modifier_v1` at version 1 in one
+  compact authority module (`src/session/alpha_modifier.rs`), folding the
+  committed multiplier into the existing `Layer.opacity` value at every layer
+  construction site rather than introducing a parallel per-surface alpha
+  channel or renderer API. The multiplier is applied through a pure integer
+  helper `scale_opacity(base, factor)` and the existing software/GL renderers
+  already blend `Layer.opacity` for XRGB and premultiplied ARGB, so no renderer
+  or IPC schema change was needed.
+- **Semantics.** Global v1 in both constructors; `get_surface` validates a live
+  same-connection tracked `wl_surface` via `client_surface_key`. A second live
+  object for the same surface posts `already_constructed` (0) on the manager,
+  leaves the existing object attached and the new one inert. Dead/foreign/
+  untracked surfaces and over-limit creations leave the new object inert
+  without a protocol error (the protocol defines none). `set_multiplier` stores
+  the pending factor and applies it at the surface's next commit through
+  `AlphaModifierState::apply_commit` next to the sibling `surface_hints` commit
+  hook; default is `u32::MAX`. `destroy` is double-buffered equivalent to
+  `set_multiplier(UINT32_MAX)`: pending becomes opaque and applies at the next
+  commit, and the surface may then create a new object. Manager `destroy` is a
+  no-op. Destroying the associated surface releases the association and any
+  later request on the still-live object posts `no_surface` (0) and removes
+  tracking; disconnect/teardown silently drops records. Bounds: 32 records
+  session-wide and 8 per connection (including destroy-revert and dead-surface
+  tombstone records, themselves bounded by live client objects). Opacity:
+  `scale_opacity(base_milli, factor) = (base * factor + UINT32_MAX/2) /
+  UINT32_MAX`, clamped `0..=1000` (deterministic round-half-up); `u32::MAX`
+  reproduces base opacity exactly and `0` is fully transparent. State-only
+  commits (multiplier + commit with no new buffer) rebuild the visible scene
+  from the retained snapshot through the existing atomic `WmTransaction` path
+  with no new snapshot or full copy, frame callbacks completing immediately per
+  the existing bufferless rule; hidden/unmapped surfaces store the committed
+  factor for their next presentation. Lock surfaces receive the multiplier on
+  their next buffer commit (lock protocol rejects bufferless commits). State is
+  authority-owned and survives worker replacement.
+- **Alternatives.** A dedicated per-surface alpha field threaded through
+  snapshot/renderer/IPC (rejected: duplicates the existing opacity channel and
+  enlarges two contracts for one multiply); quantising to 8-bit alpha in the
+  snapshot (rejected: coarser than the 1/1000 channel already present);
+  rejecting bufferless state-only commits (rejected: the protocol defines
+  double-buffered state commits independent of buffers and the scene rebuild
+  reuses retained storage); editing ceilings or excluding code (rejected:
+  measured consolidation below keeps every gate under budget).
+- **Consolidation required for headroom.** `reject_if` conversions across
+  `core/control`, `ipc`, `adapter_ipc`, `snapshot`, `exec`, `control`, `idle`;
+  `install_ready` extracted from `commit_ready`/`commit_staged` (identical
+  fields, `reloads_committed`/`committed` untouched at the ready path);
+  `wm_queue_policy_request` extracted from the two `PendingMap` queue sites
+  (identical `QueueFull` fallback); `wm_note_scene_accepted` extracted for the
+  three scene-transaction accept sites (`wm_note_scene_journal` already gated on
+  generation/coalesced change, so the geometry-only case records nothing in
+  both old and new; state generation bump preserved); `wm_control` extracted
+  for the control-plane WM command sites; `notify_decoration_mode`,
+  `committed_base_layer`, `dismiss_popup_state`, `sort_popup_descendants`,
+  `layer_geometry`, `SurfaceNode::new`, `usable_toplevel`, `serial_grant`,
+  `SelectionSourcePolicy` + unified `selection_source_dispatch!`;
+  `complete_callbacks_now`/`presentation_discard_all` guards removed where the
+  callees are empty-safe; `write_field!` macro moved to `session/protocol.rs`
+  (`#[macro_use]`); `env_count` union count without `BTreeSet`; bounded-Vec
+  replacements preserving exact lookup/upsert semantics for
+  `ClientRegistry.pids`, `WorkerSceneShadow.scene`/`capture_offsets`,
+  `SessionState.worker_sent_layers`/`generations`, `core/wm.rs` tile rect maps.
+- **Acceptance.** Module unit tests for the opacity formula, double-buffering/
+  destroy/revert, and per-connection/session bounds; `tests/alpha_modifier.rs`
+  (9 real-client tests: manager destroy/rebind, default opacity, zero/mid/max
+  and XRGB blending, state-only commit without new snapshot, destroy revert and
+  recreation, duplicate `already_constructed`, surface-destroy `no_surface` and
+  teardown cleanup, bounds, layer-shell blend and unmapped storage). Fresh
+  orchestrator gates: fmt PASS (`fmt-1798852822`); focused suites
+  `shell-1798852831` (alpha_modifier 12, wm 31, layer_shell 8,
+  snapshot_incremental 11, renderer_dim_recompose 4, xdg_dialog 10,
+  surface_hints 10, input 12, session_lock 22/1 ignored, presentation 13,
+  architecture_budget 6 = 139 passed / 1 ignored); full `./lab/run test`
+  1,191 passed / 0 failed / 61 ignored (`test-1798852847`); budget PASS
+  (`budget-1798852923`): authority 52,392/52,400 (8 headroom), max module
+  5,494/6,000, `session/mod.rs` raw 6,923/7,130, renderer 2,367/2,400, adapter
+  Rust 13,364/13,450 unchanged, deployment 72,636/72,800, authority stripped
+  4,677,992/4,700,000 B (22,008 B headroom), hypr adapter 695,256/695,800 B,
+  deployment stripped 6,515,624/6,650,000 B, ready RSS 6,160/6,656 KiB, idle
+  CPU 0 ns / 0 context switches; consumer audit PASS (`shell-1798852933`,
+  manifest unchanged, `uncovered_dynamic=0 uncovered_companion=0`).
+- **Non-claims.** No renderer/IPC schema change; the multiplier is quantised to
+  1/1000 of base opacity (coarser than the protocol's 32-bit factor); lock
+  surfaces apply on their next buffer commit; hidden surfaces apply on their
+  next presentation; no live `wayland-info` run after D292 (D290 live measured
+  29 interfaces at D289; current code advertises 32 by construction); no
+  Verified parity claim; `requirements-v3.tsv`, budgets and adapter untouched.

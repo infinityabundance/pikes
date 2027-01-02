@@ -408,9 +408,7 @@ impl<'a> Cursor<'a> {
             .pos
             .checked_add(n)
             .ok_or(IpcError::Protocol("cursor overflow"))?;
-        if end > self.bytes.len() {
-            return Err(IpcError::Protocol("short payload"));
-        }
+        reject_if(end > self.bytes.len(), IpcError::Protocol("short payload"))?;
         let slice = &self.bytes[self.pos..end];
         self.pos = end;
         Ok(slice)

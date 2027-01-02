@@ -482,6 +482,18 @@ pub struct InputState {
     pre_lock_toplevel_focus: Option<SurfaceKey>,
 }
 
+/// Last non-empty entry for `surface` in a visible toplevel list, matching the
+/// former last-wins `BTreeMap<SurfaceKey, &HierarchyInputSurface>` lookup.
+fn usable_toplevel(
+    visible: &[HierarchyInputSurface],
+    surface: SurfaceKey,
+) -> Option<&HierarchyInputSurface> {
+    visible
+        .iter()
+        .rev()
+        .find(|entry| entry.surface == surface && entry.rect.width != 0 && entry.rect.height != 0)
+}
+
 impl Default for InputState {
     fn default() -> Self {
         Self::new()
@@ -839,13 +851,7 @@ impl InputState {
     /// A paired release of a genuine key action is eligible; consuming either
     /// member invalidates the pair. Rejected requests never consume another
     /// connection's grant.
-    pub fn authorize_serial<F: FnOnce(SurfaceKey) -> bool>(
-        &mut self,
-        serial: u32,
-        connection: ConnectionId,
-        seat: u32,
-        allowed: F,
-    ) -> Result<SerialGrant, SerialAuthError> {
+    fn serial_grant(&self, serial: u32) -> Result<(usize, SerialGrant), SerialAuthError> {
         let Some(index) = self
             .serial_grants
             .iter()
@@ -853,7 +859,17 @@ impl InputState {
         else {
             return Err(SerialAuthError::Unknown);
         };
-        let grant = self.serial_grants[index];
+        Ok((index, self.serial_grants[index]))
+    }
+
+    pub fn authorize_serial<F: FnOnce(SurfaceKey) -> bool>(
+        &mut self,
+        serial: u32,
+        connection: ConnectionId,
+        seat: u32,
+        allowed: F,
+    ) -> Result<SerialGrant, SerialAuthError> {
+        let (index, grant) = self.serial_grant(serial)?;
         let paired = grant.pair_serial.and_then(|pair| {
             self.serial_grants
                 .iter()
@@ -903,14 +919,7 @@ impl InputState {
         focused: SurfaceKey,
         allowed: F,
     ) -> Result<SerialGrant, SerialAuthError> {
-        let Some(index) = self
-            .serial_grants
-            .iter()
-            .position(|grant| grant.serial == serial)
-        else {
-            return Err(SerialAuthError::Unknown);
-        };
-        let grant = self.serial_grants[index];
+        let (index, grant) = self.serial_grant(serial)?;
         if grant.surface.connection != connection {
             return Err(SerialAuthError::WrongConnection);
         }
@@ -1519,15 +1528,8 @@ impl InputState {
         if self.lock_active {
             return false;
         }
-        let mut new_toplevels: BTreeMap<SurfaceKey, &HierarchyInputSurface> = BTreeMap::new();
-        for entry in visible {
-            if entry.rect.width == 0 || entry.rect.height == 0 {
-                continue;
-            }
-            new_toplevels.insert(entry.surface, entry);
-        }
         let new_toplevel_focus =
-            keyboard_focus.filter(|surface| new_toplevels.contains_key(surface));
+            keyboard_focus.filter(|surface| usable_toplevel(visible, *surface).is_some());
         let layer_exclusive = self.layer_surfaces.iter().rev().find_map(|layer| {
             (matches!(layer.layer, LayerKind::Top | LayerKind::Overlay)
                 && layer.keyboard == KeyboardInteractivity::Exclusive)
@@ -1558,8 +1560,7 @@ impl InputState {
             } else if let Some(surface) = visible.iter().rev().find_map(|entry| {
                 (entry.rect.width != 0
                     && entry.rect.height != 0
-                    && new_toplevels
-                        .get(&entry.surface)
+                    && usable_toplevel(visible, entry.surface)
                         .is_some_and(|e| Self::region_hit(e.rect, &e.input_region, x, y)))
                 .then_some(entry.surface)
             }) {
@@ -1571,8 +1572,7 @@ impl InputState {
             return true;
         }
         if let Some(focus) = new_pointer {
-            let new_rect = new_toplevels
-                .get(&focus)
+            let new_rect = usable_toplevel(visible, focus)
                 .map(|entry| entry.rect)
                 .or_else(|| self.layer_rect(focus));
             let old_rect = self

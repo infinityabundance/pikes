@@ -16,12 +16,6 @@ pub(super) fn write_field_value(out: &mut String, name: &str, value: &dyn std::f
     out.push('\n');
 }
 
-macro_rules! write_field {
-    ($out:expr, $name:literal, $value:expr) => {
-        write_field_value(&mut $out, $name, &$value);
-    };
-}
-
 /// Worker-reported output-publication counters from `Presented` completions.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) struct WorkerOutputStats {
@@ -131,6 +125,13 @@ fn push_bounded_ids<I: Iterator<Item = u64>>(out: &mut String, name: &str, ids: 
 }
 
 impl SessionState {
+    fn layer_geometry(&self, surface: &crate::core::layer::LayerSurface) -> (i32, i32, u32, u32) {
+        match compute_geometry(&surface.state, self.output_width(), self.output_height()) {
+            Ok(rect) => (rect.x, rect.y, rect.width, rect.height),
+            Err(_) => (0, 0, 0, 0),
+        }
+    }
+
     #[inline(never)]
     pub(super) fn wm_layout_status(&self) -> String {
         let actual_focus = self.focused_window();
@@ -264,12 +265,7 @@ impl SessionState {
             self.layer_stack.iter_surfaces().collect();
         crate::core::sort::sort_by_key(&mut layer_surfaces, |surface| (surface.order, surface.key));
         for surface in layer_surfaces {
-            let geometry =
-                compute_geometry(&surface.state, self.output_width(), self.output_height());
-            let (x, y, w, h) = match geometry {
-                Ok(rect) => (rect.x, rect.y, rect.width, rect.height),
-                Err(_) => (0, 0, 0, 0),
-            };
+            let (x, y, w, h) = self.layer_geometry(surface);
             let onscreen = surface.mapped && self.core.visible.contains(&surface.key);
             let mut line = String::new();
             let _ = write!(
@@ -559,12 +555,7 @@ impl SessionState {
                 ),
                 None => (0, None, false, false),
             };
-            let geometry =
-                compute_geometry(&surface.state, self.output_width(), self.output_height());
-            let (x, y, w, h) = match geometry {
-                Ok(rect) => (rect.x, rect.y, rect.width, rect.height),
-                Err(_) => (0, 0, 0, 0),
-            };
+            let (x, y, w, h) = self.layer_geometry(surface);
             let state = surface.state;
             if !text.is_empty() {
                 text.push(';');

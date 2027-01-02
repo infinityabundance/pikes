@@ -21146,3 +21146,62 @@ no host devices, no Python). Artifacts are fresh under `lab/artifacts/`.
   `wayland-info` run after D291 (D290 live measured 29 at D289; current code
   advertises 31 by construction); no Verified parity claim;
   `requirements-v3.tsv`, budgets and adapter untouched.
+
+## D292 — Bounded `wp_alpha_modifier_v1` with opacity integration and consolidation
+
+- **Commands run (orchestrator, bounded lab).** `./lab/run fmt`
+  (`fmt-1798852822`, exit 0); focused suites (architecture_budget 6, input 12,
+  layer_shell 8, presentation 13, session_lock 22/1 ignored,
+  snapshot_incremental 11, surface_hints 10, wm 31, xdg_dialog 10,
+  renderer_dim_recompose 4, alpha_modifier 12; `shell-1798852831`, 139 passed
+  / 0 failed / 1 ignored); full `./lab/run test` (`test-1798852847`, exit 0,
+  1,191 passed / 0 failed / 61 ignored); `./lab/run budget`
+  (`budget-1798852923`, `budget_verdict=PASS`); consumer audit
+  (`shell-1798852933`, `verdict=PASS`, `rows=107 citations=188
+  content_matches=107 citation_matches=188 uncovered_dynamic=0
+  uncovered_companion=0`); no live desktop/oracle/comparison run in this
+  increment.
+- **Budget evidence (`budget-1798852923`).** Authority SLOC 52,392/52,400
+  (8 headroom); max module 5,494/6,000; `session/mod.rs` raw 6,923/7,130;
+  renderer 2,367/2,400; nested presenter 1,339/1,365; adapter Rust
+  13,364/13,450; Lua shim 2,201/2,250; client presentation 3,174/3,300;
+  deployment 72,636/72,800; authority stripped 4,677,992/4,700,000 B (22,008 B
+  headroom); hypr adapter stripped 695,256/695,800 B; deployment stripped
+  6,515,624/6,650,000 B; authority ready RSS 6,160/6,656 KiB; idle CPU 0 ns /
+  0 context switches; deps 64/70 and lock packages 125/130 unchanged.
+- **Behavior-preservation evidence.** Consolidation changed only equivalent
+  code, verified by reading each hunk against HEAD: `install_ready` performs
+  the same install/config/env/action/rule_count/counter stores and only
+  `commit_staged` increments `reloads_committed` and records `committed`;
+  `wm_queue_policy_request` computes the same token/generation/workspace/
+  labels/output and notes `QueueFull` on refusal before the same fall-through
+  or `Err(callbacks)`; `wm_note_scene_accepted(bump)` reproduces the prev
+  condition plus optional bump, and the geometry-only case that journaled
+  nothing at HEAD (the journal already gated on generation/coalesced) keeps
+  only the state-generation bump; `usable_toplevel` is the last non-empty entry
+  for a surface, matching last-wins `BTreeMap` insertion; `tiled_rects`,
+  `worker_sent_layers`, `generations`, `WorkerSceneShadow.scene`/`capture_offsets`
+  and `ClientRegistry.pids` use unique-key retain+push vectors with identical
+  lookup/overwrite/remove results and no externally observable order;
+  `selection_source_dispatch!` parameterises the previous authorized check
+  (`true` for primary, `data.authorized` for control sources); `wm_control`,
+  `notify_decoration_mode`, `committed_base_layer`, `dismiss_popup_state`,
+  `sort_popup_descendants`, `layer_geometry`, `SurfaceNode::new`,
+  `serial_grant`, `env_count` and `reject_if` moves are literal refactors;
+  `complete_callbacks_now`/`presentation_discard_all` return/loop safely on
+  empty input; `adapter_ipc` status `write_field!` emits the same key/value
+  lines in the same order. All existing tests pass unchanged.
+- **Protocol semantics/bounds.** Global v1; duplicate live surface object →
+  `already_constructed` on manager with existing object preserved; dead/
+  foreign/untracked/over-limit creations inert with no error; `set_multiplier`
+  double-buffered to the next surface commit, default `u32::MAX`; `destroy`
+  reverts to opaque double-buffered and permits recreation; manager destroy
+  no-op; surface destroy releases tracking and later object requests post
+  `no_surface`; 32 session / 8 per-connection record bounds; disconnect and
+  teardown cleanup. Opacity formula
+  `(base_milli * factor + UINT32_MAX/2) / UINT32_MAX` clamped `0..=1000`.
+- **Non-claims.** No renderer/IPC schema change; multiplier quantised to
+  1/1000; lock surfaces apply on next buffer commit; hidden surfaces apply on
+  next presentation; no live `wayland-info` run after D292 (D290 live measured
+  29 at D289; current code advertises 32 by construction); no Verified parity
+  claim; `requirements-v3.tsv`, budgets and adapter untouched.

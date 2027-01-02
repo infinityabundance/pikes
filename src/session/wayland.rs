@@ -2254,6 +2254,17 @@ impl SessionState {
         });
     }
 
+    fn notify_decoration_mode(&mut self, surface_id: &ObjectId) {
+        self.send_decoration_mode(surface_id, DECORATION_MODE_SERVER_SIDE);
+        if self
+            .xdg_records
+            .get(surface_id)
+            .is_some_and(|record| record.initial_configure_sent)
+        {
+            self.bump_xdg_configure_serial(surface_id);
+        }
+    }
+
     pub(super) fn bump_xdg_configure_serial(&mut self, surface_id: &ObjectId) {
         let Some(record) = self.xdg_records.get_mut(surface_id) else {
             return;
@@ -2356,27 +2367,13 @@ dispatch_request_destroyed!(
                 // Match the pinned Hyprland policy: compositor-owned
                 // decoration is always the effective mode (border ring only,
                 // no titlebar); respond deterministically to set_mode.
-                state.send_decoration_mode(&surface_id, DECORATION_MODE_SERVER_SIDE);
-                if state
-                    .xdg_records
-                    .get(&surface_id)
-                    .is_some_and(|record| record.initial_configure_sent)
-                {
-                    state.bump_xdg_configure_serial(&surface_id);
-                }
+                state.notify_decoration_mode(&surface_id);
             }
             zxdg_toplevel_decoration_v1::Request::UnsetMode => {
                 if let Some(record) = state.decoration_records.get_mut(&surface_id) {
                     record.requested_mode = None;
                 }
-                state.send_decoration_mode(&surface_id, DECORATION_MODE_SERVER_SIDE);
-                if state
-                    .xdg_records
-                    .get(&surface_id)
-                    .is_some_and(|record| record.initial_configure_sent)
-                {
-                    state.bump_xdg_configure_serial(&surface_id);
-                }
+                state.notify_decoration_mode(&surface_id);
             }
             _ => {}
         }

@@ -174,9 +174,7 @@ fn parse_rec_options(raw: Option<&str>) -> Result<u8, &'static str> {
 }
 
 fn parse_key_request(parts: &[&str]) -> Result<AdapterKeyRequest, &'static str> {
-    if parts.len() != 5 || parts[0] != "key" {
-        return Err("invalid_key_request");
-    }
+    reject_if(parts.len() != 5 || parts[0] != "key", "invalid_key_request")?;
     if parts[1].is_empty() || parts[1].len() > 20 || !parts[1].bytes().all(|b| b.is_ascii_digit()) {
         return Err("invalid_key_token");
     }
@@ -1051,8 +1049,11 @@ impl AdapterBridge {
         )
     }
 
-    fn commit_ready(&mut self, ready: ReadyInstall) {
-        let token = ready.token;
+    fn install_ready(
+        &mut self,
+        ready: ReadyInstall,
+    ) -> Result<(u64, InstallSummary), &'static str> {
+        let reload = ready.reload.unwrap_or(0);
         let action = ready.action.clone();
         match self
             .bindings
@@ -1066,10 +1067,20 @@ impl AdapterBridge {
                 self.installs_ok = self.installs_ok.saturating_add(1);
                 self.config_error = None;
                 self.reload_partial_cause = None;
+                Ok((reload, summary))
+            }
+            Err(err) => Err(err.label()),
+        }
+    }
+
+    fn commit_ready(&mut self, ready: ReadyInstall) {
+        let token = ready.token;
+        match self.install_ready(ready) {
+            Ok((_, summary)) => {
                 let response = self.install_response(token, summary);
                 self.respond(&response);
             }
-            Err(err) => self.finish_rejected(token, err.label()),
+            Err(err) => self.finish_rejected(token, err),
         }
     }
 
@@ -1127,21 +1138,9 @@ impl AdapterBridge {
     /// committed generation and awaits the adapter's `active` acknowledgement.
     fn commit_staged(&mut self, ready: ReadyInstall) -> Result<(), &'static str> {
         let token = ready.token;
-        let reload = ready.reload.unwrap_or(0);
-        let action = ready.action.clone();
-        match self
-            .bindings
-            .install_with_labels(ready.records, ready.labels)
-        {
-            Ok(summary) => {
-                self.config = ready.config;
-                self.env = ready.env;
-                self.action = action;
-                self.rule_count = ready.rule_count.unwrap_or(0);
-                self.installs_ok = self.installs_ok.saturating_add(1);
+        match self.install_ready(ready) {
+            Ok((reload, summary)) => {
                 self.reloads_committed = self.reloads_committed.saturating_add(1);
-                self.config_error = None;
-                self.reload_partial_cause = None;
                 self.committed = Some(CommittedReload {
                     install: token,
                     reload,
@@ -1152,8 +1151,8 @@ impl AdapterBridge {
                 Ok(())
             }
             Err(err) => {
-                self.finish_rejected(token, err.label());
-                Err(err.label())
+                self.finish_rejected(token, err);
+                Err(err)
             }
         }
     }
@@ -2096,8 +2095,7 @@ impl AdapterBridge {
         write_field_value(&mut out, "adapter_accepted", &self.accepted);
         write_field_value(&mut out, "adapter_disconnects", &self.disconnects);
         write_field_value(&mut out, "adapter_installs_ok", &self.installs_ok);
-        let v = self.installs_rejected;
-        write_field_value(&mut out, "adapter_installs_rejected", &v);
+        write_field!(out, "adapter_installs_rejected", self.installs_rejected);
         let v = u8::from(self.action.is_some());
         write_field_value(&mut out, "adapter_action_installed", &v);
         write_field_value(&mut out, "adapter_env_entries", &self.env.len());
@@ -2115,8 +2113,7 @@ impl AdapterBridge {
         write_field_value(&mut out, "adapter_policy_coalesced", &self.policy_coalesced);
         write_field_value(&mut out, "adapter_policy_malformed", &self.policy_malformed);
         write_field_value(&mut out, "adapter_policy_stale", &self.policy_stale);
-        let v = self.policy_unsupported;
-        write_field_value(&mut out, "adapter_policy_unsupported", &v);
+        write_field!(out, "adapter_policy_unsupported", self.policy_unsupported);
         let v = self.policy_replies_dropped;
         write_field_value(&mut out, "adapter_policy_replies_dropped", &v);
         for kind in PolicyFallback::ALL {
@@ -2148,18 +2145,14 @@ impl AdapterBridge {
         write_field_value(&mut out, "adapter_reload_partial", &v);
         let v = self.reload_partial_cause.as_deref().unwrap_or("-");
         write_field_value(&mut out, "adapter_reload_partial_cause", &v);
-        let v = self.reloads_requested;
-        write_field_value(&mut out, "adapter_reloads_requested", &v);
+        write_field!(out, "adapter_reloads_requested", self.reloads_requested);
         write_field_value(&mut out, "adapter_reloads_ok", &self.reloads_ok);
         write_field_value(&mut out, "adapter_reloads_rejected", &self.reloads_rejected);
         write_field_value(&mut out, "adapter_reloads_staged", &self.reloads_staged);
-        let v = self.reloads_committed;
-        write_field_value(&mut out, "adapter_reloads_committed", &v);
-        let v = self.reloads_activated;
-        write_field_value(&mut out, "adapter_reloads_activated", &v);
+        write_field!(out, "adapter_reloads_committed", self.reloads_committed);
+        write_field!(out, "adapter_reloads_activated", self.reloads_activated);
         write_field_value(&mut out, "adapter_reloads_partial", &self.reloads_partial);
-        let v = self.reloads_rolled_back;
-        write_field_value(&mut out, "adapter_reloads_rolled_back", &v);
+        write_field!(out, "adapter_reloads_rolled_back", self.reloads_rolled_back);
         write_field_value(&mut out, "adapter_reload_stale", &self.reload_stale);
         write_field_value(&mut out, "adapter_reload_malformed", &self.reload_malformed);
         let v = self.config_error.as_deref().unwrap_or("-");
@@ -2174,8 +2167,7 @@ impl AdapterBridge {
         write_field_value(&mut out, "bindings_aliases", &self.bindings.alias_count());
         write_field_value(&mut out, "bindings_globals", &self.bindings.global_count());
         write_field_value(&mut out, "bindings_generation", &self.bindings.generation());
-        let v = self.bindings.rejected_count();
-        write_field_value(&mut out, "bindings_rejected", &v);
+        write_field!(out, "bindings_rejected", self.bindings.rejected_count());
         let v = self.bindings.last_error().unwrap_or("-");
         write_field_value(&mut out, "bindings_last_error", &v);
         out

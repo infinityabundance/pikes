@@ -370,11 +370,11 @@ impl SessionExec {
     }
 
     pub(super) fn env_count(&self) -> usize {
-        let mut keys = BTreeSet::new();
-        for key in self.base_env.keys().chain(self.config_env.keys()) {
-            keys.insert(key);
+        let mut count = self.base_env.len();
+        for key in self.config_env.keys() {
+            count += usize::from(!self.base_env.contains_key(key));
         }
-        keys.len()
+        count
     }
 
     pub(super) fn grant_locked_dispatch(&mut self) {
@@ -530,9 +530,7 @@ impl SessionExec {
         value: &str,
         runtime: bool,
     ) -> Result<(), &'static str> {
-        if !valid_env_name(name) || !valid_env_value(value) {
-            return Err("invalid");
-        }
+        reject_if(!valid_env_name(name) || !valid_env_value(value), "invalid")?;
         let mut candidate = if runtime {
             self.config_env.clone()
         } else {

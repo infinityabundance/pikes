@@ -284,6 +284,24 @@ pub struct PrimaryDeviceData {
 
 pub struct PrimarySourceData;
 
+/// Per-source visibility policy for `Offer`: plain selection sources are always
+/// authorized; data-control sources inherit their manager object's authorization.
+trait SelectionSourcePolicy {
+    fn source_authorized(&self) -> bool;
+}
+
+impl SelectionSourcePolicy for PrimarySourceData {
+    fn source_authorized(&self) -> bool {
+        true
+    }
+}
+
+impl SelectionSourcePolicy for ControlSourceData {
+    fn source_authorized(&self) -> bool {
+        self.authorized
+    }
+}
+
 pub struct ControlManagerData {
     connection: ConnectionId,
     authorized: bool,
@@ -1186,34 +1204,10 @@ macro_rules! selection_source_dispatch {
             $source,
             $module::Request,
             $data,
-            |state, _client, source, request, _data, _dh, _data_init| {
-                match request {
-                    $module::Request::Offer { mime_type } => {
-                        state.selection_source_offer(&source.id(), &mime_type);
-                    }
-                    $module::Request::Destroy => {
-                        state.selection_remove_source(&source.id(), false, true);
-                    }
-                    _ => {}
-                }
-            },
-            |state, _client_id, resource, _data| {
-                state.selection_remove_source(&resource.id(), false, true);
-            }
-        );
-    };
-}
-
-macro_rules! control_selection_source_dispatch {
-    ($source:ty, $module:ident) => {
-        dispatch_request_destroyed!(
-            $source,
-            $module::Request,
-            ControlSourceData,
             |state, _client, source, request, data, _dh, _data_init| {
                 match request {
                     $module::Request::Offer { mime_type } => {
-                        if data.authorized {
+                        if data.source_authorized() {
                             state.selection_source_offer(&source.id(), &mime_type);
                         }
                     }
@@ -1417,7 +1411,11 @@ control_selection_manager_dispatch!(
     WlrControl
 );
 control_selection_device_dispatch!(ZwlrDataControlDeviceV1, zwlr_data_control_device_v1, true);
-control_selection_source_dispatch!(ZwlrDataControlSourceV1, zwlr_data_control_source_v1);
+selection_source_dispatch!(
+    ZwlrDataControlSourceV1,
+    ControlSourceData,
+    zwlr_data_control_source_v1
+);
 selection_offer_dispatch!(ZwlrDataControlOfferV1, zwlr_data_control_offer_v1);
 
 data_control_global_dispatch!(ExtDataControlManagerV1);
@@ -1429,5 +1427,9 @@ control_selection_manager_dispatch!(
     ExtControl
 );
 control_selection_device_dispatch!(ExtDataControlDeviceV1, ext_data_control_device_v1, false);
-control_selection_source_dispatch!(ExtDataControlSourceV1, ext_data_control_source_v1);
+selection_source_dispatch!(
+    ExtDataControlSourceV1,
+    ControlSourceData,
+    ext_data_control_source_v1
+);
 selection_offer_dispatch!(ExtDataControlOfferV1, ext_data_control_offer_v1);

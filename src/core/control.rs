@@ -2569,18 +2569,14 @@ fn parse_input_action_value(value: &JsonValue) -> Result<InputAction, ControlErr
     ]);
     match name {
         "pointer_move" => {
-            if present & !0b0000_0011 != 0 {
-                return Err(ControlErrorCode::InvalidAction);
-            }
+            reject_if(present & !0b0000_0011 != 0, ControlErrorCode::InvalidAction)?;
             Ok(InputAction::PointerMove {
                 x: x.ok_or(ControlErrorCode::InvalidAction)?,
                 y: y.ok_or(ControlErrorCode::InvalidAction)?,
             })
         }
         "pointer_click" => {
-            if present & !0b0000_0111 != 0 {
-                return Err(ControlErrorCode::InvalidAction);
-            }
+            reject_if(present & !0b0000_0111 != 0, ControlErrorCode::InvalidAction)?;
             let button = button.ok_or(ControlErrorCode::InvalidAction)?;
             Ok(InputAction::PointerClick {
                 x: x.ok_or(ControlErrorCode::InvalidAction)?,
@@ -2589,9 +2585,7 @@ fn parse_input_action_value(value: &JsonValue) -> Result<InputAction, ControlErr
             })
         }
         "pointer_axis" => {
-            if present & !0b0001_1011 != 0 {
-                return Err(ControlErrorCode::InvalidAction);
-            }
+            reject_if(present & !0b0001_1011 != 0, ControlErrorCode::InvalidAction)?;
             let axis = axis.ok_or(ControlErrorCode::InvalidAction)?;
             let value = axis_value.ok_or(ControlErrorCode::InvalidAction)?;
             Ok(InputAction::PointerAxis {
@@ -2602,18 +2596,17 @@ fn parse_input_action_value(value: &JsonValue) -> Result<InputAction, ControlErr
             })
         }
         "key" => {
-            if present & !0b0110_0000 != 0 {
-                return Err(ControlErrorCode::InvalidAction);
-            }
+            reject_if(present & !0b0110_0000 != 0, ControlErrorCode::InvalidAction)?;
             Ok(InputAction::Key {
                 keycode: keycode.ok_or(ControlErrorCode::InvalidAction)?,
                 modifiers: modifiers.unwrap_or(0),
             })
         }
         "text" => {
-            if present & !0b1_1000_0000 != 0 {
-                return Err(ControlErrorCode::InvalidAction);
-            }
+            reject_if(
+                present & !0b1_1000_0000 != 0,
+                ControlErrorCode::InvalidAction,
+            )?;
             let input = TextInput::parse(
                 keys.ok_or(ControlErrorCode::InvalidAction)?,
                 sequence.ok_or(ControlErrorCode::InvalidAction)?,
@@ -2755,7 +2748,7 @@ pub fn parse_request_json(input: &str) -> Result<ControlCommand, RequestError> {
             };
             Ok(ControlCommand::Events { since })
         }
-        "validate" => {
+        "validate" | "apply" => {
             check(&[
                 "protocol_version",
                 "op",
@@ -2767,34 +2760,23 @@ pub fn parse_request_json(input: &str) -> Result<ControlCommand, RequestError> {
                 .field("action")
                 .ok_or_else(|| err(ControlErrorCode::InvalidAction))?;
             let action = parse_action_value(action).map_err(&err)?;
-            let expected_layout_generation =
-                optional_expected_u64(&value, "expected_layout_generation", op_label)?;
-            let expected_session_id = optional_expected_session(&value, op_label)?;
-            Ok(ControlCommand::Validate {
-                action,
-                expected_layout_generation,
-                expected_session_id,
-            })
-        }
-        "apply" => {
-            check(&[
-                "protocol_version",
-                "op",
-                "action",
-                "expected_layout_generation",
-                "expected_session_id",
-            ])?;
-            let action = value
-                .field("action")
-                .ok_or_else(|| err(ControlErrorCode::InvalidAction))?;
-            let action = parse_action_value(action).map_err(&err)?;
-            let expected_layout_generation = required_expected_u64(&value, op_label)?;
-            let expected_session_id = required_expected_session(&value, op_label)?;
-            Ok(ControlCommand::Apply {
-                action,
-                expected_layout_generation,
-                expected_session_id,
-            })
+            if op == "apply" {
+                Ok(ControlCommand::Apply {
+                    action,
+                    expected_layout_generation: required_expected_u64(&value, op_label)?,
+                    expected_session_id: required_expected_session(&value, op_label)?,
+                })
+            } else {
+                Ok(ControlCommand::Validate {
+                    action,
+                    expected_layout_generation: optional_expected_u64(
+                        &value,
+                        "expected_layout_generation",
+                        op_label,
+                    )?,
+                    expected_session_id: optional_expected_session(&value, op_label)?,
+                })
+            }
         }
         "rollback" => {
             check(&[

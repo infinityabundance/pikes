@@ -386,19 +386,8 @@ fn clamp_local_to_region(
                 }
             }
         }
-        (Some(explicit), None) => {
+        (Some(explicit), None) | (None, Some(explicit)) => {
             for a in add_rects(explicit) {
-                consider_rect(
-                    i64::from(a.x),
-                    i64::from(a.y),
-                    i64::from(a.width),
-                    i64::from(a.height),
-                    &mut best,
-                );
-            }
-        }
-        (None, Some(surface)) => {
-            for a in add_rects(surface) {
                 consider_rect(
                     i64::from(a.x),
                     i64::from(a.y),

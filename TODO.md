@@ -4332,6 +4332,48 @@ claim without evidence. Keep classifications honest and the authority razor-thin
   after D291 (D290 live measured 29 interfaces at D289; current code
   advertises 31 by construction); no Verified parity claim;
   `requirements-v3.tsv`, budgets and adapter untouched.
+  **D292 `wp_alpha_modifier_v1` (v1):** staging alpha-modifier global now
+  advertised at v1 from `src/session/alpha_modifier.rs`. `get_surface`
+  validates a live same-connection tracked `wl_surface`; a second live object
+  posts `already_constructed` on the manager and the new object is inert;
+  dead/foreign/over-limit creations are inert with no error; `set_multiplier`
+  is double-buffered and applied at the surface's next commit next to
+  `surface_hints`; `destroy` reverts to opaque double-buffered and permits
+  recreation; surface destroy raises `no_surface` on later requests; bounds
+  32 session-wide / 8 per connection; disconnect/teardown cleanup. The
+  committed factor folds into existing `Layer.opacity` via integer
+  `scale_opacity(base, factor) = (base * factor + UINT32_MAX/2) / UINT32_MAX`
+  clamped 0..=1000 (deterministic round-half-up; `u32::MAX` reproduces base
+  opacity), applied at every layer construction site for WM, layer-shell,
+  legacy and unmanaged paths; no renderer or IPC schema change. State-only
+  commits rebuild the visible scene from the retained snapshot with no new
+  snapshot/full copy (frame callbacks complete immediately); lock surfaces and
+  hidden/unmapped surfaces apply at their next buffer commit/presentation.
+  Tests: module unit tests (formula/double-buffer/bounds) plus
+  `tests/alpha_modifier.rs` (9 real-client tests including zero/mid/max and
+  XRGB blending, state-only commit, destroy revert/recreate, duplicate
+  `already_constructed`, surface-destroy `no_surface`, bounds, layer-shell
+  blend and unmapped storage). Consolidation across `reject_if` conversions,
+  `install_ready`, `wm_queue_policy_request`, `wm_note_scene_accepted`,
+  `wm_control`, `notify_decoration_mode`, `committed_base_layer`,
+  `dismiss_popup_state`, `sort_popup_descendants`, `layer_geometry`,
+  `SurfaceNode::new`, `usable_toplevel`, `serial_grant`,
+  `SelectionSourcePolicy`/unified source dispatch, `write_field!` move,
+  `env_count`, and bounded-Vec replacements for non-ordered maps. Fresh
+  orchestrator verification: fmt PASS (`fmt-1798852822`), focused suites 139
+  passed / 1 ignored (`shell-1798852831`), full `./lab/run test` 1,191/0/61
+  (`test-1798852847`), budget PASS (`budget-1798852923`): authority
+  52,392/52,400 (8 headroom), max module 5,494/6,000, `session/mod.rs` raw
+  6,923/7,130, renderer 2,367/2,400, adapter 13,364/13,450 unchanged,
+  deployment 72,636/72,800, stripped authority 4,677,992/4,700,000 B (22,008 B
+  headroom), hypr adapter 695,256/695,800 B, deployment stripped
+  6,515,624/6,650,000 B, RSS 6,160/6,656 KiB, idle CPU 0 ns / 0 context
+  switches; consumer audit PASS (`shell-1798852933`, `uncovered_dynamic=0
+  uncovered_companion=0`, manifest unchanged). No renderer/IPC change claimed,
+  factor quantised to 1/1000, no differential/live `wayland-info` run after
+  D292 (D290 live measured 29 interfaces at D289; current code advertises 32
+  by construction); no Verified parity claim; `requirements-v3.tsv`, budgets
+  and adapter untouched.
 - [ ] **Full-resolution real applications and capture.** Prove at 1440p, 4K and
   5K with real full-screen GTK, Qt, Chromium, wallpaper layer surfaces and
   multiple tiled/overlapping windows, plus capture, resizing, renderer recovery
@@ -4783,11 +4825,13 @@ claim without evidence. Keep classifications honest and the authority razor-thin
   `wp_tearing_control_manager_v1` v1 (D287, tracked hints without scanout or
   tearing), `xdg_wm_dialog_v1` v1 (D289, modal hint tracked only) and
   `xdg_toplevel_tag_manager_v1` + `xdg_system_bell_v1` v1 (D291, tag
-  metadata stored only, bell accepted no-op) are now advertised, so the
-  current missing list is also minus those nine; the 18/71 counts remain the
-  historical pre-D276..D291 measurement (D290 live `wayland-info` measured 29
-  candidate interfaces at D289 against reference 71; current code advertises
-  31 by construction, not live-measured after D291). Still
+  metadata stored only, bell accepted no-op) and `wp_alpha_modifier_v1` v1
+  (D292, multiplier folded into `Layer.opacity`, applied at next surface
+  commit) are now advertised, so the current missing list is also minus those
+  ten; the 18/71 counts remain the historical pre-D276..D292 measurement (D290
+  live `wayland-info` measured 29 candidate interfaces at D289 against
+  reference 71; current code advertises 32 by construction, not live-measured
+  after D292). Still
   open: comparison/harness image builds and live comparison run, the named
   workflow rows, protocol closure, and differential parity claims (none
   claimed).
@@ -4830,9 +4874,10 @@ claim without evidence. Keep classifications honest and the authority razor-thin
   `wp_presentation` v1, D287 added `wp_content_type_manager_v1` +
   `wp_tearing_control_manager_v1` v1, D289 added `xdg_wm_dialog_v1` v1, D290
   measured 29 live interfaces in the comparison (all seven D283–D289 globals
-  present vs reference 71), and D291 added `xdg_toplevel_tag_manager_v1` +
-  `xdg_system_bell_v1` v1 (31 interfaces by construction; D291 not yet
-  live-measured in the comparison).
+  present vs reference 71), D291 added `xdg_toplevel_tag_manager_v1` +
+  `xdg_system_bell_v1` v1 and D292 added `wp_alpha_modifier_v1` v1 (32
+  interfaces by construction; D291/D292 not yet live-measured in the
+  comparison).
 - [ ] **Fair timing comparison in the same emulator.** Time menu open, workspace
   switch and wallpaper change on Hyprland and Pikes under identical emulated
   hardware, reporting medians and tail observations honestly (emulator/TCG

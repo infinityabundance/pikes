@@ -3,6 +3,12 @@ use smithay::reexports::wayland_server::{Client, Resource};
 
 use crate::core::ConnectionId;
 
+macro_rules! write_field {
+    ($out:expr, $name:literal, $value:expr) => {
+        write_field_value(&mut $out, $name, &$value);
+    };
+}
+
 /// True when a protocol resource is alive and owned by the requesting client.
 #[inline(never)]
 pub(crate) fn resource_alive_for_client<R: Resource>(resource: &R, client: &Client) -> bool {

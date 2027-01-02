@@ -81,7 +81,7 @@ pub(super) fn take_surface_commit_state(
 
 impl SessionState {
     pub(super) fn sent_layers_ordered(&self) -> Vec<LayerMeta> {
-        let mut layers: Vec<LayerMeta> = self.worker_sent_layers.values().copied().collect();
+        let mut layers = self.worker_sent_layers.clone();
         crate::core::sort::sort_by_key(&mut layers, |meta| (meta.stack, meta.surface));
         layers
     }
@@ -93,19 +93,26 @@ impl SessionState {
             .unwrap_or_default()
     }
 
+    fn upsert_sent_layer(&mut self, meta: LayerMeta) {
+        self.worker_sent_layers
+            .retain(|old| old.surface != meta.surface);
+        self.worker_sent_layers.push(meta);
+    }
+
     pub(super) fn note_sent_present(&mut self, meta: LayerMeta) {
-        self.worker_sent_layers.insert(meta.surface, meta);
+        self.upsert_sent_layer(meta);
     }
 
     pub(super) fn note_sent_scene(&mut self, metas: &[LayerMeta]) {
         self.worker_sent_layers.clear();
         for meta in metas {
-            self.worker_sent_layers.insert(meta.surface, *meta);
+            self.upsert_sent_layer(*meta);
         }
     }
 
     pub(super) fn note_sent_remove(&mut self, surface: SurfaceKey) {
-        self.worker_sent_layers.remove(&surface);
+        self.worker_sent_layers
+            .retain(|meta| meta.surface != surface);
     }
 
     pub(super) fn scene_metas_and_damage(

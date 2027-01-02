@@ -127,9 +127,7 @@ fn inspect_shm(
         wl_shm::Format::Xrgb8888 => PixelFormat::Xrgb8888,
         _ => return Err("unsupported format"),
     };
-    if data.width <= 0 || data.height <= 0 {
-        return Err("nonpositive dimension");
-    }
+    reject_if(data.width <= 0 || data.height <= 0, "nonpositive dimension")?;
     let width = data.width as u32;
     let height = data.height as u32;
     if width > class.max_dim() || height > class.max_dim() {

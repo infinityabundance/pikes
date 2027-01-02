@@ -1400,37 +1400,22 @@ impl SessionState {
             if self.pending_maps.len() >= MAX_PENDING_MAPS {
                 self.adapter
                     .note_policy_fallback(adapter_ipc::PolicyFallback::Full);
-            } else {
-                let token = self.next_policy_token.max(1);
-                self.next_policy_token = token.saturating_add(1).max(1);
-                let generation = self.adapter.bindings_generation();
-                let workspace = (self.wm.effective_workspace() + 1) as u32;
-                let (class, title) = {
-                    let (class, title) = self.window_labels(key);
-                    (class.to_string(), title.to_string())
-                };
-                let (monitor_w, monitor_h) = (self.output_width(), self.output_height());
-                if self.adapter.queue_policy_request(
-                    token, generation, workspace, &class, &title, monitor_w, monitor_h,
-                ) {
-                    self.pending_maps.push(PendingMap {
-                        key,
-                        connection,
-                        layer,
-                        callbacks,
-                        feedback: std::mem::take(pending),
-                        token,
-                        generation,
-                        deadline: Instant::now()
-                            + Duration::from_millis(adapter_ipc::POLICY_DEADLINE_MS),
-                        hierarchy: false,
-                    });
-                    self.adapter.note_policy_request();
-                    self.bump_state_generation();
-                    return;
-                }
-                self.adapter
-                    .note_policy_fallback(adapter_ipc::PolicyFallback::QueueFull);
+            } else if let Some((token, generation)) = self.wm_queue_policy_request(key) {
+                self.pending_maps.push(PendingMap {
+                    key,
+                    connection,
+                    layer,
+                    callbacks,
+                    feedback: std::mem::take(pending),
+                    token,
+                    generation,
+                    deadline: Instant::now()
+                        + Duration::from_millis(adapter_ipc::POLICY_DEADLINE_MS),
+                    hierarchy: false,
+                });
+                self.adapter.note_policy_request();
+                self.bump_state_generation();
+                return;
             }
         }
         self.wm_apply_commit_with_policy(key, connection, layer, callbacks, None, pending);
@@ -1470,22 +1455,9 @@ impl SessionState {
                 .note_policy_fallback(adapter_ipc::PolicyFallback::Full);
             return Err(callbacks);
         }
-        let token = self.next_policy_token.max(1);
-        self.next_policy_token = token.saturating_add(1).max(1);
-        let generation = self.adapter.bindings_generation();
-        let workspace = (self.wm.effective_workspace() + 1) as u32;
-        let (class, title) = {
-            let (class, title) = self.window_labels(key);
-            (class.to_string(), title.to_string())
-        };
-        let (monitor_w, monitor_h) = (self.output_width(), self.output_height());
-        if !self.adapter.queue_policy_request(
-            token, generation, workspace, &class, &title, monitor_w, monitor_h,
-        ) {
-            self.adapter
-                .note_policy_fallback(adapter_ipc::PolicyFallback::QueueFull);
+        let Some((token, generation)) = self.wm_queue_policy_request(key) else {
             return Err(callbacks);
-        }
+        };
         self.pending_maps.push(PendingMap {
             key,
             connection,
@@ -1503,6 +1475,26 @@ impl SessionState {
             self.bump_layout_generation();
         }
         Ok(())
+    }
+
+    fn wm_queue_policy_request(&mut self, key: SurfaceKey) -> Option<(u64, u64)> {
+        let token = self.next_policy_token.max(1);
+        self.next_policy_token = token.saturating_add(1).max(1);
+        let generation = self.adapter.bindings_generation();
+        let workspace = (self.wm.effective_workspace() + 1) as u32;
+        let (class, title) = {
+            let (class, title) = self.window_labels(key);
+            (class.to_string(), title.to_string())
+        };
+        let (monitor_w, monitor_h) = (self.output_width(), self.output_height());
+        if self.adapter.queue_policy_request(
+            token, generation, workspace, &class, &title, monitor_w, monitor_h,
+        ) {
+            return Some((token, generation));
+        }
+        self.adapter
+            .note_policy_fallback(adapter_ipc::PolicyFallback::QueueFull);
+        None
     }
 
     fn wm_coalesce_pending_map(

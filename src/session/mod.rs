@@ -12,6 +12,7 @@ mod activation;
 mod adapter_ipc;
 mod admission;
 mod agent_input;
+mod alpha_modifier;
 mod capture;
 mod control;
 mod control_plane;
@@ -754,7 +755,9 @@ struct RegistryInner {
     next_connection: u64,
     pending_disconnect: Vec<ConnectionId>,
     disconnected_total: u64,
-    pids: BTreeMap<ConnectionId, u32>,
+    /// Sorted by strictly increasing `ConnectionId`; equivalent to the former
+    /// `BTreeMap<ConnectionId, u32>` keyed lookup/overwrite.
+    pids: Vec<(ConnectionId, u32)>,
 }
 
 impl ClientRegistry {
@@ -767,20 +770,25 @@ impl ClientRegistry {
         inner.next_connection = inner.next_connection.saturating_add(1);
         let connection = ConnectionId(inner.next_connection);
         if pid != 0 {
-            inner.pids.insert(connection, pid);
+            inner.pids.retain(|(id, _)| *id != connection);
+            inner.pids.push((connection, pid));
         }
         connection
     }
 
     pub(crate) fn pid_for(&self, connection: ConnectionId) -> u32 {
         let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        inner.pids.get(&connection).copied().unwrap_or(0)
+        inner
+            .pids
+            .iter()
+            .find(|(id, _)| *id == connection)
+            .map_or(0, |(_, pid)| *pid)
     }
 
     fn disconnect(&self, connection: ConnectionId) {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         inner.disconnected_total = inner.disconnected_total.saturating_add(1);
-        inner.pids.remove(&connection);
+        inner.pids.retain(|(id, _)| *id != connection);
         if inner.pending_disconnect.len() < 1024 {
             inner.pending_disconnect.push(connection);
         }
@@ -947,8 +955,8 @@ struct WorkerOp {
 #[derive(Debug, Default)]
 struct WorkerSceneShadow {
     pending: VecDeque<WorkerOp>,
-    scene: BTreeMap<SurfaceKey, u64>,
-    capture_offsets: BTreeMap<u64, Vec<u64>>,
+    scene: Vec<(SurfaceKey, u64)>,
+    capture_offsets: Vec<(u64, Vec<u64>)>,
 }
 
 impl WorkerSceneShadow {
@@ -964,28 +972,13 @@ impl WorkerSceneShadow {
         self.pending.push_back(WorkerOp { seq, kind });
     }
 
-    fn push_hello(&mut self, seq: u64, layers: Vec<(SurfaceKey, u64)>) {
-        self.push(seq, WorkerOpKind::Hello(layers));
-    }
-
-    fn push_scene(&mut self, seq: u64, layers: Vec<(SurfaceKey, u64)>) {
-        self.push(seq, WorkerOpKind::Scene(layers));
-    }
-
-    fn push_present(&mut self, seq: u64, surface: SurfaceKey, offset: u64) {
-        self.push(seq, WorkerOpKind::Present { surface, offset });
-    }
-
-    fn push_remove(&mut self, seq: u64, surface: SurfaceKey) {
-        self.push(seq, WorkerOpKind::Remove { surface });
-    }
-
     fn push_capture(&mut self, capture_id: u64, offsets: Vec<u64>) {
-        self.capture_offsets.insert(capture_id, offsets);
+        self.capture_offsets.retain(|(id, _)| *id != capture_id);
+        self.capture_offsets.push((capture_id, offsets));
     }
 
     fn remove_capture(&mut self, capture_id: u64) {
-        self.capture_offsets.remove(&capture_id);
+        self.capture_offsets.retain(|(id, _)| *id != capture_id);
     }
 
     /// Apply all pending ops acknowledged by `seq` (inclusive) in FIFO order.
@@ -1000,14 +993,16 @@ impl WorkerSceneShadow {
                 WorkerOpKind::Hello(layers) | WorkerOpKind::Scene(layers) => {
                     self.scene.clear();
                     for (surface, offset) in layers {
-                        self.scene.insert(surface, offset);
+                        self.scene.retain(|(key, _)| *key != surface);
+                        self.scene.push((surface, offset));
                     }
                 }
                 WorkerOpKind::Present { surface, offset } => {
-                    self.scene.insert(surface, offset);
+                    self.scene.retain(|(key, _)| *key != surface);
+                    self.scene.push((surface, offset));
                 }
                 WorkerOpKind::Remove { surface } => {
-                    self.scene.remove(&surface);
+                    self.scene.retain(|(key, _)| *key != surface);
                 }
             }
         }
@@ -1023,7 +1018,7 @@ impl WorkerSceneShadow {
     /// applied layer map, referenced by any pending unacknowledged send or
     /// pinned by an in-flight capture request.
     fn references_offset(&self, offset: u64) -> bool {
-        self.scene.values().any(|&o| o == offset)
+        self.scene.iter().any(|(_, o)| *o == offset)
             || self.pending.iter().any(|op| match &op.kind {
                 WorkerOpKind::Hello(layers) | WorkerOpKind::Scene(layers) => {
                     layers.iter().any(|(_, o)| *o == offset)
@@ -1033,8 +1028,8 @@ impl WorkerSceneShadow {
             })
             || self
                 .capture_offsets
-                .values()
-                .any(|offsets| offsets.contains(&offset))
+                .iter()
+                .any(|(_, offsets)| offsets.contains(&offset))
     }
 }
 
@@ -1167,10 +1162,10 @@ pub struct SessionState {
     /// Last layer metadata sent (in FIFO processing order) to the current
     /// worker epoch. Used to derive scene damage and old layer rectangles on
     /// the authority side; cleared with the epoch.
-    worker_sent_layers: BTreeMap<SurfaceKey, LayerMeta>,
+    pub(crate) worker_sent_layers: Vec<LayerMeta>,
     pub(crate) surfaces: BTreeMap<SurfaceKey, wl_surface::WlSurface>,
     pub(crate) surface_keys: std::collections::HashMap<ObjectId, SurfaceKey>,
-    pub(crate) generations: BTreeMap<SurfaceKey, u64>,
+    pub(crate) generations: Vec<(SurfaceKey, u64)>,
     pub(crate) xdg_records: std::collections::HashMap<ObjectId, XdgSurfaceRecord>,
     pub(crate) xdg_surface_map: std::collections::HashMap<ObjectId, ObjectId>,
     pub(crate) toplevel_map: std::collections::HashMap<ObjectId, ObjectId>,
@@ -1184,6 +1179,7 @@ pub struct SessionState {
     pub(crate) virtual_pointer: virtual_pointer::VirtualPointerState,
     presentation: presentation::PresentationState,
     pub(crate) surface_hints: surface_hints::SurfaceHintsState,
+    pub(crate) alpha_modifier: alpha_modifier::AlphaModifierState,
     pub(crate) xdg_dialog: xdg_dialog::XdgDialogState,
     pub(crate) toplevel_tags: xdg_toplevel_tag::ToplevelTagState,
     pub(crate) idle: idle::IdleAuthority,
@@ -1445,17 +1441,13 @@ impl SessionState {
     }
 
     fn discard_pending_layer_commit(&mut self, commit: PendingLayerCommit) {
-        if !commit.callbacks.is_empty() {
-            self.complete_callbacks_now(commit.callbacks);
-        }
+        self.complete_callbacks_now(commit.callbacks);
         self.presentation_discard_all(commit.feedback);
         self.release_snapshot(commit.layer.snapshot);
     }
 
     fn discard_pending_map(&mut self, pending: PendingMap) {
-        if !pending.callbacks.is_empty() {
-            self.complete_callbacks_now(pending.callbacks);
-        }
+        self.complete_callbacks_now(pending.callbacks);
         self.presentation_discard_all(pending.feedback);
         self.release_snapshot(pending.layer.snapshot);
     }
@@ -1528,15 +1520,18 @@ impl SessionState {
         format: PixelFormat,
         rect: (i32, i32, u32, u32),
     ) -> Layer {
-        let generation = self
-            .generations
-            .entry(key)
-            .and_modify(|g| *g = g.saturating_add(1))
-            .or_insert(1);
+        let generation = if let Some((_, g)) = self.generations.iter_mut().find(|(k, _)| *k == key)
+        {
+            *g = g.saturating_add(1);
+            *g
+        } else {
+            self.generations.push((key, 1));
+            1
+        };
         Layer {
             surface: key,
             snapshot,
-            generation: *generation,
+            generation,
             width,
             height,
             x: rect.0,
@@ -1549,7 +1544,7 @@ impl SessionState {
             src_y: 0,
             clip: ClipRect::NONE,
             dim: 0,
-            opacity: MAX_WINDOW_OPACITY_MILLI,
+            opacity: self.alpha_layer_opacity(key, MAX_WINDOW_OPACITY_MILLI),
         }
     }
 
@@ -2033,7 +2028,13 @@ impl SessionState {
                 if let Some(entry) = self.snapshots.get_mut(snapshot) {
                     entry.sent_epochs.insert(epoch);
                 }
-                self.worker.shadow.push_present(*seq, *surface, *offset);
+                self.worker.shadow.push(
+                    *seq,
+                    WorkerOpKind::Present {
+                        surface: *surface,
+                        offset: *offset,
+                    },
+                );
             }
             WorkerStateEffect::HelloArena { seq, layers } => {
                 for (snapshot, _, _) in layers {
@@ -2045,7 +2046,7 @@ impl SessionState {
                     .iter()
                     .map(|(_, surface, offset)| (*surface, *offset))
                     .collect();
-                self.worker.shadow.push_hello(*seq, pairs);
+                self.worker.shadow.push(*seq, WorkerOpKind::Hello(pairs));
             }
             WorkerStateEffect::SceneArena { seq, layers } => {
                 for (snapshot, _, _) in layers {
@@ -2057,7 +2058,7 @@ impl SessionState {
                     .iter()
                     .map(|(_, surface, offset)| (*surface, *offset))
                     .collect();
-                self.worker.shadow.push_scene(*seq, pairs);
+                self.worker.shadow.push(*seq, WorkerOpKind::Scene(pairs));
             }
             WorkerStateEffect::Remove {
                 seq,
@@ -2065,7 +2066,9 @@ impl SessionState {
                 arena,
             } => {
                 if *arena {
-                    self.worker.shadow.push_remove(*seq, *surface);
+                    self.worker
+                        .shadow
+                        .push(*seq, WorkerOpKind::Remove { surface: *surface });
                 }
             }
             WorkerStateEffect::CaptureArena {
@@ -2289,7 +2292,11 @@ impl SessionState {
         }
         let stack = self.core.visible_stack_index(layer.surface).unwrap_or(0);
         let meta = layer_meta_of(&layer, stack);
-        let old_meta = self.worker_sent_layers.get(&layer.surface).copied();
+        let old_meta = self
+            .worker_sent_layers
+            .iter()
+            .find(|meta| meta.surface == layer.surface)
+            .copied();
         let surface_damage = self.snapshot_damage_for(&meta);
         let damage = single_layer_damage(
             old_meta.as_ref(),
@@ -2389,14 +2396,11 @@ impl SessionState {
             self.set_last_error("hello snapshot resolution mismatch");
             return false;
         }
+        let sent_metas = metas.clone();
         let message = Message::Hello {
             epoch: epoch.0,
             seq,
             layers: metas,
-        };
-        let sent_metas = match &message {
-            Message::Hello { layers, .. } => layers.clone(),
-            _ => Vec::new(),
         };
         self.send_worker_message_files(message, &snapshot_ids, "hello", |this| {
             this.note_sent_scene(&sent_metas)
@@ -2431,15 +2435,12 @@ impl SessionState {
             self.set_last_error("scene snapshot resolution mismatch");
             return false;
         }
+        let sent_metas = metas.clone();
         let message = Message::Scene {
             epoch,
             seq,
             layers: metas,
             damage,
-        };
-        let sent_metas = match &message {
-            Message::Scene { layers, .. } => layers.clone(),
-            _ => Vec::new(),
         };
         self.send_worker_message_files(message, &snapshot_ids, "scene", |this| {
             this.note_sent_scene(&sent_metas)
@@ -2465,17 +2466,12 @@ impl SessionState {
             });
             bookkeeping.push((layer.snapshot, layer.surface, offset as u64));
         }
+        let sent_metas: Vec<LayerMeta> = metas.iter().map(|layer| layer.meta).collect();
         let message = Message::SceneArena {
             epoch,
             seq,
             layers: metas,
             damage,
-        };
-        let sent_metas = match &message {
-            Message::SceneArena { layers, .. } => {
-                layers.iter().map(|layer| layer.meta).collect::<Vec<_>>()
-            }
-            _ => Vec::new(),
         };
         let effect = WorkerStateEffect::SceneArena {
             seq,
@@ -2511,16 +2507,11 @@ impl SessionState {
             self.set_last_error("hello without worker ipc");
             return false;
         }
+        let sent_metas: Vec<LayerMeta> = metas.iter().map(|layer| layer.meta).collect();
         let message = Message::HelloArena {
             epoch: epoch.0,
             seq,
             layers: metas,
-        };
-        let sent_metas = match &message {
-            Message::HelloArena { layers, .. } => {
-                layers.iter().map(|layer| layer.meta).collect::<Vec<_>>()
-            }
-            _ => Vec::new(),
         };
         let effect = WorkerStateEffect::HelloArena {
             seq,
@@ -3048,7 +3039,7 @@ impl SessionState {
                 self.layer_records.remove(&id);
             }
         }
-        self.generations.remove(&key);
+        self.generations.retain(|(surface, _)| *surface != key);
     }
 
     fn retire_or_kill_current(&mut self, reason: FailureReason) {
@@ -3438,6 +3429,7 @@ impl SessionState {
             retain_other_connections(&mut self.virtual_pointer.pointers, connection);
             retain_other_connections(&mut self.presentation.records, connection);
             self.surface_hints.forget_connection(connection);
+            retain_other_connections(&mut self.alpha_modifier.records, connection);
             retain_other_connections(&mut self.xdg_dialog.records, connection);
             retain_other_connections(&mut self.toplevel_tags.records, connection);
             self.forget_global_shortcuts_connection(connection);
@@ -3467,6 +3459,7 @@ impl SessionState {
         self.forget_shortcuts_inhibit_surface(key);
         self.forget_pointer_constraints_surface(key);
         self.surface_hints.forget_surface(key);
+        self.alpha_modifier.forget_surface(key);
         self.forget_idle_surface(key);
         let child_keys = self.retire_child_keys(key, !self.is_layer_key(key));
         self.remove_surface_key_inner(key);
@@ -4579,9 +4572,7 @@ impl SessionState {
             }
         }
         if let Some(existing) = target.commit.take() {
-            if !existing.callbacks.is_empty() {
-                self.complete_callbacks_now(existing.callbacks);
-            }
+            self.complete_callbacks_now(existing.callbacks);
             self.presentation_discard_all(existing.feedback);
             self.release_snapshot(existing.layer.snapshot);
         }
@@ -4873,6 +4864,7 @@ impl SessionState {
     ) {
         self.apply_pointer_constraint_commit(key);
         self.surface_hints.apply_commit(key);
+        let alpha_changed = self.alpha_modifier.apply_commit(key);
         self.committed_surfaces.insert(key);
         let (buffer, callbacks, damage) = damage::take_surface_commit_state(surface);
         let is_layer = self.layer_records.contains_key(&surface.id());
@@ -4921,7 +4913,16 @@ impl SessionState {
                 .is_some_and(|node| !matches!(node.role, surface::NodeRole::Toplevel));
         if hierarchy_complex {
             let staged = std::mem::take(&mut self.staged_commits);
-            self.apply_hierarchy_commit(surface, key, buffer, callbacks, damage, staged, pending);
+            self.apply_hierarchy_commit(
+                surface,
+                key,
+                buffer,
+                callbacks,
+                damage,
+                staged,
+                pending,
+                alpha_changed,
+            );
             return;
         }
         let has_buffer = matches!(buffer, Some(BufferAssignment::NewBuffer(_)));
@@ -4979,6 +4980,9 @@ impl SessionState {
         }
         let Some(assignment) = buffer else {
             self.refresh_toplevel_input_region(key);
+            if alpha_changed {
+                self.alpha_state_present(key);
+            }
             self.complete_callbacks_now(callbacks);
             return;
         };
@@ -5793,6 +5797,7 @@ pub fn run_session(mut config: SessionConfig) -> Result<(), String> {
     virtual_pointer::create_global(&dh);
     presentation::create_global(&dh);
     surface_hints::create_globals(&dh);
+    alpha_modifier::create_global(&dh);
     xdg_dialog::create_global(&dh);
     xdg_toplevel_tag::create_globals(&dh);
     idle::create_global(&dh);
@@ -5849,10 +5854,10 @@ pub fn run_session(mut config: SessionConfig) -> Result<(), String> {
         in_process_frame_seq: 0,
         in_process_composer: FrameComposer::with_background(config.background),
         in_process_layers: Vec::new(),
-        worker_sent_layers: BTreeMap::new(),
+        worker_sent_layers: Vec::new(),
         surfaces: BTreeMap::new(),
         surface_keys: std::collections::HashMap::new(),
-        generations: BTreeMap::new(),
+        generations: Vec::new(),
         xdg_records: std::collections::HashMap::new(),
         xdg_surface_map: std::collections::HashMap::new(),
         toplevel_map: std::collections::HashMap::new(),
@@ -5866,6 +5871,7 @@ pub fn run_session(mut config: SessionConfig) -> Result<(), String> {
         virtual_pointer: virtual_pointer::VirtualPointerState::default(),
         presentation: presentation::PresentationState::default(),
         surface_hints: surface_hints::SurfaceHintsState::default(),
+        alpha_modifier: alpha_modifier::AlphaModifierState::default(),
         xdg_dialog: xdg_dialog::XdgDialogState::default(),
         toplevel_tags: xdg_toplevel_tag::ToplevelTagState::default(),
         idle: idle::IdleAuthority::default(),
@@ -6267,7 +6273,7 @@ mod tests {
         assert!(arena_slot_reusable(0, &no_readers, 1, &shadow, &no_retired));
 
         // A pending Hello (not acknowledged) still references its offsets.
-        shadow.push_hello(1, vec![(s1, 0), (s2, 100)]);
+        shadow.push(1, WorkerOpKind::Hello(vec![(s1, 0), (s2, 100)]));
         assert!(!arena_slot_reusable(0, &readers, 1, &shadow, &no_retired));
         // Even a never-sent reader set frees immediately regardless of shadow.
         assert!(arena_slot_reusable(0, &no_readers, 1, &shadow, &no_retired));
@@ -6277,7 +6283,13 @@ mod tests {
 
         // Superseding Present sent but not acknowledged: old slot stays blocked,
         // and the new offset is already referenced by the pending send.
-        shadow.push_present(2, s1, 200);
+        shadow.push(
+            2,
+            WorkerOpKind::Present {
+                surface: s1,
+                offset: 200,
+            },
+        );
         assert!(!arena_slot_reusable(0, &readers, 1, &shadow, &no_retired));
         assert!(!arena_slot_reusable(200, &readers, 1, &shadow, &no_retired));
         // Lower/duplicate acknowledgements are idempotent and do not apply the
@@ -6294,7 +6306,7 @@ mod tests {
 
         // A replacement Hello swaps the whole map; old offsets drop only once
         // the Hello is acknowledged.
-        shadow.push_hello(3, vec![(s1, 300)]);
+        shadow.push(3, WorkerOpKind::Hello(vec![(s1, 300)]));
         assert!(!arena_slot_reusable(300, &readers, 1, &shadow, &no_retired));
         assert!(!arena_slot_reusable(200, &readers, 1, &shadow, &no_retired));
         shadow.apply_ack(3);
@@ -6302,9 +6314,15 @@ mod tests {
         assert!(arena_slot_reusable(200, &readers, 1, &shadow, &no_retired));
 
         // Removal acknowledgement drops the surface's offset.
-        shadow.push_present(4, s2, 400);
+        shadow.push(
+            4,
+            WorkerOpKind::Present {
+                surface: s2,
+                offset: 400,
+            },
+        );
         shadow.apply_ack(4);
-        shadow.push_remove(5, s2);
+        shadow.push(5, WorkerOpKind::Remove { surface: s2 });
         assert!(!arena_slot_reusable(400, &readers, 1, &shadow, &no_retired));
         shadow.apply_ack(5);
         assert!(arena_slot_reusable(400, &readers, 1, &shadow, &no_retired));
@@ -6404,6 +6422,7 @@ mod tests {
         virtual_pointer::create_global(&dh);
         presentation::create_global(&dh);
         surface_hints::create_globals(&dh);
+        alpha_modifier::create_global(&dh);
         xdg_dialog::create_global(&dh);
         xdg_toplevel_tag::create_globals(&dh);
         let output_manager_state = OutputManagerState::new_with_xdg_output::<SessionState>(&dh);
@@ -6445,10 +6464,10 @@ mod tests {
             in_process_frame_seq: 0,
             in_process_composer: FrameComposer::with_background(config.background),
             in_process_layers: Vec::new(),
-            worker_sent_layers: BTreeMap::new(),
+            worker_sent_layers: Vec::new(),
             surfaces: BTreeMap::new(),
             surface_keys: std::collections::HashMap::new(),
-            generations: BTreeMap::new(),
+            generations: Vec::new(),
             xdg_records: std::collections::HashMap::new(),
             xdg_surface_map: std::collections::HashMap::new(),
             toplevel_map: std::collections::HashMap::new(),
@@ -6462,6 +6481,7 @@ mod tests {
             virtual_pointer: virtual_pointer::VirtualPointerState::default(),
             presentation: presentation::PresentationState::default(),
             surface_hints: surface_hints::SurfaceHintsState::default(),
+            alpha_modifier: alpha_modifier::AlphaModifierState::default(),
             xdg_dialog: xdg_dialog::XdgDialogState::default(),
             toplevel_tags: xdg_toplevel_tag::ToplevelTagState::default(),
             idle: idle::IdleAuthority::default(),

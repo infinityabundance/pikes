@@ -1698,10 +1698,13 @@ impl SessionState {
         expected_layout_generation: u64,
         expected_session_id: &str,
     ) -> String {
+        let reject = |state: &mut Self, code: ControlErrorCode| {
+            state.control_reject_apply(action, code, expected_layout_generation)
+        };
         if let Some(code) =
             self.control_mutation_precheck(expected_layout_generation, expected_session_id)
         {
-            return self.control_reject_apply(action, code, expected_layout_generation);
+            return reject(self, code);
         }
         let output = self.wm_output_rect();
         let area = self.usable_area_for(&self.layer_stack);
@@ -1713,9 +1716,7 @@ impl SessionState {
             area,
         ) {
             Ok(simulation) => simulation,
-            Err(code) => {
-                return self.control_reject_apply(action, code, expected_layout_generation)
-            }
+            Err(code) => return reject(self, code),
         };
         let is_close = simulation.close_target.is_some();
         if !is_close
@@ -1723,21 +1724,13 @@ impl SessionState {
             && self.core.phase == WorkerPhase::Running
             && self.core.in_flight_len() >= MAX_IN_FLIGHT
         {
-            return self.control_reject_apply(
-                action,
-                ControlErrorCode::Deferred,
-                expected_layout_generation,
-            );
+            return reject(self, ControlErrorCode::Deferred);
         }
         let before_wm = simulation.before.clone();
         let before_scene_generation = self.core.scene_generation;
         if let Some(target_window) = simulation.close_target {
             if !self.wm_send_close(target_window) {
-                return self.control_reject_apply(
-                    action,
-                    ControlErrorCode::StateRejected,
-                    expected_layout_generation,
-                );
+                return reject(self, ControlErrorCode::StateRejected);
             }
             self.bump_state_generation();
         } else {
@@ -1750,7 +1743,7 @@ impl SessionState {
                 commit: None,
             };
             if let Err(code) = self.control_apply_target(target, "control apply") {
-                return self.control_reject_apply(action, code, expected_layout_generation);
+                return reject(self, code);
             }
         }
         let committed_generation = self.state_generation;
@@ -1846,10 +1839,13 @@ impl SessionState {
         expected_layout_generation: u64,
         expected_session_id: &str,
     ) -> String {
+        let reject = |state: &mut Self, code: ControlErrorCode| {
+            state.control_reject_rollback(target_txn, code, expected_layout_generation)
+        };
         if let Some(code) =
             self.control_mutation_precheck(expected_layout_generation, expected_session_id)
         {
-            return self.control_reject_rollback(target_txn, code, expected_layout_generation);
+            return reject(self, code);
         }
         let Some(record) = self
             .control_transactions
@@ -1857,52 +1853,28 @@ impl SessionState {
             .find(|record| record.id == target_txn)
             .cloned()
         else {
-            return self.control_reject_rollback(
-                target_txn,
-                ControlErrorCode::TransactionNotFound,
-                expected_layout_generation,
-            );
+            return reject(self, ControlErrorCode::TransactionNotFound);
         };
         if record.status == ControlTransactionStatus::RolledBack || record.rolled_back_by.is_some()
         {
-            return self.control_reject_rollback(
-                target_txn,
-                ControlErrorCode::AlreadyRolledBack,
-                expected_layout_generation,
-            );
+            return reject(self, ControlErrorCode::AlreadyRolledBack);
         }
         if !record.reversible || record.action == ControlActionCode::Rollback {
-            return self.control_reject_rollback(
-                target_txn,
-                ControlErrorCode::IrreversibleTransaction,
-                expected_layout_generation,
-            );
+            return reject(self, ControlErrorCode::IrreversibleTransaction);
         }
         if record.window_id != 0 {
             let Some(window) = record.target_window else {
-                return self.control_reject_rollback(
-                    target_txn,
-                    ControlErrorCode::IrreversibleTransaction,
-                    expected_layout_generation,
-                );
+                return reject(self, ControlErrorCode::IrreversibleTransaction);
             };
             if self.resolve_window_id(record.window_id) != Some(window) || !self.wm.contains(window)
             {
-                return self.control_reject_rollback(
-                    target_txn,
-                    ControlErrorCode::WindowGone,
-                    expected_layout_generation,
-                );
+                return reject(self, ControlErrorCode::WindowGone);
             }
         }
         if !wm_layout_equal(&self.wm, &record.after_wm)
             || crate::core::layer::layout_intent_changed(&self.layer_stack, &record.after_layers)
         {
-            return self.control_reject_rollback(
-                target_txn,
-                ControlErrorCode::TransactionSuperseded,
-                expected_layout_generation,
-            );
+            return reject(self, ControlErrorCode::TransactionSuperseded);
         }
         let mut candidate = record.before_wm.clone();
         candidate.copy_consumed_from(&self.wm);
@@ -1910,11 +1882,7 @@ impl SessionState {
             && self.core.phase == WorkerPhase::Running
             && self.core.in_flight_len() >= MAX_IN_FLIGHT
         {
-            return self.control_reject_rollback(
-                target_txn,
-                ControlErrorCode::Deferred,
-                expected_layout_generation,
-            );
+            return reject(self, ControlErrorCode::Deferred);
         }
         let before_wm = self.wm.clone();
         let before_scene_generation = self.core.scene_generation;
@@ -1925,7 +1893,7 @@ impl SessionState {
             commit: None,
         };
         if let Err(code) = self.control_apply_target(target, "control rollback") {
-            return self.control_reject_rollback(target_txn, code, expected_layout_generation);
+            return reject(self, code);
         }
         let committed_generation = self.state_generation;
         let committed_layout_generation = self.layout_generation;

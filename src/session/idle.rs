@@ -184,9 +184,7 @@ impl SessionState {
         {
             self.idle.inhibitors.remove(index);
             let (_, events) = self.idle.state.remove_inhibitor(now_ms, id);
-            if !events.is_empty() {
-                self.dispatch_idle_events(events);
-            }
+            self.dispatch_idle_events(events);
         }
     }
 
@@ -292,9 +290,7 @@ impl SessionState {
                     let (_, cleanup) = self.idle.state.remove_inhibitor(now_ms, id);
                     let mut all = events;
                     all.extend(cleanup);
-                    if !all.is_empty() {
-                        self.dispatch_idle_events(all);
-                    }
+                    self.dispatch_idle_events(all);
                     return;
                 }
                 self.idle.inhibitors.push(IdleInhibitorRecord {
@@ -302,9 +298,7 @@ impl SessionState {
                     connection,
                     surface: surface_key,
                 });
-                if !events.is_empty() {
-                    self.dispatch_idle_events(events);
-                }
+                self.dispatch_idle_events(events);
             }
             Err(_) => {
                 let _ = data_init.init(inhibitor, IdleInhibitorData { connection, id: 0 });
@@ -317,9 +311,7 @@ impl SessionState {
     pub(super) fn note_idle_activity(&mut self) {
         let now_ms = self.monotonic_ms();
         let events = self.idle.state.note_activity(now_ms);
-        if !events.is_empty() {
-            self.dispatch_idle_events(events);
-        }
+        self.dispatch_idle_events(events);
     }
 
     /// Emit due `idled` events and reconcile inhibitor visibility once per
@@ -361,9 +353,7 @@ impl SessionState {
                 }
             }
             let (_, events) = self.idle.state.set_window_inhibitors(now_ms, &honored);
-            if !events.is_empty() {
-                self.dispatch_idle_events(events);
-            }
+            self.dispatch_idle_events(events);
         }
         if !self.idle.inhibitors.is_empty() {
             let mut surfaces: Vec<SurfaceKey> = Vec::new();
@@ -384,17 +374,13 @@ impl SessionState {
                     .set_surface_honored(now_ms, surface, honored);
                 events.append(&mut transition);
             }
-            if !events.is_empty() {
-                self.dispatch_idle_events(events);
-            }
+            self.dispatch_idle_events(events);
         }
         if self.idle.notifications.is_empty() {
             return;
         }
         let events = self.idle.state.sync(now_ms);
-        if !events.is_empty() {
-            self.dispatch_idle_events(events);
-        }
+        self.dispatch_idle_events(events);
     }
 
     /// Earliest active idle deadline for the existing poll timeout budget.
@@ -431,9 +417,7 @@ impl SessionState {
             .idle
             .state
             .remove_inhibitors_for_surface(now_ms, surface);
-        if !events.is_empty() {
-            self.dispatch_idle_events(events);
-        }
+        self.dispatch_idle_events(events);
     }
 
     pub(super) fn forget_idle_connection(&mut self, connection: ConnectionId) {
@@ -454,9 +438,7 @@ impl SessionState {
             .idle
             .state
             .remove_connection_inhibitors(now_ms, connection);
-        if !events.is_empty() {
-            self.dispatch_idle_events(events);
-        }
+        self.dispatch_idle_events(events);
     }
 }
 

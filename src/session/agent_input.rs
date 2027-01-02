@@ -240,19 +240,7 @@ impl SessionState {
         let reject = |state: &mut Self, code: ControlErrorCode| {
             state.input_reject(code, action, window_id, expected_layout_generation)
         };
-        let reject_restore = |state: &mut Self,
-                              previous: (i32, i32),
-                              connection: ConnectionId,
-                              code: ControlErrorCode| {
-            state.input_reject_restore_pointer(
-                previous,
-                connection,
-                code,
-                action,
-                window_id,
-                expected_layout_generation,
-            )
-        };
+
         if !peer.is_some_and(|peer| peer.input) {
             return reject(self, ControlErrorCode::Unauthorized);
         }
@@ -267,6 +255,16 @@ impl SessionState {
         }
         let Some(root) = self.resolve_window_id(window_id) else {
             return reject(self, ControlErrorCode::UnknownWindow);
+        };
+        let reject_restore = |state: &mut Self, previous: (i32, i32), code: ControlErrorCode| {
+            state.input_reject_restore_pointer(
+                previous,
+                root.connection,
+                code,
+                action,
+                window_id,
+                expected_layout_generation,
+            )
         };
         if !self.hierarchy.is_toplevel(root) {
             return reject(self, ControlErrorCode::InvalidTarget);
@@ -389,12 +387,7 @@ impl SessionState {
                 let move_count = match self.agent_pointer_move(dx, dy, root.connection) {
                     Ok(count) => count,
                     Err(_) => {
-                        return reject_restore(
-                            self,
-                            previous,
-                            root.connection,
-                            ControlErrorCode::StateRejected,
-                        )
+                        return reject_restore(self, previous, ControlErrorCode::StateRejected)
                     }
                 };
                 let focus_ok = self.input.pointer_focus().is_some_and(|focus| {
@@ -402,12 +395,7 @@ impl SessionState {
                         && self.hierarchy.root_of(focus) == Some(root)
                 });
                 if !focus_ok {
-                    return reject_restore(
-                        self,
-                        previous,
-                        root.connection,
-                        ControlErrorCode::NoTarget,
-                    );
+                    return reject_restore(self, previous, ControlErrorCode::NoTarget);
                 }
                 match action {
                     InputAction::PointerMove { .. } => {
@@ -429,9 +417,8 @@ impl SessionState {
                                     return reject_restore(
                                         self,
                                         previous,
-                                        root.connection,
                                         ControlErrorCode::StateRejected,
-                                    );
+                                    )
                                 }
                             };
                         match result {
@@ -471,12 +458,7 @@ impl SessionState {
                                     generations,
                                 )
                             }
-                            _ => reject_restore(
-                                self,
-                                previous,
-                                root.connection,
-                                ControlErrorCode::StateRejected,
-                            ),
+                            _ => reject_restore(self, previous, ControlErrorCode::StateRejected),
                         }
                     }
                     InputAction::PointerAxis { axis, value, .. } => {
@@ -492,18 +474,12 @@ impl SessionState {
                                     return reject_restore(
                                         self,
                                         previous,
-                                        root.connection,
                                         ControlErrorCode::StateRejected,
-                                    );
+                                    )
                                 }
                             };
                         if !matches!(result, InputResult::Applied | InputResult::NoFocus) {
-                            return reject_restore(
-                                self,
-                                previous,
-                                root.connection,
-                                ControlErrorCode::StateRejected,
-                            );
+                            return reject_restore(self, previous, ControlErrorCode::StateRejected);
                         }
                         let total = move_count.saturating_add(axis_count);
                         let status = Self::input_status(total, false);

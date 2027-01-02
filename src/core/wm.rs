@@ -2328,7 +2328,7 @@ impl Wm {
         let qconsole = self.is_qconsole_special(workspace);
         let work = self.workspace_work_area(workspace, area);
         let gaps_in = if qconsole { 0 } else { config.gaps_in };
-        let mut tiled_rects: BTreeMap<SurfaceKey, TileRect> = BTreeMap::new();
+        let mut tiled_rects: Vec<(SurfaceKey, TileRect)> = Vec::new();
         if !work.is_empty() {
             let ws = self.workspaces.get(workspace);
             match ws.map(|ws| ws.layout) {
@@ -2342,7 +2342,8 @@ impl Wm {
                         for (key, node) in boxes {
                             let visual = tiled_gaps_box(node, work, gaps_in);
                             let bw = self.window_border_size(key);
-                            tiled_rects.insert(key, inset_rect(visual, bw, bw, bw, bw));
+                            tiled_rects.retain(|(surface, _)| *surface != key);
+                            tiled_rects.push((key, inset_rect(visual, bw, bw, bw, bw)));
                         }
                     }
                 }
@@ -2366,7 +2367,11 @@ impl Wm {
                 floating_index += 1;
                 rect
             } else {
-                tiled_rects.get(key).copied().unwrap_or_default()
+                tiled_rects
+                    .iter()
+                    .rev()
+                    .find(|(surface, _)| *surface == *key)
+                    .map_or(TileRect::default(), |(_, rect)| *rect)
             };
             out.push((*key, rect));
         }
@@ -2378,7 +2383,7 @@ impl Wm {
         ws: &Workspace,
         work: TileRect,
         gaps_in: u32,
-        out: &mut BTreeMap<SurfaceKey, TileRect>,
+        out: &mut Vec<(SurfaceKey, TileRect)>,
     ) {
         if ws.scroll_columns.is_empty() || work.is_empty() {
             return;
@@ -2412,7 +2417,8 @@ impl Wm {
                     .max(0.0),
                 );
                 let bw = self.window_border_size(target.key);
-                out.insert(target.key, inset_rect(visual, bw, bw, bw, bw));
+                out.retain(|(surface, _)| *surface != target.key);
+                out.push((target.key, inset_rect(visual, bw, bw, bw, bw)));
             }
             start += width;
         }

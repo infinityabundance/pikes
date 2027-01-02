@@ -138,6 +138,12 @@ impl SessionState {
         Ok(())
     }
 
+    fn wm_control(&mut self, command: WmCommand) -> Result<(), ControlDispatch> {
+        self.wm_control_ready()?;
+        self.wm_handle_command(command);
+        Ok(())
+    }
+
     fn resolved_wm_window(&self, id: u64) -> Option<SurfaceKey> {
         self.resolve_window_id(id)
             .filter(|key| self.wm.contains(*key))
@@ -318,18 +324,12 @@ impl SessionState {
                 response
             }
             Some("diagnose") => {
-                if parts.next().is_some() {
-                    "err usage: diagnose\n".to_string()
-                } else {
-                    format!("ok\n{}end\n", self.diagnose_text())
-                }
+                reject_if(parts.next().is_some(), "err usage: diagnose\n")?;
+                format!("ok\n{}end\n", self.diagnose_text())
             }
             Some("omarchy-state") => {
-                if parts.next().is_some() {
-                    "err usage: omarchy-state\n".to_string()
-                } else {
-                    format!("ok\n{}end\n", self.omarchy_state_text())
-                }
+                reject_if(parts.next().is_some(), "err usage: omarchy-state\n")?;
+                format!("ok\n{}end\n", self.omarchy_state_text())
             }
             Some("omarchy-watch") => {
                 let [known, timeout] = required_args::<2>(
@@ -377,43 +377,35 @@ impl SessionState {
                 }
             }
             Some("omarchy-configerrors") => {
-                if parts.next().is_some() {
-                    "err usage: omarchy-configerrors\n".to_string()
-                } else {
-                    format!(
-                        "ok\nconfig_error={}\nend\n",
-                        self.adapter.config_error().unwrap_or("-")
-                    )
-                }
+                reject_if(parts.next().is_some(), "err usage: omarchy-configerrors\n")?;
+                format!(
+                    "ok\nconfig_error={}\nend\n",
+                    self.adapter.config_error().unwrap_or("-")
+                )
             }
             Some("omarchy-binds") => {
-                if parts.next().is_some() {
-                    "err usage: omarchy-binds\n".to_string()
-                } else {
-                    self.omarchy_binds_text()
-                }
+                reject_if(parts.next().is_some(), "err usage: omarchy-binds\n")?;
+                self.omarchy_binds_text()
             }
             Some("omarchy-workspace") => {
                 let [value] = required_args::<1>(&mut parts, "err usage: omarchy-workspace N\n")?;
                 let workspace = parse_workspace(value)?;
-                self.wm_control_ready()?;
-                self.wm_handle_command(WmCommand::SwitchWorkspace(workspace - 1));
+                self.wm_control(WmCommand::SwitchWorkspace(workspace - 1))?;
                 format!("ok wm-workspace {workspace}\n")
             }
             Some("omarchy-workspace-relative") => {
                 let [value] =
                     required_args::<1>(&mut parts, "err usage: omarchy-workspace-relative +|-N\n")?;
                 let delta = parse_workspace_relative(value)?;
-                self.wm_control_ready()?;
-                self.wm_handle_command(WmCommand::SwitchWorkspaceRelative(delta));
+                self.wm_control(WmCommand::SwitchWorkspaceRelative(delta))?;
                 format!("ok wm-workspace-relative {delta:+}\n")
             }
             Some("omarchy-workspace-previous") => {
-                if parts.next().is_some() {
-                    return Err("err usage: omarchy-workspace-previous\n".into());
-                }
-                self.wm_control_ready()?;
-                self.wm_handle_command(WmCommand::SwitchWorkspacePrevious);
+                reject_if(
+                    parts.next().is_some(),
+                    "err usage: omarchy-workspace-previous\n",
+                )?;
+                self.wm_control(WmCommand::SwitchWorkspacePrevious)?;
                 "ok wm-workspace-previous\n".to_string()
             }
             Some("omarchy-focus") => {
@@ -424,8 +416,7 @@ impl SessionState {
                     "prev" => WmCommand::FocusPrev,
                     _ => return Err("err invalid focus direction\n".into()),
                 };
-                self.wm_control_ready()?;
-                self.wm_handle_command(command);
+                self.wm_control(command)?;
                 format!("ok wm-focus {direction}\n")
             }
             Some("omarchy-group") => {
@@ -447,8 +438,7 @@ impl SessionState {
                     },
                     _ => return Err("err invalid group\n".into()),
                 };
-                self.wm_control_ready()?;
-                self.wm_handle_command(command);
+                self.wm_control(command)?;
                 "ok wm-group\n".to_string()
             }
             Some("omarchy-focus-window") => {
@@ -467,16 +457,12 @@ impl SessionState {
                 let Some(direction) = Direction::from_label(label) else {
                     return Err("err invalid focus direction\n".into());
                 };
-                self.wm_control_ready()?;
-                self.wm_handle_command(WmCommand::FocusDirection(direction));
+                self.wm_control(WmCommand::FocusDirection(direction))?;
                 format!("ok wm-focus-direction {}\n", direction.label())
             }
             Some("omarchy-toggle-split") => {
-                if parts.next().is_some() {
-                    return Err("err usage: omarchy-toggle-split\n".into());
-                }
-                self.wm_control_ready()?;
-                self.wm_handle_command(WmCommand::ToggleSplit);
+                reject_if(parts.next().is_some(), "err usage: omarchy-toggle-split\n")?;
+                self.wm_control(WmCommand::ToggleSplit)?;
                 "ok wm-toggle-split\n".to_string()
             }
             Some("omarchy-swap-direction") => {
@@ -487,11 +473,10 @@ impl SessionState {
                 let Some(direction) = Direction::from_label(label) else {
                     return Err("err invalid swap direction\n".into());
                 };
-                self.wm_control_ready()?;
-                self.wm_handle_command(WmCommand::SwapDirection {
+                self.wm_control(WmCommand::SwapDirection {
                     window: None,
                     direction,
-                });
+                })?;
                 format!("ok wm-swap-direction {}\n", direction.label())
             }
             Some("omarchy-workspace-layout") => {
@@ -503,11 +488,10 @@ impl SessionState {
                 let Some(layout) = WorkspaceLayout::from_label(layout) else {
                     return Err("err invalid layout\n".into());
                 };
-                self.wm_control_ready()?;
-                self.wm_handle_command(WmCommand::SetWorkspaceLayout {
+                self.wm_control(WmCommand::SetWorkspaceLayout {
                     workspace: workspace - 1,
                     layout,
-                });
+                })?;
                 format!("ok wm-workspace-layout {workspace} {}\n", layout.label())
             }
             Some("omarchy-default-layout") => {
@@ -518,8 +502,7 @@ impl SessionState {
                 let Some(layout) = WorkspaceLayout::from_label(layout) else {
                     return Err("err invalid layout\n".into());
                 };
-                self.wm_control_ready()?;
-                self.wm_handle_command(WmCommand::SetDefaultLayout(layout));
+                self.wm_control(WmCommand::SetDefaultLayout(layout))?;
                 format!("ok wm-default-layout {}\n", layout.label())
             }
             Some("omarchy-move-window") => {
@@ -974,18 +957,15 @@ impl SessionState {
                 format!("ok wm-resize-window {id} {dx} {dy}\n")
             }
             Some("journal") => {
-                if parts.next().is_some() {
-                    "err usage: journal\n".to_string()
-                } else {
-                    self.journal_text()
-                }
+                reject_if(parts.next().is_some(), "err usage: journal\n")?;
+                self.journal_text()
             }
             Some("lock-takeover-challenge") => {
-                if parts.next().is_some() {
-                    "err usage: lock-takeover-challenge\n".to_string()
-                } else {
-                    self.issue_takeover_challenge(peer)
-                }
+                reject_if(
+                    parts.next().is_some(),
+                    "err usage: lock-takeover-challenge\n",
+                )?;
+                self.issue_takeover_challenge(peer)
             }
             Some("lock-takeover-authorize") => {
                 let nonce = parts.next().and_then(|v| v.parse::<u64>().ok());
@@ -995,9 +975,8 @@ impl SessionState {
                 self.authorize_takeover(peer, nonce)
             }
             Some("restart-presenter") => {
-                if parts.next().is_some() {
-                    "err usage: restart-presenter\n".to_string()
-                } else if self.core.phase != WorkerPhase::Degraded
+                reject_if(parts.next().is_some(), "err usage: restart-presenter\n")?;
+                if self.core.phase != WorkerPhase::Degraded
                     || self.core.last_failure != Some(FailureReason::PresenterClosed)
                 {
                     "err presenter not closed\n".to_string()

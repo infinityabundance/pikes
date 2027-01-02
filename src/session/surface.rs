@@ -58,6 +58,21 @@ pub(crate) struct SurfaceNode {
     pub order: u64,
 }
 
+impl SurfaceNode {
+    fn new(role: NodeRole, parent: Option<SurfaceKey>, order: u64, mapped: bool) -> Self {
+        Self {
+            role,
+            parent,
+            sub_children: Vec::new(),
+            sub_parent_pos: 0,
+            geometry: None,
+            mapped,
+            buffer_size: None,
+            order,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub(crate) struct SurfaceHierarchy {
     pub nodes: BTreeMap<SurfaceKey, SurfaceNode>,
@@ -169,30 +184,16 @@ impl SurfaceHierarchy {
     }
 
     pub fn ensure_toplevel(&mut self, key: SurfaceKey, order: u64) {
-        self.nodes.entry(key).or_insert(SurfaceNode {
-            role: NodeRole::Toplevel,
-            parent: None,
-            sub_children: Vec::new(),
-            sub_parent_pos: 0,
-            geometry: None,
-            mapped: false,
-            buffer_size: None,
-            order,
-        });
+        self.nodes
+            .entry(key)
+            .or_insert(SurfaceNode::new(NodeRole::Toplevel, None, order, false));
         self.adopt_pending(key);
     }
 
     pub fn ensure_layer(&mut self, key: SurfaceKey, order: u64, mapped: bool) {
-        self.nodes.entry(key).or_insert(SurfaceNode {
-            role: NodeRole::Layer,
-            parent: None,
-            sub_children: Vec::new(),
-            sub_parent_pos: 0,
-            geometry: None,
-            mapped,
-            buffer_size: None,
-            order,
-        });
+        self.nodes
+            .entry(key)
+            .or_insert(SurfaceNode::new(NodeRole::Layer, None, order, mapped));
         self.adopt_pending(key);
     }
 
@@ -224,16 +225,7 @@ impl SurfaceHierarchy {
             parent_node.sub_children.push(child);
             self.nodes.insert(
                 child,
-                SurfaceNode {
-                    role: NodeRole::Subsurface,
-                    parent: Some(parent),
-                    sub_children: Vec::new(),
-                    sub_parent_pos: 0,
-                    geometry: None,
-                    mapped: false,
-                    buffer_size: None,
-                    order,
-                },
+                SurfaceNode::new(NodeRole::Subsurface, Some(parent), order, false),
             );
             self.adopt_pending(child);
         }
@@ -296,16 +288,7 @@ impl SurfaceHierarchy {
             }
             self.nodes.insert(
                 child,
-                SurfaceNode {
-                    role: NodeRole::Subsurface,
-                    parent: Some(parent),
-                    sub_children: Vec::new(),
-                    sub_parent_pos: 0,
-                    geometry: None,
-                    mapped: false,
-                    buffer_size: None,
-                    order,
-                },
+                SurfaceNode::new(NodeRole::Subsurface, Some(parent), order, false),
             );
             if let Some(parent_node) = self.nodes.get_mut(&parent) {
                 parent_node.sub_children.push(child);
@@ -316,8 +299,8 @@ impl SurfaceHierarchy {
     }
 
     fn popup_node(positioner: Positioner, parent: Option<SurfaceKey>, order: u64) -> SurfaceNode {
-        SurfaceNode {
-            role: NodeRole::Popup(PopupState {
+        SurfaceNode::new(
+            NodeRole::Popup(PopupState {
                 positioner,
                 configured: None,
                 applied: None,
@@ -327,13 +310,9 @@ impl SurfaceHierarchy {
                 dismissed: false,
             }),
             parent,
-            sub_children: Vec::new(),
-            sub_parent_pos: 0,
-            geometry: None,
-            mapped: false,
-            buffer_size: None,
             order,
-        }
+            false,
+        )
     }
 
     pub fn ensure_popup(
@@ -927,6 +906,34 @@ impl SessionState {
         }
     }
 
+    fn committed_base_layer(&self, key: SurfaceKey, commits: &[Layer]) -> Option<Layer> {
+        commits
+            .iter()
+            .rev()
+            .find(|layer| layer.surface == key)
+            .copied()
+            .or_else(|| self.core.scene.get(&key).copied())
+    }
+
+    fn dismiss_popup_state(&mut self, key: SurfaceKey) {
+        if let Some(popup) = self.popup_state_mut(key) {
+            popup.grabbing = false;
+            popup.grab_serial = None;
+            popup.dismissed = true;
+        }
+    }
+
+    fn sort_popup_descendants(&self, keys: &mut [SurfaceKey]) {
+        sort::sort_by(keys, |left, right| {
+            self.hierarchy
+                .nodes
+                .get(right)
+                .map(|n| n.order)
+                .unwrap_or(0)
+                > self.hierarchy.nodes.get(left).map(|n| n.order).unwrap_or(0)
+        });
+    }
+
     fn placed_node(
         &self,
         hierarchy: &SurfaceHierarchy,
@@ -960,12 +967,7 @@ impl SessionState {
         if !node.mapped && !matches!(node.role, NodeRole::Toplevel) {
             return None;
         }
-        let base = commits
-            .iter()
-            .rev()
-            .find(|layer| layer.surface == key)
-            .copied()
-            .or_else(|| self.core.scene.get(&key).copied())?;
+        let base = self.committed_base_layer(key, commits)?;
         match &node.role {
             NodeRole::Layer => None,
             NodeRole::Toplevel => {
@@ -1090,12 +1092,7 @@ impl SessionState {
         layers: &LayerRegistry,
         commits: &[Layer],
     ) -> Option<Layer> {
-        let base = commits
-            .iter()
-            .rev()
-            .find(|layer| layer.surface == key)
-            .copied()
-            .or_else(|| self.core.scene.get(&key).copied())?;
+        let base = self.committed_base_layer(key, commits)?;
         let placed = self.placed_node(hierarchy, key, wm, layers, commits)?;
         let mut layer = base;
         layer.x = placed.x;
@@ -1108,7 +1105,7 @@ impl SessionState {
         layer.clip = placed.clip;
         let root = hierarchy.root_of(key).unwrap_or(key);
         layer.dim = wm.window_dim(root);
-        layer.opacity = self.wm_layer_opacity(wm, root);
+        layer.opacity = self.alpha_layer_opacity(key, self.wm_layer_opacity(wm, root));
         Some(layer)
     }
 
@@ -1343,16 +1340,12 @@ impl SessionState {
         let mut out = Vec::new();
         let special_dim = wm.special_dim();
         let push_layer_surface = |key: SurfaceKey, dim: u8, out: &mut Vec<Layer>| {
-            let base = match commits.iter().rev().find(|layer| layer.surface == key) {
-                Some(layer) => *layer,
-                None => match self.core.scene.get(&key) {
-                    Some(layer) => *layer,
-                    None => return,
-                },
+            let Some(base) = self.committed_base_layer(key, commits) else {
+                return;
             };
             if let Some(mut layer) = self.layer_layer_for_in(layers, key, base) {
                 layer.dim = dim;
-                layer.opacity = MAX_WINDOW_OPACITY_MILLI;
+                layer.opacity = self.alpha_layer_opacity(key, MAX_WINDOW_OPACITY_MILLI);
                 out.push(layer);
                 self.push_popup_tree(hierarchy, key, wm, layers, commits, out);
             }
@@ -1377,23 +1370,19 @@ impl SessionState {
             }
             // Legacy/unknown regular key (no hierarchy node): previous
             // WM/unmanaged placement behavior.
-            let base = match commits.iter().rev().find(|layer| layer.surface == key) {
-                Some(layer) => *layer,
-                None => match self.core.scene.get(&key) {
-                    Some(layer) => *layer,
-                    None => return,
-                },
+            let Some(base) = self.committed_base_layer(key, commits) else {
+                return;
             };
             if self.config.wm_enabled {
                 if let Some(mut layer) = self.wm_layer_for_in(wm, layers, key, base) {
                     layer.dim = wm.window_dim(key);
-                    layer.opacity = self.wm_layer_opacity(wm, key);
+                    layer.opacity = self.alpha_layer_opacity(key, self.wm_layer_opacity(wm, key));
                     out.push(layer);
                 }
             } else {
                 let mut layer = base;
                 layer.dim = 0;
-                layer.opacity = MAX_WINDOW_OPACITY_MILLI;
+                layer.opacity = self.alpha_layer_opacity(key, MAX_WINDOW_OPACITY_MILLI);
                 out.push(layer);
             }
         };
@@ -1637,21 +1626,10 @@ impl SessionState {
             .into_iter()
             .filter(|desc| *desc != key)
             .collect::<Vec<_>>();
-        sort::sort_by(&mut keys, |left, right| {
-            self.hierarchy
-                .nodes
-                .get(right)
-                .map(|n| n.order)
-                .unwrap_or(0)
-                > self.hierarchy.nodes.get(left).map(|n| n.order).unwrap_or(0)
-        });
+        self.sort_popup_descendants(&mut keys);
         keys.push(key);
         for current in &keys {
-            if let Some(popup) = self.popup_state_mut(*current) {
-                popup.grabbing = false;
-                popup.grab_serial = None;
-                popup.dismissed = true;
-            }
+            self.dismiss_popup_state(*current);
             self.send_popup_done(*current);
         }
         self.remove_popup_nodes(&keys);
@@ -1676,11 +1654,7 @@ impl SessionState {
         sort::sort_surface_order_desc(&mut popups);
         let keys: Vec<SurfaceKey> = popups.into_iter().map(|(key, _)| key).collect();
         for key in &keys {
-            if let Some(popup) = self.popup_state_mut(*key) {
-                popup.grabbing = false;
-                popup.grab_serial = None;
-                popup.dismissed = true;
-            }
+            self.dismiss_popup_state(*key);
             self.send_popup_done(*key);
         }
         self.remove_popup_nodes(&keys);
@@ -1717,14 +1691,7 @@ impl SessionState {
     /// retained so the surface can remap with the same protocol identity.
     pub(super) fn dismiss_layer_popups(&mut self, root: SurfaceKey) -> Vec<SurfaceKey> {
         let mut popups = self.hierarchy.popup_descendants(root);
-        sort::sort_by(&mut popups, |left, right| {
-            self.hierarchy
-                .nodes
-                .get(right)
-                .map(|n| n.order)
-                .unwrap_or(0)
-                > self.hierarchy.nodes.get(left).map(|n| n.order).unwrap_or(0)
-        });
+        self.sort_popup_descendants(&mut popups);
         let mut removed = Vec::new();
         for popup in &popups {
             for candidate in self.hierarchy.subtree_keys(*popup) {
@@ -1734,11 +1701,7 @@ impl SessionState {
             }
         }
         for key in &popups {
-            if let Some(popup) = self.popup_state_mut(*key) {
-                popup.grabbing = false;
-                popup.grab_serial = None;
-                popup.dismissed = true;
-            }
+            self.dismiss_popup_state(*key);
             self.send_popup_done(*key);
         }
         for key in &removed {
@@ -2158,11 +2121,7 @@ impl SessionState {
             .collect();
         sort::sort_surface_order_desc(&mut popups);
         for (popup, _) in &popups {
-            if let Some(state) = self.popup_state_mut(*popup) {
-                state.grabbing = false;
-                state.grab_serial = None;
-                state.dismissed = true;
-            }
+            self.dismiss_popup_state(*popup);
             self.send_popup_done(*popup);
         }
         for current in &all {
@@ -2377,11 +2336,7 @@ impl SessionState {
             }
         }
         for (popup, _) in &popups {
-            if let Some(state) = self.popup_state_mut(*popup) {
-                state.grabbing = false;
-                state.grab_serial = None;
-                state.dismissed = true;
-            }
+            self.dismiss_popup_state(*popup);
         }
         for current in &all {
             self.hierarchy.remove_node(*current);
@@ -2484,6 +2439,7 @@ impl SessionState {
     /// window geometry is active. Applies a root surface commit and any
     /// synchronized subsurface commits from the same Wayland transaction as
     /// one atomic scene update.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn apply_hierarchy_commit(
         &mut self,
         root_surface: &wl_surface::WlSurface,
@@ -2493,6 +2449,7 @@ impl SessionState {
         root_damage: CommittedDamage,
         mut staged: Vec<StagedCommit>,
         pending: &mut Vec<presentation::FeedbackRecord>,
+        alpha_changed: bool,
     ) {
         let root_sid = root_surface.id();
         let Some(root_node) = self.hierarchy.nodes.get(&root_key).cloned() else {
@@ -2643,16 +2600,7 @@ impl SessionState {
                             self.hidden_commits = self.hidden_commits.saturating_add(1);
                         }
                         self.track_commit(&effects, root_key.connection, root_callbacks, pending);
-                        if self.core.scene_generation != before_generation
-                            || self.core.scene_coalesced > before_coalesced
-                        {
-                            self.bump_state_generation();
-                            self.wm_note_scene_journal(
-                                WmSceneOutcome::Accepted,
-                                before_generation,
-                                before_coalesced,
-                            );
-                        }
+                        self.wm_note_scene_accepted(before_generation, before_coalesced, true);
                         self.apply_effects(effects, 0);
                         if self.config.wm_enabled {
                             self.wm_sync_input();
@@ -2970,15 +2918,7 @@ impl SessionState {
                     if layout_changed {
                         self.bump_layout_generation();
                     }
-                    if self.core.scene_generation != before_generation
-                        || self.core.scene_coalesced > before_coalesced
-                    {
-                        self.wm_note_scene_journal(
-                            WmSceneOutcome::Accepted,
-                            before_generation,
-                            before_coalesced,
-                        );
-                    }
+                    self.wm_note_scene_accepted(before_generation, before_coalesced, false);
                     self.apply_effects(effects, 0);
                     if self.config.wm_enabled {
                         self.wm_sync_input();
@@ -3064,7 +3004,8 @@ impl SessionState {
             || matches!(root_node.role, NodeRole::Subsurface)
             || (matches!(root_node.role, NodeRole::Toplevel)
                 && root_node.mapped
-                && self.hierarchy.is_complex());
+                && self.hierarchy.is_complex())
+            || (alpha_changed && root_node.mapped);
         if commits.is_empty() && !needs_refresh {
             self.commit_hierarchy_geometry(&root_sid, committed_geometry);
             self.complete_callbacks_now(complete_now);
@@ -3184,17 +3125,10 @@ impl SessionState {
                 self.commit_hierarchy_geometry(&root_sid, committed_geometry);
                 self.track_commit(&effects, connection, callbacks, pending);
                 self.complete_callbacks_now(complete_now);
-                if self.core.scene_generation != before_generation
-                    || self.core.scene_coalesced > before_coalesced
-                    || geometry_changed
-                {
+                if geometry_changed {
                     self.bump_state_generation();
-                    self.wm_note_scene_journal(
-                        WmSceneOutcome::Accepted,
-                        before_generation,
-                        before_coalesced,
-                    );
                 }
+                self.wm_note_scene_accepted(before_generation, before_coalesced, !geometry_changed);
                 self.apply_effects(effects, 0);
                 if self.config.wm_enabled {
                     if new_toplevel {
