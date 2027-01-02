@@ -421,6 +421,21 @@ better execution. Razor-thin is the implementation, not the experience.
 - [ ] Multi-output: virtual multi-output geometry/scale/transform/mirror/hotplug,
   per-output workspaces, monitor settings, clamshell, sleep/lock, DPMS,
   resolution-aware memory and transactional resize; output/color protocols.
+  **D317 bounded `zwlr_output_manager_v1` v4:** advertised for the single fixed
+  headless output with one head/mode (`HEADLESS-1`, output size @ 60_000 mHz,
+  `Normal`, scale 1.0, position 0,0, adaptive sync disabled, serial 1);
+  truthful property advertisement with omitted unknown physical size and
+  absent wl_output serial. Configurations are validation-only: `test`/`apply`
+  succeed only for the exact current configuration, fail honestly for
+  unsupported changes (including disabling the only output), cancel stale
+  serials, and post all configuration/head protocol errors; no display state
+  mutation. Tests `tests/output_manager.rs` 4/0 (focused 7/0 with shared; full
+  suite 1,334/0/61 `test-1798889130`; budget PASS `budget-1798889279`: authority
+  53,300/53,300, deployment 73,966/74,050, stripped authority 4,388,992 B,
+  deployment 6,144,232 B, RSS 5,564 KiB, idle 0/0; audit PASS
+  `shell-1798889124`). Remaining: multi-output/hotplug/actual mode/scale/
+  transform changes and physical display output; authority SLOC is now at its
+  53,300 ceiling (consolidation or measured revision required next).
 - [ ] External services: notifications/actionable notifications, polkit agent,
   fingerprint, idle/screensaver/inhibitors/logind sleep, nightlight hyprsunset
   CTM/colour oracle, audio/volume/brightness/network/UPower/tray/media panels

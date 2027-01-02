@@ -16899,3 +16899,36 @@ IPC request coverage baseline (D224)
 - **Evidence.** See `docs/evidence.md` D316 and `docs/decisions.md` D316
   (`tests/snapshot_incremental.rs::retired_worker_does_not_block_snapshot_created_after_recovery`,
   full suite 1,327/0/61, budget PASS, audit PASS).
+
+## 159. Bounded real `zwlr_output_manager_v1` (v4) authority contract (D317)
+
+- **Advertisement.** `zwlr_output_manager_v1` is advertised at version 4 for
+  Pikes's single fixed output. Binding creates one head `HEADLESS-1` and one
+  preferred mode `(output_width, output_height) @ 60_000 mHz`, with description
+  `Pikes Software Headless`, make `Pikes`, model `Software Headless`, enabled
+  `1`, current mode set to that mode, position `(0,0)`, transform `Normal`,
+  scale fixed `1.0`, adaptive sync disabled (v4), and handler `done(1)` as the
+  fixed configuration serial. `physical_size` and `serial_number` are omitted
+  truthfully (unknown physical size; `wl_output` has no serial number).
+- **Configuration.** `create_configuration` binds one bounded configuration
+  object (32 session-wide / 8 per connection; stale serials answered
+  `cancelled`). Each configuration covers the single head exactly once
+  (`enable_head` with a configuration-head object or `disable_head`), with
+  bounded one head config per configuration. `test`/`apply` answer `succeeded`
+  only when the requested state equals the current fixed state (head enabled;
+  current mode or equivalent custom mode with refresh 0 or 60_000; position
+  `(0,0)`; `Normal`; scale `1.0`; adaptive sync disabled), `failed` for
+  unsupported valid configurations (including disabling the only output), and
+  never mutate display/output state or emit extra head/mode/done events.
+- **Errors/bounds/lifecycle.** Configuration errors: `already_configured_head`
+  (1), `unconfigured_head` (2), `already_used` (3); configuration-head errors:
+  `already_set` (1), `invalid_mode` (2), `invalid_custom_mode` (3),
+  `invalid_transform` (4), `invalid_scale` (5), `invalid_adaptive_sync_state`
+  (6). Mode and custom mode share one property bit. Manager `stop` removes its
+  state and sends `finished` to live mode, head, then manager; rebinding works;
+  configuration destroy and disconnect drop records; over-limit managers and
+  configurations remain inert/fail honestly; released head/mode destructor
+  objects are auto-destroyed and no further events are sent on them.
+- **Evidence.** See `docs/evidence.md` D317 and `docs/decisions.md` D317
+  (`tests/output_manager.rs` 4 tests, full suite 1,334/0/61, budget PASS,
+  audit PASS).

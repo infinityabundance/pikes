@@ -36,6 +36,7 @@ mod input_source;
 mod keymap;
 mod lock_auth;
 mod lock_notify;
+mod output_manager;
 mod output_power;
 mod pointer_constraints;
 mod presentation;
@@ -1162,6 +1163,7 @@ pub struct SessionState {
     pub(crate) viewporter: viewporter::ViewporterState,
     pub(crate) fractional_scale: fractional_scale::FractionalScaleState,
     pub(crate) output_power: output_power::OutputPowerState,
+    pub(crate) output_manager: output_manager::OutputManagerState,
     pub(crate) xdg_dialog: xdg_dialog::XdgDialogState,
     pub(crate) toplevel_tags: xdg_toplevel_tag::ToplevelTagState,
     pub(crate) idle: idle::IdleAuthority,
@@ -3423,6 +3425,7 @@ impl SessionState {
             self.viewporter.records.forget_connection(connection);
             self.fractional_scale.records.forget_connection(connection);
             retain_other_connections(&mut self.output_power.records, connection);
+            output_manager::forget_connection(&mut self.output_manager, connection);
             retain_other_connections(&mut self.lock_notify.records, connection);
             retain_other_connections(&mut self.xdg_dialog.records, connection);
             retain_other_connections(&mut self.toplevel_tags.records, connection);
@@ -5832,6 +5835,7 @@ pub fn run_session(mut config: SessionConfig) -> Result<(), String> {
     cursor_shape::create_global(&dh);
     fractional_scale::create_global(&dh);
     output_power::create_global(&dh);
+    output_manager::create_global(&dh);
     xdg_dialog::create_global(&dh);
     xdg_toplevel_tag::create_globals(&dh);
     idle::create_global(&dh);
@@ -5912,6 +5916,7 @@ pub fn run_session(mut config: SessionConfig) -> Result<(), String> {
         viewporter: viewporter::ViewporterState::default(),
         fractional_scale: fractional_scale::FractionalScaleState::default(),
         output_power: output_power::OutputPowerState::default(),
+        output_manager: output_manager::OutputManagerState::default(),
         xdg_dialog: xdg_dialog::XdgDialogState::default(),
         toplevel_tags: xdg_toplevel_tag::ToplevelTagState::default(),
         idle: idle::IdleAuthority::default(),
@@ -6479,6 +6484,7 @@ mod tests {
         cursor_shape::create_global(&dh);
         fractional_scale::create_global(&dh);
         output_power::create_global(&dh);
+        output_manager::create_global(&dh);
         lock_notify::create_global(&dh);
         xdg_dialog::create_global(&dh);
         xdg_toplevel_tag::create_globals(&dh);
@@ -6545,6 +6551,7 @@ mod tests {
             viewporter: viewporter::ViewporterState::default(),
             fractional_scale: fractional_scale::FractionalScaleState::default(),
             output_power: output_power::OutputPowerState::default(),
+            output_manager: output_manager::OutputManagerState::default(),
             xdg_dialog: xdg_dialog::XdgDialogState::default(),
             toplevel_tags: xdg_toplevel_tag::ToplevelTagState::default(),
             idle: idle::IdleAuthority::default(),

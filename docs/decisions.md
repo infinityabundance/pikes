@@ -24241,3 +24241,67 @@ Omarchy edit, no diagnose schema change (`field_count=76`), no minification.
   differential parity or 4K workload rerun is claimed here (D295 already
   records the continuous 4K three-window evidence); clippy retains pre-existing
   unrelated diagnostics.
+
+## D317 — Bounded real `zwlr_output_manager_v1` (v4) authority support
+
+- **Decision.** Advertise and implement the required_omarchy wlroots
+  output-management protocol at version 4 (the pinned Hyprland 0.57.2 version,
+  `ProtocolManager.cpp:196`) truthfully for Pikes's single fixed headless
+  output: one head `HEADLESS-1`, one preferred mode
+  `(output_width, output_height) @ 60_000 mHz`, `Normal` transform, scale `1.0`
+  (fixed 256), position `(0,0)`, adaptive sync disabled, make `Pikes`, model
+  `Software Headless`, fixed serial `1`. `physical_size` is omitted because the
+  output physical size is `(0,0)`/unknown and `serial_number` is omitted
+  because `wl_output` has no serial number. No new dependency
+  (`wayland-protocols-wlr 0.3.8` already exposes the protocol).
+- **Configuration semantics.** Configurations never mutate the output.
+  `test`/`apply` answer `succeeded` only for a truthful no-op equal to the
+  current fixed configuration (head enabled; current mode or custom mode equal
+  to current size with refresh 0 or 60_000; position `(0,0)`; `Normal`;
+  scale `1.0`; adaptive sync disabled), `failed` for unsupported valid
+  configurations (including disabling the only output), and `cancelled` for a
+  stale configuration serial. No head/mode/done events follow because nothing
+  changed. Protocol errors are posted on the offending resource: configuration
+  `already_configured_head` (1), `unconfigured_head` (2), `already_used` (3);
+  configuration head `already_set` (1), `invalid_mode` (2), `invalid_custom_mode`
+  (3), `invalid_transform` (4), `invalid_scale` (5),
+  `invalid_adaptive_sync_state` (6). Mode and custom mode share one property
+  bit so setting both is `already_set`; child requests after apply/test post
+  `already_used` on the configuration.
+- **Bounds/lifecycle.** 32 managers / 8 per connection and 32 configurations /
+  8 per connection; each live manager has one head and one mode; each live
+  configuration at most one configuration-head object. Over-limit manager bind
+  stays inert without head/mode events and answers its first request with
+  `finished` (after initializing any new configuration object); over-limit
+  configurations stay inert and `apply`/`test` answers `failed`. Manager
+  `stop` removes that manager and its configurations and sends `finished` to
+  live mode, head, then manager; rebinding works. Configuration destroy and
+  connection disconnect drop records; released head/mode destructor objects
+  are auto-destroyed by the Wayland backend and event sends on them are
+  ignored. Authority-owned state only; no worker, scene or display mutation.
+- **Acceptance.** New default-suite `tests/output_manager.rs` (4 tests):
+  head/mode properties and fixed `done(1)`; current configuration `test`/`apply`
+  truthful no-op without state change or extra `done`; unsupported
+  configurations (`disable`, custom mode size, scale 2.0, rotated, adaptive
+  sync enabled) answer `failed`; all protocol error codes, stale serial
+  `cancelled`, `stop` finished ordering, rebinding/cleanup and over-limit
+  behavior. Fresh bounded-lab gates: fmt PASS (`fmt-1798889118`); focused
+  `output_manager` 7/0 (4 new + 3 shared) and `architecture_budget` 6/0,
+  `authority_boundary` 15/0; full `./lab/run test` (`test-1798889130`) 1,334
+  passed / 0 failed / 61 ignored; budget (`budget-1798889279`)
+  `budget_verdict=PASS`: authority 53,300/53,300, renderer 2,399/2,400,
+  nested 1,339/1,365, adapter Rust 13,754/13,800, Lua shim 2,343/2,345,
+  deployment 73,966/74,050, authority stripped 4,388,992/4,700,000 B, Lua
+  adapter 1,081,160/1,220,000 B, Hypr adapter 674,080/695,800 B, deployment
+  stripped 6,144,232/6,650,000 B, ready RSS 5,564/6,656 KiB, idle 0/0;
+  consumer audit (`shell-1798889124`) PASS rows=107 citations=188
+  content_matches=107 citation_matches=188 evidence_symbols=55 uncovered 0/0.
+  Authority SLOC is exactly at its 53,300 ceiling with zero headroom; future
+  authority additions require genuine consolidation or a deliberate measured
+  revision per AGENTS.md.
+- **Non-claims.** Single fixed output only: no hotplug, mode switching,
+  disable, rotation/scale/position mutation, physical size or serial number;
+  `apply`/`test` succeed only for the already-current configuration; no live
+  deployment/oracle/comparison refresh and no differential parity claim;
+  released head/mode proxies remain inert in the manager record until
+  stop/disconnect; clippy pre-existing diagnostics unchanged.

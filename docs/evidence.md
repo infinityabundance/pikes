@@ -22193,3 +22193,54 @@ no host devices, no Python). Artifacts are fresh under `lab/artifacts/`.
   `pending_target` and session-lock global gates remain; no live deployment/
   oracle/comparison refresh, no 4K rerun, no differential parity; clippy
   pre-existing diagnostics unchanged.
+
+## D317 — Bounded real `zwlr_output_manager_v1` (v4) authority support
+
+- **Pinned provenance.** wayland-protocols-wlr 0.3.8
+  `wlr-output-management-unstable-v1.xml` (manager/head/mode/configuration/
+  configuration-head interfaces, errors and event semantics); pinned Hyprland
+  0.57.2 `src/managers/ProtocolManager.cpp:196` advertises
+  `zwlr_output_manager_v1` version 4. Pikes output facts: `HEADLESS-1`,
+  `config.output_width × config.output_height @ 60_000 mHz`, `Normal`,
+  scale `1.0`, position `(0,0)`, make `Pikes`, model `Software Headless`.
+- **Implemented.** New `src/session/output_manager.rs` advertises
+  `zwlr_output_manager_v1` v4 and on bind creates one head and mode resource,
+  emitting deterministic properties and `done(1)`; `physical_size` and
+  `serial_number` are truthfully omitted. Configurations are validation-only:
+  `test`/`apply` return `succeeded` only for the exact current configuration,
+  `failed` for unsupported valid configurations or disabling the only output,
+  `cancelled` for stale serial; no output/event mutation occurs. Configuration
+  errors 1/2/3 and configuration-head errors 1..6 are posted on the offending
+  resources; mode/custom-mode duplicate is `already_set`; post-use child
+  requests post `already_used` on the configuration. Bounds 32/8 managers and
+  32/8 configurations; one head+mode per manager and at most one head config
+  per configuration; over-limit managers/configurations behave inertly as
+  documented. Manager `stop` removes its state and sends mode/head/manager
+  `finished`; rebind works; configuration destroy and disconnect cleanup;
+  `src/session/mod.rs` wires module/state/global/disconnect in both
+  constructors (raw 7,000 lines exactly at the `authority_boundary` limit).
+- **Tests added.** `tests/output_manager.rs`:
+  `output_manager_advertises_head_mode_properties_and_done`,
+  `output_manager_current_configuration_test_and_apply_succeed_without_state_change`,
+  `output_manager_unsupported_configurations_fail_honestly`,
+  `output_manager_protocol_errors_and_lifecycle`.
+- **Verification (bounded lab).** `./lab/run fmt` PASS (`fmt-1798889118`);
+  focused `output_manager` 7/0 plus `architecture_budget` 6/0 and
+  `authority_boundary` 15/0; full `./lab/run test` (`test-1798889130`) 1,334
+  passed / 0 failed / 61 ignored; `./lab/run budget` (`budget-1798889279`)
+  `budget_verdict=PASS`: authority 53,300/53,300, renderer 2,399/2,400,
+  nested presenter 1,339/1,365, adapter Rust 13,754/13,800, Lua shim
+  2,343/2,345, deployment 73,966/74,050, client presentation 3,174/3,300,
+  authority stripped 4,388,992/4,700,000 B, Lua adapter 1,081,160/1,220,000 B,
+  Hypr adapter 674,080/695,800 B, deployment stripped 6,144,232/6,650,000 B,
+  ready RSS 5,564/6,656 KiB, idle 0/0; consumer audit (`shell-1798889124`) PASS:
+  rows=107 citations=188 content_matches=107 citation_matches=188
+  evidence_symbols=55 uncovered_dynamic=0 uncovered_companion=0. Authority SLOC
+  headroom is now zero; future authority additions must genuinely consolidate
+  or record a deliberate measured revision.
+- **Non-claims.** Fixed single output only (no hotplug/mode/disable/transform/
+  scale/position mutation); `apply`/`test` succeed only for the current
+  configuration; over-limit manager finished deferred to first request;
+  released head/mode proxies remain inert until stop/disconnect; no live
+  deployment/oracle/comparison refresh or differential parity; clippy
+  pre-existing diagnostics unchanged.
