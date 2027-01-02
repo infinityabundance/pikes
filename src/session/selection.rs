@@ -58,16 +58,6 @@ use super::{
     SessionLockPhase, SessionState,
 };
 
-/// Executable-based data-control trust check shared by accept-time per-client
-/// visibility and bind-time defense in depth. Empty allowlists fail closed.
-pub(super) fn data_control_peer_trusted(
-    allowlist: &[std::path::PathBuf],
-    pid: i32,
-    uid: u32,
-) -> bool {
-    peer_matches_trusted_executable(allowlist, pid, uid)
-}
-
 /// Advertised `wl_data_device_manager` version. Version 3 covers the data
 /// source/device/offer subset implemented here (`set_actions` and v3 offer
 /// requests are accepted without DnD); selection transfer is not a manager.

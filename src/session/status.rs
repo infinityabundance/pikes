@@ -1049,8 +1049,12 @@ impl SessionState {
                 .is_some_and(|source| source.hello_done),
         );
         write_field!(out, "input_source_connected", v);
-        write_field!(out, "input_source_name", self.input_source_status_name());
-        write_field!(out, "input_source_caps", self.input_source_status_caps());
+        let (input_name, input_caps) = match self.input_source.as_ref() {
+            Some(source) if source.hello_done => (source.name.as_str(), source.caps_label()),
+            _ => ("-", "-"),
+        };
+        write_field!(out, "input_source_name", input_name);
+        write_field!(out, "input_source_caps", input_caps);
         write_field!(out, "input_source_accepted", self.input_source_accepted);
         write_field!(out, "input_source_events", self.input_source_events);
         write_field!(out, "input_source_rejected", self.input_source_rejected);

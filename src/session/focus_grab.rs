@@ -120,17 +120,14 @@ impl SessionState {
         }
     }
 
-    fn focus_grab_whitelist_for_active(&self) -> Option<Vec<SurfaceKey>> {
-        let active_id = self.focus_grab.active.as_ref()?;
-        self.focus_grab
-            .grabs
-            .iter()
-            .find(|grab| grab.id == *active_id)
-            .map(|grab| grab.committed.clone())
-    }
-
     fn focus_grab_sync_input(&mut self) -> crate::core::input::InputDelta {
-        let whitelist = self.focus_grab_whitelist_for_active();
+        let whitelist = self.focus_grab.active.as_ref().and_then(|active_id| {
+            self.focus_grab
+                .grabs
+                .iter()
+                .find(|grab| grab.id == *active_id)
+                .map(|grab| grab.committed.clone())
+        });
         self.input.sync_focus_grab_whitelist(whitelist)
     }
 

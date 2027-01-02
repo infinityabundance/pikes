@@ -49,7 +49,7 @@
 //! authority-owned state untouched.
 
 use crate::RetainCompact;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use smithay::reexports::wayland_server::backend::ObjectId;
 use smithay::reexports::wayland_server::protocol::wl_seat::WlSeat;
@@ -188,11 +188,6 @@ impl SessionState {
         }
     }
 
-    fn idle_now_ms(&self, now: Instant) -> u64 {
-        let ms = now.saturating_duration_since(self.started).as_millis();
-        u64::try_from(ms).unwrap_or(u64::MAX)
-    }
-
     fn dispatch_idle_events(&self, events: Vec<IdleEvent>) {
         for event in events {
             let id = match event {
@@ -328,7 +323,8 @@ impl SessionState {
         if self.idle.notifications.is_empty() && self.idle.inhibitors.is_empty() && !check_windows {
             return;
         }
-        let now_ms = self.idle_now_ms(now);
+        let ms = now.saturating_duration_since(self.started).as_millis();
+        let now_ms = u64::try_from(ms).unwrap_or(u64::MAX);
         if check_windows {
             let mut honored: Vec<SurfaceKey> = Vec::new();
             for key in self.wm.visible_windows() {
@@ -384,10 +380,6 @@ impl SessionState {
     }
 
     /// Earliest active idle deadline for the existing poll timeout budget.
-    pub(super) fn idle_next_deadline(&self) -> Option<Instant> {
-        let deadline_ms = self.idle.state.next_deadline_ms()?;
-        self.started.checked_add(Duration::from_millis(deadline_ms))
-    }
 
     pub(super) fn forget_idle_surface(&mut self, surface: SurfaceKey) {
         if self.idle.inhibitors.is_empty() {

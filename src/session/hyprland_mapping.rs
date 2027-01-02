@@ -113,17 +113,7 @@ impl SessionState {
         handle: New<HyprlandToplevelWindowMappingHandleV1>,
         data_init: &mut DataInit<'_, SessionState>,
     ) -> Option<HyprlandToplevelWindowMappingHandleV1> {
-        if self.hyprland_mapping_manager_handles_full(&manager.id(), data.connection) {
-            let _ = data_init.init(
-                handle,
-                MappingHandleData {
-                    connection: data.connection,
-                    manager_id: manager.id(),
-                },
-            );
-            manager.post_error(0u32, "hyprland toplevel mapping handle capacity exceeded");
-            return None;
-        }
+        let full = self.hyprland_mapping_manager_handles_full(&manager.id(), data.connection);
         let mapping_handle = data_init.init(
             handle,
             MappingHandleData {
@@ -131,6 +121,10 @@ impl SessionState {
                 manager_id: manager.id(),
             },
         );
+        if full {
+            manager.post_error(0u32, "hyprland toplevel mapping handle capacity exceeded");
+            return None;
+        }
         self.hyprland_mapping_record_handle(&manager.id(), data.connection, mapping_handle.id());
         Some(mapping_handle)
     }

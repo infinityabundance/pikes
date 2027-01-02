@@ -184,12 +184,6 @@ impl SessionState {
         Ok(())
     }
 
-    fn agent_restore_pointer(&mut self, position: (i32, i32), connection: ConnectionId) {
-        if self.input.pointer_position() != position {
-            let _ = self.agent_pointer_move(position.0, position.1, connection);
-        }
-    }
-
     #[allow(clippy::too_many_arguments)]
     fn input_reject_restore_pointer(
         &mut self,
@@ -200,7 +194,9 @@ impl SessionState {
         window_id: u64,
         expected_layout_generation: Option<u64>,
     ) -> String {
-        self.agent_restore_pointer(previous, connection);
+        if self.input.pointer_position() != previous {
+            let _ = self.agent_pointer_move(previous.0, previous.1, connection);
+        }
         self.input_reject(code, action, window_id, expected_layout_generation)
     }
 

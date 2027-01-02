@@ -147,13 +147,6 @@ impl AdapterAction {
             Self::UniversalPaste => "universal_paste",
         }
     }
-
-    fn from_symbol(name: &str) -> Option<Self> {
-        match name {
-            "universal_paste" => Some(Self::UniversalPaste),
-            _ => None,
-        }
-    }
 }
 
 fn parse_rec_options(raw: Option<&str>) -> Result<u8, &'static str> {
@@ -810,14 +803,6 @@ impl AdapterBridge {
             .is_some_and(|conn| conn.queue(line.as_bytes()))
     }
 
-    fn clear_connection_policy_state(&mut self) {
-        self.rule_count = 0;
-        self.rules_changed = 0;
-        self.rules_props_changed = 0;
-        self.policy_replies.clear();
-        self.malformed_policy_tokens.clear();
-    }
-
     fn handle_policy_reply(&mut self, line: &str) {
         match parse_policy_reply_line(line) {
             Some(reply) => {
@@ -836,12 +821,6 @@ impl AdapterBridge {
                 }
             }
         }
-    }
-
-    fn clear_key_queue(&mut self) {
-        let dropped = self.key_queue.len() as u64;
-        self.key_queue.clear();
-        self.key_dropped = self.key_dropped.saturating_add(dropped);
     }
 
     fn handle_key_line(&mut self, parts: &[&str]) {
@@ -1474,9 +1453,15 @@ impl AdapterBridge {
 
     fn reset_connection_state(&mut self) {
         self.disconnects = self.disconnects.saturating_add(1);
-        self.clear_key_queue();
+        let dropped = self.key_queue.len() as u64;
+        self.key_queue.clear();
+        self.key_dropped = self.key_dropped.saturating_add(dropped);
         self.action = None;
-        self.clear_connection_policy_state();
+        self.rule_count = 0;
+        self.rules_changed = 0;
+        self.rules_props_changed = 0;
+        self.policy_replies.clear();
+        self.malformed_policy_tokens.clear();
     }
 
     fn drop_connection(&mut self) {
@@ -1832,7 +1817,7 @@ impl AdapterBridge {
                     pending.error = Some("duplicate_action");
                     return;
                 }
-                if parts.len() != 3 || AdapterAction::from_symbol(parts[1]).is_none() {
+                if parts.len() != 3 || parts[1] != "universal_paste" {
                     pending.error = Some("invalid_action");
                     return;
                 }

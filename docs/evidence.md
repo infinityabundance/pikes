@@ -21659,3 +21659,31 @@ no host devices, no Python). Artifacts are fresh under `lab/artifacts/`.
   `zwlr_output_power_manager_v1`, hypridle integration, Lua `hl.dispatch`
   wrapper or differential oracle claim; `requirements-v3.tsv`,
   `lab/budgets.env` and ceilings untouched.
+
+## D303 — Bounded `zwlr_output_power_manager_v1` over the single DPMS state
+
+- **Commands run (orchestrator, bounded lab).** `./lab/run fmt`
+  (`fmt-1798872430`, exit 0); focused (`shell-1798872435`, exit 0):
+  `--test output_power` 10/0, `--test dpms` 6/0, `--lib session` 59/0, `--lib
+  core` 164/0; full `./lab/run test` (`test-1798872437`, exit 0, 1,262 passed
+  / 0 failed / 61 ignored); budget (`budget-1798872510`, `budget_verdict=PASS`);
+  consumer audit (`shell-1798872518`, `verdict=PASS`, `rows=107 citations=188
+  content_matches=107 citation_matches=188 evidence_symbols=50
+  uncovered_dynamic=0 uncovered_companion=0`). No live desktop/oracle/
+  comparison run in this increment.
+- **Budget evidence (`budget-1798872510`).** Authority SLOC 52,379/52,400;
+  renderer 2,399/2,400; adapter Rust 13,439/13,450; Lua shim 2,244/2,250;
+  deployment 72,730/72,800; authority stripped 4,217,280/4,700,000 B;
+  deployment stripped 5,946,048/6,650,000 B; ready RSS 5,384/6,656 KiB; idle
+  CPU 0 ns / 0 context switches; lock packages 125; deps 64 normal / 70 all
+  unchanged.
+- **Behaviour-preservation evidence.** Consolidation removes dead/trivial
+  wrappers only (`IdleInhibitMode` conversions unused, inline wrappers with
+  identical bodies, duplicate branches collapsed, `layer_ref_matches` reused
+  for the exact same snapshot/width/height/generation/format comparison);
+  existing suites pass unchanged. Output power `set_mode` calls the existing
+  `set_dpms`; `set_dpms` now broadcasts `mode` after applying effects, so all
+  DPMS interfaces observe identical state; no worker/renderer change.
+- **Non-claims.** No physical DPMS hardware, multi-output/output-manager,
+  hypridle/sleep integration or differential oracle claim;
+  `requirements-v3.tsv`, `lab/budgets.env` and ceilings untouched.

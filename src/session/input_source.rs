@@ -83,8 +83,8 @@ pub(super) struct InputSourceConnection {
     pub(super) epoch: Option<u64>,
     caps_keyboard: bool,
     caps_pointer: bool,
-    name: String,
-    accepted_at: Instant,
+    pub(super) name: String,
+    pub(super) accepted_at: Instant,
     peer_pid: i32,
     peer_uid: u32,
 }
@@ -106,7 +106,7 @@ impl InputSourceConnection {
         }
     }
 
-    fn caps_label(&self) -> &'static str {
+    pub(super) fn caps_label(&self) -> &'static str {
         match (self.caps_keyboard, self.caps_pointer) {
             (true, true) => "keyboard,pointer",
             (true, false) => "keyboard",
@@ -428,14 +428,6 @@ impl SessionState {
                 outcome: InputOutcome::Rejected,
             });
         }
-    }
-
-    pub(super) fn input_source_next_deadline(&self) -> Option<Instant> {
-        self.input_source_pending
-            .iter()
-            .filter(|source| !source.hello_done)
-            .map(|source| source.accepted_at + INPUT_HANDSHAKE_TIMEOUT)
-            .min()
     }
 
     /// Release every physically held key/button/modifier through the normal
@@ -861,20 +853,6 @@ impl SessionState {
                     break;
                 }
             }
-        }
-    }
-
-    pub(super) fn input_source_status_name(&self) -> &str {
-        match self.input_source.as_ref() {
-            Some(source) if source.hello_done => &source.name,
-            _ => "-",
-        }
-    }
-
-    pub(super) fn input_source_status_caps(&self) -> &'static str {
-        match self.input_source.as_ref() {
-            Some(source) if source.hello_done => source.caps_label(),
-            _ => "-",
         }
     }
 

@@ -774,13 +774,6 @@ impl SessionState {
             self.flush_arena_retire();
         }
     }
-
-    pub(super) fn capture_drain_transport(&mut self) {
-        self.capture_pending.clear();
-        self.capture_done.clear();
-        self.screencopy.frames.clear();
-        self.screencopy.pending.clear();
-    }
 }
 
 /// Write a bounded control response, attaching an optional capture image

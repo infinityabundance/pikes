@@ -1789,12 +1789,7 @@ impl SessionCore {
                     _ => return Err(StateError::InvalidGeometry),
                 },
             };
-            if reference.snapshot != layer.snapshot
-                || reference.width != layer.width
-                || reference.height != layer.height
-                || reference.generation != layer.generation
-                || reference.format != layer.format
-            {
+            if !Self::layer_ref_matches(&reference, layer) {
                 return Err(StateError::InvalidGeometry);
             }
         }

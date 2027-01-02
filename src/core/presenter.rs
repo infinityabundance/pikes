@@ -193,14 +193,6 @@ impl PresenterFallback {
         count
     }
 
-    fn record_failure_timestamp(&mut self, now_ms: u64) {
-        self.failure_ring[self.failure_ring_next] = now_ms;
-        self.failure_ring_next = (self.failure_ring_next + 1) % FALLBACK_FAILURE_RING_CAPACITY;
-        if self.failure_ring_len < FALLBACK_FAILURE_RING_CAPACITY {
-            self.failure_ring_len += 1;
-        }
-    }
-
     /// True when the active presenter uses the software presentation worker,
     /// which accepts compact incremental Present patch descriptors.
     pub fn software_worker(&self) -> bool {
@@ -233,7 +225,11 @@ impl PresenterFallback {
         }
         self.preferred_failures = self.preferred_failures.saturating_add(1);
         self.consecutive_failures = self.consecutive_failures.saturating_add(1);
-        self.record_failure_timestamp(now_ms);
+        self.failure_ring[self.failure_ring_next] = now_ms;
+        self.failure_ring_next = (self.failure_ring_next + 1) % FALLBACK_FAILURE_RING_CAPACITY;
+        if self.failure_ring_len < FALLBACK_FAILURE_RING_CAPACITY {
+            self.failure_ring_len += 1;
+        }
         let failures_in_window = self.failures_in_window(now_ms);
         let Some(target) = self.preferred.fallback_target() else {
             return PresenterOutcome::Stay;

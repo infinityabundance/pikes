@@ -4401,6 +4401,29 @@ claim without evidence. Keep classifications honest and the authority razor-thin
   authority lines before adding the protocols. Non-claims: no DMA-BUF,
   fractional buffer scaling, filtering, output scale changes, GL resampling
   or WM layout/viewport integration; no live/differential run for D299.
+  **D303 `zwlr_output_power_manager_v1` (v1) over the single DPMS state:**
+  the authority now advertises the wlr output-power global
+  (`src/session/output_power.rs`) using the existing screencopy live-output
+  validation and shared bounds (32/8); creation sends the current `mode`
+  (`On`/`Off`), `set_mode` maps through the single `set_dpms` implementation
+  and broadcasts `mode` to every live power object (including changes from
+  `omarchy-dpms` and `hl.dsp.dpms`), no-op `set_mode` re-sends truthful mode,
+  unknown enums are ignored without error, and destroy/manager/disconnect
+  follow sibling conventions. `wayland-protocols-wlr` dev feature gains
+  `server` (no new crate; lock packages 125, deps 64/70). Tests:
+  `tests/output_power.rs` 10/0 (creation mode, Off exact black/On exact
+  restore, second-object broadcast, no-op truthfulness, invalid
+  output/disconnect/bounds, lock precedence, worker SIGKILL recovery,
+  control interop) plus module unit test. Fresh verification: fmt PASS
+  (`fmt-1798872430`); focused (`shell-1798872435`): output_power 10/0, dpms
+  6/0, session 59/0, core 164/0; full `./lab/run test` 1,262/0/61
+  (`test-1798872437`); budget PASS (`budget-1798872510`): authority
+  52,379/52,400, renderer 2,399/2,400, adapter 13,439, deployment 72,730,
+  stripped authority 4,217,280 B, deployment stripped 5,946,048 B, RSS 5,384,
+  idle 0/0, deps 64/70/125; audit PASS (`shell-1798872518`,
+  evidence_symbols=50). Consolidation freed ~84 authority lines. Non-claims:
+  no physical DPMS hardware, multi-output/output-manager, hypridle/sleep or
+  differential oracle claim; no manifest change (Q79 remains Implemented).
   **D293 Q85 pinned Dock multiline Lua function dispatch:** the pinned
   consumer `shell/plugins/dock/Dock.qml:287-293` sends raw `dispatch
   function() … end` over the Hyprland request socket (Quickshell 0.3.2

@@ -31,6 +31,7 @@ mod in_process;
 mod input_source;
 mod keymap;
 mod lock_auth;
+mod output_power;
 mod pointer_constraints;
 mod presentation;
 mod relative_pointer;
@@ -289,28 +290,6 @@ impl ControlConnection {
 
     fn note_progress(&mut self, now: Instant) {
         self.deadline = Self::deadline_after(self.accepted_at, now);
-    }
-
-    /// A pending reload is bounded by the authority transaction deadline; keep
-    /// the waiting client connection alive until that outcome/timeout lands.
-    fn await_watch(&mut self, now: Instant, known_generation: u64, timeout_ms: u64) {
-        let deadline = now + Duration::from_millis(timeout_ms);
-        self.watch = Some(ControlWatch {
-            known_generation,
-            deadline,
-        });
-        self.deadline = deadline + CONTROL_IDLE_TIMEOUT;
-    }
-}
-
-/// True only for a full peer close (`POLLHUP`); a normal write half-close used
-/// by `ctl_request_bounded` does not set it.
-fn control_peer_gone(stream: &UnixStream) -> bool {
-    let mut fds = [PollFd::new(stream, PollFlags::empty())];
-    let flags = PollFlags::HUP | PollFlags::ERR | PollFlags::NVAL;
-    match poll(&mut fds, Some(&Timespec::default())) {
-        Ok(n) => n > 0 && fds[0].revents().intersects(flags),
-        Err(_) => true,
     }
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1194,6 +1173,7 @@ pub struct SessionState {
     pub(crate) alpha_modifier: alpha_modifier::AlphaModifierState,
     pub(crate) viewporter: viewporter::ViewporterState,
     pub(crate) fractional_scale: fractional_scale::FractionalScaleState,
+    pub(crate) output_power: output_power::OutputPowerState,
     pub(crate) xdg_dialog: xdg_dialog::XdgDialogState,
     pub(crate) toplevel_tags: xdg_toplevel_tag::ToplevelTagState,
     pub(crate) idle: idle::IdleAuthority,
@@ -1909,7 +1889,9 @@ impl SessionState {
             let reader_epochs = entry.sent_epochs;
             if reader_epochs.is_empty() {
                 self.arena_direct_reclaims = self.arena_direct_reclaims.saturating_add(1);
-                self.free_arena_slot(offset, alloc_len);
+                if let Some(arena) = self.arena.as_mut() {
+                    arena.free_slot(offset, alloc_len);
+                }
             } else {
                 self.arena_retire.push(ArenaRetire {
                     offset,
@@ -1918,12 +1900,6 @@ impl SessionState {
                 });
                 self.flush_arena_retire();
             }
-        }
-    }
-
-    fn free_arena_slot(&mut self, offset: usize, alloc_len: usize) {
-        if let Some(arena) = self.arena.as_mut() {
-            arena.free_slot(offset, alloc_len);
         }
     }
 
@@ -3396,7 +3372,7 @@ impl SessionState {
                         .unwrap_or(0);
                     let connection = self.clients.register(pid);
                     let data_control_trusted = peer.as_ref().is_some_and(|cred| {
-                        selection::data_control_peer_trusted(
+                        trust::peer_matches_trusted_executable(
                             &self.config.trusted_data_control,
                             cred.pid.as_raw_pid(),
                             cred.uid.as_raw(),
@@ -3445,6 +3421,7 @@ impl SessionState {
             self.alpha_modifier.records.forget_connection(connection);
             self.viewporter.records.forget_connection(connection);
             self.fractional_scale.records.forget_connection(connection);
+            retain_other_connections(&mut self.output_power.records, connection);
             retain_other_connections(&mut self.xdg_dialog.records, connection);
             retain_other_connections(&mut self.toplevel_tags.records, connection);
             self.forget_global_shortcuts_connection(connection);
@@ -3641,14 +3618,6 @@ impl SessionState {
         self.retire_window_id(key);
     }
 
-    pub(super) fn lock_owner_object_is(&self, lock_id: &ObjectId) -> bool {
-        self.lock_owner_object.as_ref() == Some(lock_id)
-            && matches!(
-                self.lock_phase,
-                SessionLockPhase::Engaging | SessionLockPhase::Locked
-            )
-    }
-
     fn internal_solid_layer(&mut self, surface: SurfaceKey) -> Option<Layer> {
         match self.create_internal_solid_snapshot(
             self.config.output_width,
@@ -3713,6 +3682,8 @@ impl SessionState {
         .map_err(|err| format!("dpms state rejected: {err:?}"))?;
         self.apply_effects(effects, 0);
         self.bump_state_generation();
+        let off = self.core.dpms_off;
+        self.output_power.broadcast(off);
         Ok(())
     }
 
@@ -3774,14 +3745,6 @@ impl SessionState {
         if active {
             self.clear_active_focus_grab();
             self.global_shortcuts.releases.clear();
-        }
-    }
-
-    fn cancel_pending_target_for_lock(&mut self) {
-        if let Some(target) = self.pending_target.take() {
-            if let Some(commit) = target.commit {
-                self.discard_pending_layer_commit(commit);
-            }
         }
     }
 
@@ -3911,7 +3874,11 @@ impl SessionState {
         }
         self.install_lock_owner(lock, connection);
         self.pre_lock_wm_focus = self.wm.focused();
-        self.cancel_pending_target_for_lock();
+        if let Some(target) = self.pending_target.take() {
+            if let Some(commit) = target.commit {
+                self.discard_pending_layer_commit(commit);
+            }
+        }
         self.cancel_pending_maps_for_lock();
         self.capture_fail_on_lock();
         let _ = self.dismiss_all_popups();
@@ -5286,11 +5253,19 @@ impl SessionState {
                 }
             }
         }
-        if let Some(deadline) = self.input_source_next_deadline() {
+        if let Some(deadline) = self
+            .input_source_pending
+            .iter()
+            .filter(|source| !source.hello_done)
+            .map(|source| source.accepted_at + input_source::INPUT_HANDSHAKE_TIMEOUT)
+            .min()
+        {
             consider(deadline);
         }
-        if let Some(deadline) = self.idle_next_deadline() {
-            consider(deadline);
+        if let Some(deadline_ms) = self.idle.state.next_deadline_ms() {
+            if let Some(deadline) = self.started.checked_add(Duration::from_millis(deadline_ms)) {
+                consider(deadline);
+            }
         }
         if self.admission_phase == AdmissionPhase::PreAdmission {
             consider(now + admission::ADMISSION_POLL_INTERVAL);
@@ -5301,7 +5276,12 @@ impl SessionState {
         if let Some(deadline) = self.adapter.repeat.iter().map(|entry| entry.2).min() {
             consider(deadline);
         }
-        if let Some(deadline) = self.adapter_key_next_deadline() {
+        if let Some(deadline) = self
+            .adapter_key_held
+            .iter()
+            .map(|entry| entry.deadline)
+            .min()
+        {
             consider(deadline);
         }
         if let Some(deadline) = self.adapter.reload_next_deadline() {
@@ -5482,8 +5462,16 @@ impl SessionState {
                 deferred.push(conn);
                 continue;
             }
-            if conn.watch.is_some() && control_peer_gone(&conn.stream) {
-                continue;
+            if conn.watch.is_some() {
+                let mut fds = [PollFd::new(&conn.stream, PollFlags::empty())];
+                let flags = PollFlags::HUP | PollFlags::ERR | PollFlags::NVAL;
+                let gone = match poll(&mut fds, Some(&Timespec::default())) {
+                    Ok(n) => n > 0 && fds[0].revents().intersects(flags),
+                    Err(_) => true,
+                };
+                if gone {
+                    continue;
+                }
             }
             if let Some(watch) = &conn.watch {
                 if !conn.responded
@@ -5568,7 +5556,12 @@ impl SessionState {
                             known_generation,
                             timeout_ms,
                         } => {
-                            conn.await_watch(now, known_generation, timeout_ms);
+                            let deadline = now + Duration::from_millis(timeout_ms);
+                            conn.watch = Some(ControlWatch {
+                                known_generation,
+                                deadline,
+                            });
+                            conn.deadline = deadline + CONTROL_IDLE_TIMEOUT;
                         }
                     }
                 }
@@ -5640,7 +5633,10 @@ impl SessionState {
         self.input_source = None;
         self.input_source_pending.clear();
         self.keymap.discard_pending();
-        self.capture_drain_transport();
+        self.capture_pending.clear();
+        self.capture_done.clear();
+        self.screencopy.frames.clear();
+        self.screencopy.pending.clear();
         let _ = fs::remove_file(self.runtime_dir.join(&self.config.socket_name));
         let _ = fs::remove_file(&lock_socket_path);
         let _ = fs::remove_file(
@@ -5859,6 +5855,7 @@ pub fn run_session(mut config: SessionConfig) -> Result<(), String> {
     alpha_modifier::create_global(&dh);
     viewporter::create_global(&dh);
     fractional_scale::create_global(&dh);
+    output_power::create_global(&dh);
     xdg_dialog::create_global(&dh);
     xdg_toplevel_tag::create_globals(&dh);
     idle::create_global(&dh);
@@ -5936,6 +5933,7 @@ pub fn run_session(mut config: SessionConfig) -> Result<(), String> {
         alpha_modifier: alpha_modifier::AlphaModifierState::default(),
         viewporter: viewporter::ViewporterState::default(),
         fractional_scale: fractional_scale::FractionalScaleState::default(),
+        output_power: output_power::OutputPowerState::default(),
         xdg_dialog: xdg_dialog::XdgDialogState::default(),
         toplevel_tags: xdg_toplevel_tag::ToplevelTagState::default(),
         idle: idle::IdleAuthority::default(),
@@ -6491,6 +6489,7 @@ mod tests {
         alpha_modifier::create_global(&dh);
         viewporter::create_global(&dh);
         fractional_scale::create_global(&dh);
+        output_power::create_global(&dh);
         xdg_dialog::create_global(&dh);
         xdg_toplevel_tag::create_globals(&dh);
         let output_manager_state = OutputManagerState::new_with_xdg_output::<SessionState>(&dh);
@@ -6553,6 +6552,7 @@ mod tests {
             alpha_modifier: alpha_modifier::AlphaModifierState::default(),
             viewporter: viewporter::ViewporterState::default(),
             fractional_scale: fractional_scale::FractionalScaleState::default(),
+            output_power: output_power::OutputPowerState::default(),
             xdg_dialog: xdg_dialog::XdgDialogState::default(),
             toplevel_tags: xdg_toplevel_tag::ToplevelTagState::default(),
             idle: idle::IdleAuthority::default(),

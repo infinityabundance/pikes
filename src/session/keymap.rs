@@ -291,19 +291,18 @@ impl KeymapState {
         }
     }
 
-    fn ensure_default(&mut self) -> Result<(), &'static str> {
-        if self.active.is_none() {
-            let descriptor = KeymapDescriptor::new(DEFAULT_KEYMAP_TEXT.as_bytes())?;
-            self.active = Some(descriptor);
-            self.generation = self.generation.max(1);
-        }
-        Ok(())
-    }
-
     pub(super) fn descriptor(&mut self) -> Option<&KeymapDescriptor> {
-        if let Err(reason) = self.ensure_default() {
-            self.last_error = Some(reason);
-            return None;
+        if self.active.is_none() {
+            match KeymapDescriptor::new(DEFAULT_KEYMAP_TEXT.as_bytes()) {
+                Ok(descriptor) => {
+                    self.active = Some(descriptor);
+                    self.generation = self.generation.max(1);
+                }
+                Err(reason) => {
+                    self.last_error = Some(reason);
+                    return None;
+                }
+            }
         }
         self.active.as_ref()
     }

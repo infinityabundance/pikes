@@ -55,8 +55,8 @@ use wayland_protocols::xdg::shell::server::xdg_wm_base::{self, XdgWmBase};
 
 use super::{
     bounded_label, bump, retain_other_connections, selection, DecorationRecord, LayerSurfaceRecord,
-    LockRequestDecision, PikesClientData, SessionState, XdgRoleKind, XdgSurfaceRecord,
-    MAX_APP_ID_BYTES, MAX_TITLE_BYTES,
+    LockRequestDecision, PikesClientData, SessionLockPhase, SessionState, XdgRoleKind,
+    XdgSurfaceRecord, MAX_APP_ID_BYTES, MAX_TITLE_BYTES,
 };
 use crate::core::input::{
     InputDelta, InputResult, InputState, Modifiers, SerialProvenance, MAX_INPUT_REGION_RECTS,
@@ -1645,13 +1645,6 @@ impl SessionState {
         }
     }
 
-    pub(super) fn adapter_key_next_deadline(&self) -> Option<Instant> {
-        self.adapter_key_held
-            .iter()
-            .map(|entry| entry.deadline)
-            .min()
-    }
-
     /// Atomic authorized layout-independent text transaction scoped to the
     /// focused ordinary client connection: send each bounded ONE_LEVEL phase
     /// keymap and deterministic zero modifier state, deliver every resolved
@@ -2902,7 +2895,12 @@ dispatch_request_destroyed!(
                 surface,
                 output,
             } => {
-                if data.rejected || !state.lock_owner_object_is(&lock.id()) {
+                let owner_matches = state.lock_owner_object.as_ref() == Some(&lock.id())
+                    && matches!(
+                        state.lock_phase,
+                        SessionLockPhase::Engaging | SessionLockPhase::Locked
+                    );
+                if data.rejected || !owner_matches {
                     lock.post_error(
                         ext_session_lock_v1::Error::InvalidUnlock,
                         "session lock is not active",

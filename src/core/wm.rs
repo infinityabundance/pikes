@@ -165,27 +165,6 @@ pub enum IdleInhibitMode {
     Fullscreen,
 }
 
-impl IdleInhibitMode {
-    pub fn from_u8(value: u8) -> Option<Self> {
-        match value {
-            0 => Some(Self::None),
-            1 => Some(Self::Always),
-            2 => Some(Self::Focus),
-            3 => Some(Self::Fullscreen),
-            _ => None,
-        }
-    }
-
-    pub fn as_u8(self) -> u8 {
-        match self {
-            Self::None => 0,
-            Self::Always => 1,
-            Self::Focus => 2,
-            Self::Fullscreen => 3,
-        }
-    }
-}
-
 /// Validated authority-owned pre-map placement policy for one new toplevel.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct WindowPolicy {

@@ -16366,6 +16366,65 @@ IPC request coverage baseline (D224)
   `dpms_lock_scene_precedence_locked_control_and_unlock_blank`),
   `tests/hypr_ipc_adapter.rs`
   (`hypr_ipc_dpms_dispatch_maps_closed_forms_and_rejects_invalid`,
-  `hypr_ipc_dpms_dispatch_follows_existing_locked_refusal`,
+  (`hypr_ipc_dpms_dispatch_follows_existing_locked_refusal`,
   `hypr_ipc_dpms_monitor_status_tracks_authority_state`), and the
   `src/compat_adapter/hypr_ipc.rs` state-parser unit tests.
+
+## 149. Bounded `zwlr_output_power_manager_v1` (v1) authority support (D303)
+
+- **Global and version.** The authority advertises
+  `zwlr_output_power_manager_v1` at version **1** alongside the other authority
+  globals (`src/session/output_power.rs`, registered in both display
+  constructors). The manager object holds no authority state and binds without
+  requiring a live output; `get_output_power(id, output)` names the target
+  `wl_output`. `destroy` on the manager is a valid no-op leaving existing
+  `zwlr_output_power_v1` objects valid and able to receive mode updates, and
+  rebinding works.
+- **Creation, validation and bounds.** `get_output_power` validates that the
+  `wl_output` is alive and bound by the requesting connection using the same
+  `output_valid` helper as screencopy. A dead, foreign or unbound output leaves
+  the new object inert without a protocol error because the protocol defines no
+  request error code. At most 32 live power-control objects are tracked
+  session-wide and 8 per connection; an over-limit creation also leaves the
+  new object inert without accumulating state. An inert object ignores
+  `set_mode` and still accepts `destroy` silently. `destroy` removes only that
+  object; client disconnect drops that connection's records; the single fixed
+  output is not client-triggerable for destruction.
+- **`mode` event and truthful state.** On successful creation the new object
+  immediately receives the current `mode` event (`On` = 1 when authority DPMS
+  is enabled, `Off` = 0 when blanked). `set_mode` accepts only `Off`/`On`
+  (`WEnum::Value`); unknown wire enum values are ignored as a no-op without a
+  protocol error. `On` maps to `SessionState::set_dpms(true)` and `Off` to
+  `set_dpms(false)`. After any successful state change the new mode is
+  broadcast to every live power-control object (including the requester),
+  including changes made through `omarchy-dpms`; a no-op `set_mode` still
+  sends the truthful current mode to the requester without bumping state
+  generation again.
+- **Single DPMS implementation.** There is no parallel DPMS model: the
+  protocol reaches the existing `set_dpms` implementation, so output blanking
+  (`DPMS_BLANK_SURFACE`), lock-scene precedence, retained commits while off,
+  `Hello` recovery blanking, `omarchy-dpms enable|disable|toggle`,
+  adapter `hl.dsp.dpms` and `dpms_status=1|0` all observe the same
+  `SessionCore::dpms_off` state machine. `set_mode` is accepted while the
+  session is locked and updates authority state and emits mode events, but
+  the secure lock scene remains what is presented (the lock scene takes
+  precedence over the DPMS blank); unlocking while off publishes the blank and
+  unlocking while on publishes the ordinary scene. Worker SIGKILL/replacement
+  while off recovers the DPMS blank without reconnecting clients and `set_mode`
+  `On` restores the retained ordinary scene over the original connections.
+- **Non-claims and status.** No physical monitor DPMS hardware control, no
+  multi-output or per-output state (Pikes has one fixed `HEADLESS-1` output),
+  no output-manager integration, no hypridle/sleep-lock integration and no
+  differential oracle claim against the pinned Hyprland binary. This section
+  supersedes D302's historical "no `zwlr_output_power_manager_v1`" non-claim
+  for current status while D302 remains a historical record. Verification:
+  `tests/output_power.rs`
+  (`output_power_global_version_bind_and_initial_mode`,
+  `output_power_set_mode_blanks_restores_broadcasts_noop_and_invalid_enum`,
+  `output_power_destroy_manager_semantics_and_initial_mode_while_blanked`,
+  `output_power_bounds_disconnect_cleanup_and_foreign_output_rejection`,
+  `output_power_lock_precedence_and_unlock_blank_or_scene`,
+  `output_power_worker_sigkill_while_off_recovers_blank_and_restores_scene`,
+  `output_power_control_command_and_set_mode_share_state`), the
+  `src/session/output_power.rs` mode/request-mapping unit test, and the
+  existing `tests/dpms.rs` coverage.

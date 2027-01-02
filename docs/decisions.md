@@ -23453,3 +23453,49 @@ Omarchy edit, no diagnose schema change (`field_count=76`), no minification.
   `zwlr_output_power_manager_v1`, no hypridle integration, no Lua
   `hl.dispatch(hl.dsp.dpms(...))` wrapper, no differential oracle claim;
   `requirements-v3.tsv`, `lab/budgets.env` and ceilings untouched.
+
+## D303 — Bounded `zwlr_output_power_manager_v1` over the single DPMS state
+
+- **Decision.** Advertise `zwlr_output_power_manager_v1` v1 from Smithay's
+  pinned `wayland_protocols_wlr` reexport (no new dependency; `wayland-protocols
+  -wlr` dev feature gains `server` for test interfaces; lock packages stay
+  125, deps 64/70) in new `src/session/output_power.rs`. `get_output_power`
+  validates a live same-connection `wl_output` with the shared screencopy
+  `output_valid` helper, bounds 32 session-wide / 8 per connection, sends the
+  current `mode` (`On`/`Off`) immediately, and leaves invalid/over-limit
+  objects inert without protocol errors (none defined). `set_mode` maps
+  `On`/`Off` through the single `SessionState::set_dpms` implementation, so
+  control `omarchy-dpms`, adapter `hl.dsp.dpms`, lock precedence,
+  retained commits, worker recovery and `dpms_status` remain one state
+  machine; successful changes broadcast `mode` to every live power object and
+  no-op `set_mode` re-sends the truthful current mode without a generation bump.
+  Unknown enums are ignored without error; `destroy`, manager `destroy`,
+  disconnect and inert objects follow sibling bounded-protocol conventions.
+  This supersedes D302's non-claim for the protocol while D302 remains the
+  historical record of the DPMS implementation.
+- **Acceptance.** New `tests/output_power.rs` (7 real `wayland-client`
+  protocol tests + shared common tests): creation sends current mode, Off
+  blanks to exact black while On restores exact prior pixels, broadcast to a
+  second object, no-op set_mode truthfulness, invalid output/disconnect/bounds,
+  lock precedence while off/on, worker SIGKILL recovery and control-command
+  interop. Module unit test for mode/request mapping. Fresh orchestrator gates:
+  fmt PASS (`fmt-1798872430`); focused (`shell-1798872435`): output_power 10/0,
+  dpms 6/0, `--lib session` 59/0, `--lib core` 164/0; full `./lab/run test`
+  1,262 passed / 0 failed / 61 ignored (`test-1798872437`); budget PASS
+  (`budget-1798872510`): authority 52,379/52,400, renderer 2,399/2,400,
+  adapter Rust 13,439/13,450, Lua shim 2,244/2,250, deployment 72,730/72,800,
+  authority stripped 4,217,280/4,700,000 B, deployment stripped
+  5,946,048/6,650,000 B, RSS 5,384/6,656 KiB, idle 0/0, deps 64/70/125;
+  consumer audit PASS (`shell-1798872518`, rows=107 citations=188
+  content_matches=107 citation_matches=188 evidence_symbols=50
+  uncovered_dynamic=0 uncovered_companion=0).
+- **Consolidation required for budget.** Authority headroom was 57 lines;
+  same-behaviour consolidation freed ~84 lines (`InputInhibitMode` dead
+  conversions, inline status/deadline/input-source wrappers, `selection`
+  wrapper, duplicate handle-init branches, shared lock takeover lookup,
+  `layer_ref_matches` reuse, capture/idle/presenter helpers) while the new
+  120-line module and integration added ~120; authority 52,343 → 52,379.
+- **Non-claims.** No physical monitor DPMS hardware, no multi-output or
+  output-manager, no hypridle/sleep integration, no differential oracle claim;
+  `requirements-v3.tsv`, `lab/budgets.env` and ceilings untouched. No manifest
+  change (Q79 already Implemented; companion integration unchanged).

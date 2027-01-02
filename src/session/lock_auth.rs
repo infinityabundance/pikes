@@ -63,26 +63,22 @@ impl SessionState {
         }
     }
 
-    fn has_takeover_authorization(&self, pid: u32, uid: u32, now: Instant) -> bool {
+    fn takeover_authorization_index(&self, pid: u32, uid: u32, now: Instant) -> Option<usize> {
         self.lock_takeover_authorizations
-            .iter()
-            .any(|authorization| {
-                authorization.pid == pid
-                    && authorization.uid == uid
-                    && now <= authorization.deadline
-            })
-    }
-
-    fn consume_takeover_authorization(&mut self, pid: u32, uid: u32, now: Instant) -> bool {
-        let Some(index) = self
-            .lock_takeover_authorizations
             .iter()
             .position(|authorization| {
                 authorization.pid == pid
                     && authorization.uid == uid
                     && now <= authorization.deadline
             })
-        else {
+    }
+
+    fn has_takeover_authorization(&self, pid: u32, uid: u32, now: Instant) -> bool {
+        self.takeover_authorization_index(pid, uid, now).is_some()
+    }
+
+    fn consume_takeover_authorization(&mut self, pid: u32, uid: u32, now: Instant) -> bool {
+        let Some(index) = self.takeover_authorization_index(pid, uid, now) else {
             return false;
         };
         self.lock_takeover_authorizations.remove(index);
