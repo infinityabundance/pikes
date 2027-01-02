@@ -26,28 +26,24 @@ fn expand_tile_rect(rect: TileRect, by: i32) -> TileRect {
     let x0 = (i64::from(rect.x) - by).clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
     let y0 = (i64::from(rect.y) - by).clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
     let width = (i64::from(rect.width) + by * 2).clamp(0, i64::from(u32::MAX)) as u32;
-    let height = (i64::from(rect.height) + by * 2).clamp(0, i64::from(u32::MAX)) as u32;
-    TileRect::new(x0, y0, width, height)
+    TileRect::new(
+        x0,
+        y0,
+        width,
+        (i64::from(rect.height) + by * 2).clamp(0, i64::from(u32::MAX)) as u32,
+    )
 }
 
 impl SessionState {
-    pub(super) fn output_width(&self) -> u32 {
-        self.config.output_width
-    }
-
-    pub(super) fn output_height(&self) -> u32 {
-        self.config.output_height
-    }
-
     pub(super) fn usable_area_for(&self, layers: &LayerRegistry) -> TileRect {
-        match layers.usable_area(self.output_width(), self.output_height()) {
+        match layers.usable_area(self.config.output_width, self.config.output_height) {
             Ok(rect) => TileRect::new(rect.x, rect.y, rect.width, rect.height),
-            Err(_) => TileRect::new(0, 0, self.output_width(), self.output_height()),
+            Err(_) => TileRect::new(0, 0, self.config.output_width, self.config.output_height),
         }
     }
 
     pub(super) fn wm_output_rect(&self) -> TileRect {
-        TileRect::new(0, 0, self.output_width(), self.output_height())
+        TileRect::new(0, 0, self.config.output_width, self.config.output_height)
     }
 
     fn wm_geometry(&self) -> (TileRect, TileRect) {
@@ -62,7 +58,7 @@ impl SessionState {
     }
 
     fn wm_input_ready(&self) -> bool {
-        self.wm_unlocked() && !self.input.lock_active()
+        self.wm_unlocked() && !self.input.lock_active
     }
 
     /// Predicted actual ordinary focus for a tentative WM state: the
@@ -75,7 +71,7 @@ impl SessionState {
         if !preview && self.session_locked() {
             return false;
         }
-        if !preview && (self.input.lock_active() || self.lock_phase != SessionLockPhase::Unlocked) {
+        if !preview && (self.input.lock_active || self.lock_phase != SessionLockPhase::Unlocked) {
             return false;
         }
         let root = self.hierarchy.root_of(key).unwrap_or(key);
@@ -102,11 +98,11 @@ impl SessionState {
     /// displayed effective workspace only when it also owns effective seat
     /// keyboard focus (unlocked; no layer, panel, popup or focus-grab override).
     pub(super) fn focused_window(&self) -> Option<SurfaceKey> {
-        if self.session_locked() || self.input.lock_active() {
+        if self.session_locked() || self.input.lock_active {
             return None;
         }
         let key = self.wm.focused()?;
-        (self.input.keyboard_focus() == Some(key)
+        (self.input.keyboard_focus == Some(key)
             && self.wm.workspace_is_visible(self.wm.workspace_of(key)?))
         .then_some(key)
     }
@@ -120,11 +116,6 @@ impl SessionState {
         }
     }
 
-    fn wm_rect_for_in(&self, wm: &Wm, layers: &LayerRegistry, key: SurfaceKey) -> Option<TileRect> {
-        let area = self.usable_area_for(layers);
-        wm.rect_for(key, self.wm_output_rect(), area)
-    }
-
     pub(super) fn wm_layer_for_in(
         &self,
         wm: &Wm,
@@ -132,7 +123,7 @@ impl SessionState {
         key: SurfaceKey,
         base: Layer,
     ) -> Option<Layer> {
-        let tile = self.wm_rect_for_in(wm, layers, key)?;
+        let tile = wm.rect_for(key, self.wm_output_rect(), self.usable_area_for(layers))?;
         if tile.is_empty() {
             return None;
         }
@@ -142,13 +133,14 @@ impl SessionState {
         layer.tile_width = tile.width;
         layer.tile_height = tile.height;
         layer.border = self.wm_border_style(wm, key);
+        self.apply_viewport_layer(&mut layer);
         Some(layer)
     }
 
     /// Canonical border ring style for one WM window (none for fullscreen or
     /// zero-width borders; active/inactive focus color otherwise).
     pub(super) fn wm_border_style(&self, wm: &Wm, key: SurfaceKey) -> BorderStyle {
-        let cfg = wm.config();
+        let cfg = wm.config;
         let border_size = wm.window_border_size(key);
         if wm.is_fullscreen(key) || border_size == 0 {
             return BorderStyle::default();
@@ -173,8 +165,12 @@ impl SessionState {
         if !surface.mapped {
             return None;
         }
-        let rect =
-            compute_geometry(&surface.state, self.output_width(), self.output_height()).ok()?;
+        let rect = compute_geometry(
+            &surface.state,
+            self.config.output_width,
+            self.config.output_height,
+        )
+        .ok()?;
         if rect.is_empty() {
             return None;
         }
@@ -184,6 +180,7 @@ impl SessionState {
         layer.tile_width = rect.width;
         layer.tile_height = rect.height;
         layer.border = BorderStyle::default();
+        self.apply_viewport_layer(&mut layer);
         Some(layer)
     }
 
@@ -202,10 +199,6 @@ impl SessionState {
         removals: &BTreeSet<SurfaceKey>,
     ) -> Vec<Layer> {
         self.build_visible_layers_with(wm, layers, &self.hierarchy, commits, removals)
-    }
-
-    pub(super) fn wm_visible_layers_for(&self, wm: &Wm, commits: &[Layer]) -> Vec<Layer> {
-        self.visible_layers_for(wm, &self.layer_stack, commits, &BTreeSet::new())
     }
 
     pub(super) fn wm_note_scene_accepted(
@@ -268,9 +261,11 @@ impl SessionState {
                 let Some(surface) = layers.get(key) else {
                     continue;
                 };
-                let Ok(rect) =
-                    compute_geometry(&surface.state, self.output_width(), self.output_height())
-                else {
+                let Ok(rect) = compute_geometry(
+                    &surface.state,
+                    self.config.output_width,
+                    self.config.output_height,
+                ) else {
                     continue;
                 };
                 if rect.is_empty() {
@@ -600,7 +595,7 @@ impl SessionState {
             return;
         }
         self.input.cancel_pointer_interaction_for(key);
-        if self.core.lock_active() && self.lock_phase != SessionLockPhase::Unlocked {
+        if self.core.lock_active && self.lock_phase != SessionLockPhase::Unlocked {
             let (output, area) = self.wm_geometry();
             let mut candidate = self.wm.clone();
             let changed = candidate.remove_window_in(key, output, area);
@@ -664,7 +659,7 @@ impl SessionState {
         if !self.config.wm_enabled {
             return;
         }
-        if self.core.lock_active() {
+        if self.core.lock_active {
             return;
         }
         self.wm_commands = self.wm_commands.saturating_add(1);
@@ -701,7 +696,7 @@ impl SessionState {
                                 None => self.wm.focused(),
                             };
                             if let Some(key) = key {
-                                self.request_window_policy_eval(key);
+                                self.request_window_policy_eval_with(key, false, false, false);
                             }
                         }
                     }
@@ -716,7 +711,7 @@ impl SessionState {
 
     fn pointer_binding_action(&self, button: u32) -> Option<BindingAction> {
         if !self.wm_input_ready()
-            || !self.adapter.bindings_active()
+            || !self.adapter.bindings.installed
             || self.input.focus_grab_active()
             || self.hierarchy.topmost_grabbing_popup().is_some()
         {
@@ -729,7 +724,7 @@ impl SessionState {
         };
         let depressed = self
             .keymap
-            .canonical_modifiers(self.input.modifiers().depressed);
+            .canonical_modifiers(self.input.modifiers.depressed);
         let (action, options) = self.adapter.match_pointer_binding(keycode, depressed)?;
         if options & BINDING_OPTION_MOUSE == 0 {
             return None;
@@ -747,7 +742,7 @@ impl SessionState {
         py: i32,
         border_path: bool,
     ) -> Option<(SurfaceKey, TileRect, bool)> {
-        if let Some(target) = self.input.pointer_focus() {
+        if let Some(target) = self.input.pointer_focus {
             let root = self.hierarchy.root_of(target).unwrap_or(target);
             if !self.wm.contains(root) || !self.wm.is_visible(root) {
                 return None;
@@ -759,7 +754,7 @@ impl SessionState {
                 return None;
             }
         }
-        let config = self.wm.config();
+        let config = self.wm.config;
         let grab = if config.resize_on_border {
             config
                 .border_size
@@ -873,7 +868,7 @@ impl SessionState {
             start_y: geometry.y,
             start_width: geometry.width,
             start_height: geometry.height,
-            threshold_reached: self.wm.config().drag_threshold == 0,
+            threshold_reached: self.wm.config.drag_threshold == 0,
         });
         self.input.mark_consumed_pointer_button(button);
         self.bump_state_generation();
@@ -927,7 +922,7 @@ impl SessionState {
                 _ => false,
             }
         } else {
-            let config = self.wm.config();
+            let config = self.wm.config;
             if !config.resize_on_border || self.input.keyboard_focus_is_layer() {
                 return false;
             }
@@ -957,17 +952,8 @@ impl SessionState {
         }
     }
 
-    /// Topmost window under the release pointer as a candidate tiled drop
-    /// target; the WM drop command atomically validates both source and target
-    /// eligibility, so an ineligible topmost window refuses rather than seeing
-    /// through to a tile underneath.
-    fn pointer_tiled_drop_target(&self, px: i32, py: i32) -> Option<SurfaceKey> {
-        self.pointer_hit_window(px, py, false)
-            .map(|(target, _, _)| target)
-    }
-
     pub(super) fn pointer_interaction_end_button(&mut self, button: u32) -> bool {
-        let Some(state) = self.input.pointer_interaction() else {
+        let Some(state) = self.input.pointer_interaction else {
             return false;
         };
         if state.button != button {
@@ -976,7 +962,7 @@ impl SessionState {
         self.input.end_pointer_interaction();
         if state.tiled && !state.resize && state.threshold_reached && self.wm_input_ready() {
             let (px, py) = self.input.pointer_position();
-            if let Some(target) = self.pointer_tiled_drop_target(px, py) {
+            if let Some((target, _, _)) = self.pointer_hit_window(px, py, false) {
                 self.wm_handle_command(WmCommand::DropWindow {
                     window: state.surface,
                     target,
@@ -991,7 +977,7 @@ impl SessionState {
     /// Apply bounded physical pointer motion to the active interactive move or
     /// resize with transactional WM geometry updates.
     pub(super) fn pointer_interaction_motion(&mut self, px: i32, py: i32) {
-        let Some(mut state) = self.input.pointer_interaction() else {
+        let Some(mut state) = self.input.pointer_interaction else {
             return;
         };
         let mode_ok = if state.tiled {
@@ -1010,7 +996,7 @@ impl SessionState {
         if !state.threshold_reached {
             let dx = i64::from(px) - i64::from(state.start_pointer_x);
             let dy = i64::from(py) - i64::from(state.start_pointer_y);
-            let threshold = i64::from(self.wm.config().drag_threshold);
+            let threshold = i64::from(self.wm.config.drag_threshold);
             if dx.saturating_mul(dx).saturating_add(dy.saturating_mul(dy))
                 <= threshold.saturating_mul(threshold)
             {
@@ -1075,18 +1061,22 @@ impl SessionState {
             let mut top = i64::from(state.start_y);
             let mut bottom = top.saturating_add(i64::from(state.start_height));
             if state.edges & POINTER_EDGE_RIGHT != 0 {
-                let min_right = left.saturating_add(1).min(area_r);
-                right = right.saturating_add(dx).clamp(min_right, area_r);
+                right = right
+                    .saturating_add(dx)
+                    .clamp(left.saturating_add(1).min(area_r), area_r);
             } else if state.edges & POINTER_EDGE_LEFT != 0 {
-                let max_left = right.saturating_sub(1).max(area_l);
-                left = left.saturating_add(dx).clamp(area_l, max_left);
+                left = left
+                    .saturating_add(dx)
+                    .clamp(area_l, right.saturating_sub(1).max(area_l));
             }
             if state.edges & POINTER_EDGE_BOTTOM != 0 {
-                let min_bottom = top.saturating_add(1).min(area_b);
-                bottom = bottom.saturating_add(dy).clamp(min_bottom, area_b);
+                bottom = bottom
+                    .saturating_add(dy)
+                    .clamp(top.saturating_add(1).min(area_b), area_b);
             } else if state.edges & POINTER_EDGE_TOP != 0 {
-                let max_top = bottom.saturating_sub(1).max(area_t);
-                top = top.saturating_add(dy).clamp(area_t, max_top);
+                top = top
+                    .saturating_add(dy)
+                    .clamp(area_t, bottom.saturating_sub(1).max(area_t));
             }
             let mut width =
                 (right - left).clamp(1, i64::from(area.width.min(MAX_FLOAT_DIMENSION))) as u32;
@@ -1168,17 +1158,13 @@ impl SessionState {
         }
     }
 
-    fn request_window_policy_eval(&mut self, key: SurfaceKey) {
-        self.request_window_policy_eval_with(key, false, false, false);
-    }
-
     /// Bounded rule-change re-evaluation: refresh existing windows through the
     /// same one-window policy request/fallback path (at most the existing
     /// `MAX_PENDING_EVALS` in flight). Runtime named-rule updates use full
     /// evaluation; hot reload re-evaluates only the D234 closed properties to
     /// preserve the existing D201/§129 reload contract.
     pub(super) fn request_window_policy_eval_all(&mut self, props_only: bool) {
-        if !self.wm_unlocked() || !self.adapter.connection_active() {
+        if !self.wm_unlocked() || !self.adapter.connection.is_some() {
             return;
         }
         for key in self.wm.window_keys() {
@@ -1215,10 +1201,10 @@ impl SessionState {
         allow_empty_rules: bool,
     ) {
         let rules_ready =
-            self.adapter.rules_active() || (allow_empty_rules && self.adapter.connection_active());
+            self.adapter.rules_active() || (allow_empty_rules && self.adapter.connection.is_some());
         if !self.wm_unlocked() || !rules_ready || !self.wm.contains(key) {
             if placement {
-                self.adapter.note_policy_unsupported(1);
+                bump(&mut self.adapter.policy_unsupported, 1);
             }
             return;
         }
@@ -1226,7 +1212,7 @@ impl SessionState {
             self.adapter
                 .note_policy_fallback(adapter_ipc::PolicyFallback::Full);
             if placement {
-                self.adapter.note_policy_unsupported(1);
+                bump(&mut self.adapter.policy_unsupported, 1);
             }
             return;
         }
@@ -1234,12 +1220,12 @@ impl SessionState {
         if placement && window.is_none() {
             // The deferred rule needed real dimensions and they never arrived:
             // stay explicit instead of silently dropping or guessing.
-            self.adapter.note_policy_unsupported(1);
+            bump(&mut self.adapter.policy_unsupported, 1);
             return;
         }
         let token = self.next_policy_token.max(1);
         self.next_policy_token = token.saturating_add(1).max(1);
-        let generation = self.adapter.bindings_generation();
+        let generation = self.adapter.bindings.generation;
         let workspace_index = self.wm.workspace_of(key);
         let workspace = (workspace_index.unwrap_or(0) + 1) as u32;
         let (class, title) = {
@@ -1253,7 +1239,7 @@ impl SessionState {
             .filter(|tag| !tag.ends_with('*'))
             .cloned()
             .collect();
-        let (monitor_w, monitor_h) = (self.output_width(), self.output_height());
+        let (monitor_w, monitor_h) = (self.config.output_width, self.config.output_height);
         if self.adapter.queue_policy_eval_request(
             token, generation, workspace, &class, &title, &tags, monitor_w, monitor_h, window,
         ) {
@@ -1268,12 +1254,12 @@ impl SessionState {
                 placement,
                 props_only,
             });
-            self.adapter.note_policy_eval_request();
+            bump(&mut self.adapter.policy_eval_requests, 1);
         } else {
             self.adapter
                 .note_policy_fallback(adapter_ipc::PolicyFallback::QueueFull);
             if placement {
-                self.adapter.note_policy_unsupported(1);
+                bump(&mut self.adapter.policy_unsupported, 1);
             }
         }
     }
@@ -1338,6 +1324,7 @@ impl SessionState {
         }
         let wm_ref = candidate.as_ref().unwrap_or(&self.wm);
         Self::apply_layer_tile(&mut layer, wm_ref.rect_for(key, output, area));
+        self.apply_viewport_layer(&mut layer);
         let (layer_w, layer_h) = (layer.width, layer.height);
         match self.core.reduce(Event::RetainCommit { layer }) {
             Ok(effects) => {
@@ -1413,7 +1400,7 @@ impl SessionState {
                         + Duration::from_millis(adapter_ipc::POLICY_DEADLINE_MS),
                     hierarchy: false,
                 });
-                self.adapter.note_policy_request();
+                bump(&mut self.adapter.policy_requests, 1);
                 self.bump_state_generation();
                 return;
             }
@@ -1469,7 +1456,7 @@ impl SessionState {
             deadline: Instant::now() + Duration::from_millis(adapter_ipc::POLICY_DEADLINE_MS),
             hierarchy: true,
         });
-        self.adapter.note_policy_request();
+        bump(&mut self.adapter.policy_requests, 1);
         self.bump_state_generation();
         if geometry_changed {
             self.bump_layout_generation();
@@ -1480,13 +1467,13 @@ impl SessionState {
     fn wm_queue_policy_request(&mut self, key: SurfaceKey) -> Option<(u64, u64)> {
         let token = self.next_policy_token.max(1);
         self.next_policy_token = token.saturating_add(1).max(1);
-        let generation = self.adapter.bindings_generation();
+        let generation = self.adapter.bindings.generation;
         let workspace = (self.wm.effective_workspace() + 1) as u32;
         let (class, title) = {
             let (class, title) = self.window_labels(key);
             (class.to_string(), title.to_string())
         };
-        let (monitor_w, monitor_h) = (self.output_width(), self.output_height());
+        let (monitor_w, monitor_h) = (self.config.output_width, self.config.output_height);
         if self.adapter.queue_policy_request(
             token, generation, workspace, &class, &title, monitor_w, monitor_h,
         ) {
@@ -1534,7 +1521,7 @@ impl SessionState {
         self.complete_callbacks_now(old.callbacks);
         self.presentation_discard_all(old.feedback);
         self.release_snapshot(old.layer.snapshot);
-        self.adapter.note_policy_coalesced();
+        bump(&mut self.adapter.policy_coalesced, 1);
         self.bump_state_generation();
     }
 
@@ -1601,7 +1588,8 @@ impl SessionState {
         let wm_ref = candidate.as_ref().unwrap_or(&self.wm);
         let placed = Self::apply_layer_tile(&mut layer, wm_ref.rect_for(key, output, area));
         let visible = wm_ref.is_visible(key) && placed;
-        let desired = self.wm_visible_layers_for(wm_ref, &[layer]);
+        let desired =
+            self.visible_layers_for(wm_ref, &self.layer_stack, &[layer], &BTreeSet::new());
         let (layer_w, layer_h) = (layer.width, layer.height);
         let before_generation = self.core.scene_generation;
         let before_coalesced = self.core.scene_coalesced;
@@ -1648,10 +1636,10 @@ impl SessionState {
             .position(|pending| pending.token == reply.token)
         {
             let generation_matches = reply.generation == self.pending_maps[index].generation
-                && reply.generation == self.adapter.bindings_generation();
+                && reply.generation == self.adapter.bindings.generation;
             let unlocked = !self.session_locked();
-            if !generation_matches || !unlocked || !self.adapter.connection_active() {
-                self.adapter.note_policy_stale();
+            if !generation_matches || !unlocked || !self.adapter.connection.is_some() {
+                bump(&mut self.adapter.policy_stale, 1);
                 let pending = self.pending_maps.remove(index);
                 self.adapter
                     .note_policy_fallback(adapter_ipc::PolicyFallback::Stale);
@@ -1661,8 +1649,11 @@ impl SessionState {
             let pending = self.pending_maps.remove(index);
             let key = pending.key;
             let deferred = reply.deferred;
-            self.adapter.note_policy_ok();
-            self.adapter.note_policy_unsupported(reply.unsupported);
+            bump(&mut self.adapter.policy_ok, 1);
+            bump(
+                &mut self.adapter.policy_unsupported,
+                u64::from(reply.unsupported),
+            );
             self.bump_state_generation();
             self.wm_finish_pending_map(pending, Some(&reply.policy));
             if deferred {
@@ -1671,7 +1662,7 @@ impl SessionState {
                     // window dimensions; never a guessed placement.
                     self.request_window_policy_eval_with(key, true, false, false);
                 } else {
-                    self.adapter.note_policy_unsupported(1);
+                    bump(&mut self.adapter.policy_unsupported, 1);
                 }
             }
             return;
@@ -1681,35 +1672,38 @@ impl SessionState {
             .iter()
             .position(|pending| pending.token == reply.token)
         else {
-            self.adapter.note_policy_stale();
+            bump(&mut self.adapter.policy_stale, 1);
             return;
         };
         let generation_matches = reply.generation == self.pending_evals[index].generation
-            && reply.generation == self.adapter.bindings_generation();
+            && reply.generation == self.adapter.bindings.generation;
         let unlocked = !self.session_locked();
         let pending = self.pending_evals.remove(index);
         if !generation_matches
             || !unlocked
-            || !self.adapter.connection_active()
+            || !self.adapter.connection.is_some()
             || !self.wm.contains(pending.key)
         {
             if pending.placement {
-                self.adapter.note_policy_unsupported(1);
+                bump(&mut self.adapter.policy_unsupported, 1);
             }
-            self.adapter.note_policy_stale();
+            bump(&mut self.adapter.policy_stale, 1);
             self.adapter
                 .note_policy_fallback(adapter_ipc::PolicyFallback::Stale);
             return;
         }
-        self.adapter.note_policy_eval_ok();
-        self.adapter.note_policy_unsupported(reply.unsupported);
+        bump(&mut self.adapter.policy_eval_ok, 1);
+        bump(
+            &mut self.adapter.policy_unsupported,
+            u64::from(reply.unsupported),
+        );
         let placement_ok = pending.placement
             && !reply.deferred
             && pending.workspace == self.wm.workspace_of(pending.key);
         if pending.placement && !placement_ok {
             // The deferred rule could not resolve or the window moved away:
             // keep the outcome explicit rather than applying elsewhere.
-            self.adapter.note_policy_unsupported(1);
+            bump(&mut self.adapter.policy_unsupported, 1);
         }
         let had_pending = self.pending_target.is_some();
         let current_dims = self.window_policy_dims(pending.key);
@@ -1738,7 +1732,7 @@ impl SessionState {
         for pending in std::mem::take(&mut self.pending_evals) {
             self.adapter.note_policy_fallback(fallback);
             if pending.placement {
-                self.adapter.note_policy_unsupported(1);
+                bump(&mut self.adapter.policy_unsupported, 1);
             }
         }
     }
@@ -1766,7 +1760,7 @@ impl SessionState {
             let pending = self.pending_evals.remove(index);
             self.adapter.note_policy_fallback(fallback);
             if pending.placement {
-                self.adapter.note_policy_unsupported(1);
+                bump(&mut self.adapter.policy_unsupported, 1);
             }
         }
     }
@@ -1803,7 +1797,7 @@ impl SessionState {
             self.adapter
                 .note_policy_fallback(adapter_ipc::PolicyFallback::Timeout);
             if pending.placement {
-                self.adapter.note_policy_unsupported(1);
+                bump(&mut self.adapter.policy_unsupported, 1);
             }
         }
     }
@@ -1831,7 +1825,7 @@ impl SessionState {
             self.adapter
                 .note_policy_fallback(adapter_ipc::PolicyFallback::Client);
             if pending.placement {
-                self.adapter.note_policy_unsupported(1);
+                bump(&mut self.adapter.policy_unsupported, 1);
             }
         }
         let Some(index) = self
@@ -1927,11 +1921,16 @@ impl SessionState {
                 ),
                 _ => (0, 0, false),
             };
-            let active = self.wm.focused() == Some(key);
-            return self.wm_send_configure(key, width, height, active, fullscreen, tiled);
+            return self.wm_send_configure(
+                key,
+                width,
+                height,
+                self.wm.focused() == Some(key),
+                fullscreen,
+                tiled,
+            );
         }
-        let pending = self.wm_pending_mode(key);
-        self.wm_send_configure(key, 0, 0, false, pending, false)
+        self.wm_send_configure(key, 0, 0, false, self.wm_pending_mode(key), false)
     }
 
     /// Apply a client-requested mode through the shared reducer when it changes
@@ -1944,7 +1943,7 @@ impl SessionState {
                 .pending_target
                 .as_ref()
                 .is_some_and(|pending| pending.wm.contains(key));
-        let locked = self.core.lock_active();
+        let locked = self.core.lock_active;
         if !tracked {
             if self.config.wm_enabled && !locked {
                 let Some(id) = self.surfaces.get(&key).map(|surface| surface.id()) else {

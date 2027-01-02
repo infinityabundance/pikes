@@ -24,12 +24,13 @@
 //! - Manager `destroy` is a valid no-op: existing per-surface objects remain
 //!   valid and rebinding works.
 //! - Destroying the associated `wl_surface` releases the live association and
-//!   committed value; any later request (including `destroy`) on the still-live
-//!   object posts the protocol-defined `no_surface` (0) error on that object
-//!   resource and removes tracking. Client disconnect and resource teardown
-//!   silently drop records; other connections are unaffected.
-//! - Bounds: at most `MAX_ALPHA_RECORDS` (32) records session-wide and
-//!   `MAX_ALPHA_RECORDS_PER_CONNECTION` (8) per connection (including pending
+//!   committed value; any later non-destroy request on the still-live object
+//!   posts the protocol-defined `no_surface` (0) error on that object resource
+//!   while its tombstone stays until the object is destroyed. `destroy` is
+//!   silent cleanup. Client disconnect and resource teardown silently drop
+//!   records; other connections are unaffected.
+//! - Bounds: at most `MAX_SURFACE_OBJECT_RECORDS` (32) records session-wide and
+//!   `MAX_SURFACE_OBJECT_RECORDS_PER_CONNECTION` (8) per connection (including pending
 //!   destroy-revert and destroyed-surface tombstone records, which stay bounded
 //!   by the live client objects that own them). An over-limit creation leaves
 //!   the new object inert.
@@ -58,8 +59,6 @@
 //!   windows receive it when next presented. State is authority-owned and
 //!   survives presentation-worker replacement.
 
-use crate::RetainCompact;
-use smithay::reexports::wayland_server::backend::ObjectId;
 use smithay::reexports::wayland_server::{DataInit, Dispatch, GlobalDispatch, New, Resource};
 use wayland_protocols::wp::alpha_modifier::v1::server::wp_alpha_modifier_surface_v1::{
     self, WpAlphaModifierSurfaceV1,
@@ -71,24 +70,18 @@ use wayland_protocols::wp::alpha_modifier::v1::server::wp_alpha_modifier_v1::{
 use super::*;
 
 pub(super) const ALPHA_MODIFIER_VERSION: u32 = 1;
-const MAX_ALPHA_RECORDS: usize = 32;
-const MAX_ALPHA_RECORDS_PER_CONNECTION: usize = 8;
 pub(super) const DEFAULT_ALPHA_FACTOR: u32 = u32::MAX;
 
-pub(super) struct AlphaRecord {
-    connection: ConnectionId,
-    surface: SurfaceKey,
-    object: Option<ObjectId>,
-    surface_live: bool,
-    pending: u32,
-    committed: u32,
+pub(crate) struct AlphaModifierState {
+    pub(super) records: SurfaceObjectTable<u32>,
 }
 
-connection_owned!(AlphaRecord);
-
-#[derive(Default)]
-pub(crate) struct AlphaModifierState {
-    pub(super) records: Vec<AlphaRecord>,
+impl Default for AlphaModifierState {
+    fn default() -> Self {
+        Self {
+            records: SurfaceObjectTable::new(DEFAULT_ALPHA_FACTOR),
+        }
+    }
 }
 
 /// Combine a base layer opacity in thousandths with an alpha multiplier
@@ -102,96 +95,15 @@ pub(super) fn scale_opacity(base: u16, factor: u32) -> u16 {
 }
 
 impl AlphaModifierState {
-    fn live_index(&self, surface: SurfaceKey) -> Option<usize> {
-        self.records
-            .iter()
-            .position(|r| r.surface_live && r.surface == surface)
-    }
-
-    /// Attach an object to `surface`. Returns true on a duplicate creation (the
-    /// existing object stays attached and the new object is inert); an
-    /// over-limit creation leaves the new object inert and returns false.
-    fn attach(&mut self, connection: ConnectionId, surface: SurfaceKey, object: ObjectId) -> bool {
-        let live = self.live_index(surface);
-        if live.is_some_and(|index| self.records[index].object.is_some()) {
-            return true;
-        }
-        if !connection_capacity_allowed(
-            self.records.iter(),
-            connection,
-            MAX_ALPHA_RECORDS,
-            MAX_ALPHA_RECORDS_PER_CONNECTION,
-        ) {
-            return false;
-        }
-        match live {
-            Some(index) => self.records[index].object = Some(object),
-            None => self.records.push(AlphaRecord {
-                connection,
-                surface,
-                object: Some(object),
-                surface_live: true,
-                pending: DEFAULT_ALPHA_FACTOR,
-                committed: DEFAULT_ALPHA_FACTOR,
-            }),
-        }
-        false
-    }
-
-    /// Apply `set_multiplier` (`Some(factor)`) or `destroy` (`None`) to a
-    /// tracked object. Returns true when the object referred to a destroyed
-    /// surface, so the caller must post `no_surface` on the object resource.
-    fn touch(&mut self, connection: ConnectionId, object: &ObjectId, factor: Option<u32>) -> bool {
-        let Some(index) = self.records.iter().position(|record| {
-            record.connection == connection && record.object.as_ref() == Some(object)
-        }) else {
-            return false;
-        };
-        if !self.records[index].surface_live {
-            self.records.remove(index);
-            return true;
-        }
-        match factor {
-            Some(factor) => self.records[index].pending = factor,
-            None => {
-                self.records[index].object = None;
-                self.records[index].pending = DEFAULT_ALPHA_FACTOR;
-                if self.records[index].committed == DEFAULT_ALPHA_FACTOR {
-                    self.records.remove(index);
-                }
-            }
-        }
-        false
-    }
-
     pub(super) fn apply_commit(&mut self, surface: SurfaceKey) -> bool {
-        let Some(index) = self.live_index(surface) else {
+        let Some(index) = self.records.live_index(surface) else {
             return false;
         };
-        let record = &mut self.records[index];
-        let changed = record.committed != record.pending;
-        record.committed = record.pending;
-        if record.object.is_none() && record.committed == DEFAULT_ALPHA_FACTOR {
-            self.records.remove(index);
-        }
+        let entry = &mut self.records.entries[index];
+        let changed = entry.committed != entry.pending;
+        entry.committed = entry.pending;
+        self.records.trim(index);
         changed
-    }
-
-    pub(super) fn committed_factor(&self, surface: SurfaceKey) -> u32 {
-        self.live_index(surface)
-            .map_or(DEFAULT_ALPHA_FACTOR, |i| self.records[i].committed)
-    }
-
-    pub(super) fn forget_surface(&mut self, surface: SurfaceKey) {
-        for record in &mut self.records {
-            if record.surface_live && record.surface == surface {
-                record.surface_live = false;
-                record.pending = DEFAULT_ALPHA_FACTOR;
-                record.committed = DEFAULT_ALPHA_FACTOR;
-            }
-        }
-        self.records
-            .retain_compact(|record| record.surface_live || record.object.is_some());
     }
 }
 
@@ -215,7 +127,9 @@ dispatch_request!(
         };
         if state
             .alpha_modifier
+            .records
             .attach(data.connection, key, object.id())
+            == SurfaceAttach::Duplicate
             && manager.is_alive()
         {
             manager.post_error(
@@ -231,19 +145,30 @@ dispatch_request_destroyed!(
     wp_alpha_modifier_surface_v1::Request,
     super::ConnectionData,
     |state, _client, object, request, data, _dh, _data_init| {
-        let factor = match request {
+        let action = match request {
             wp_alpha_modifier_surface_v1::Request::SetMultiplier { factor } => Some(Some(factor)),
             wp_alpha_modifier_surface_v1::Request::Destroy => Some(None),
             _ => None,
         };
-        let Some(factor) = factor else {
+        let Some(action) = action else {
             return;
         };
-        if state
+        let dead = match state
             .alpha_modifier
-            .touch(data.connection, &object.id(), factor)
-            && object.is_alive()
+            .records
+            .locate(data.connection, &object.id())
         {
+            SurfaceLookup::Live(index) => {
+                match action {
+                    Some(factor) => state.alpha_modifier.records.entries[index].pending = factor,
+                    None => state.alpha_modifier.records.detach(index),
+                }
+                false
+            }
+            SurfaceLookup::DeadSurface => action.is_some(),
+            SurfaceLookup::Missing => false,
+        };
+        if dead && object.is_alive() {
             object.post_error(
                 wp_alpha_modifier_surface_v1::Error::NoSurface,
                 "wl_surface was destroyed",
@@ -251,24 +176,25 @@ dispatch_request_destroyed!(
         }
     },
     |state, _client_id, object, data| {
-        let id = object.id();
-        state.alpha_modifier.records.retain_compact(|record| {
-            !(record.connection == data.connection && record.object.as_ref() == Some(&id))
-        });
+        state
+            .alpha_modifier
+            .records
+            .forget_object(data.connection, &object.id());
     }
 );
 
 impl SessionState {
     pub(super) fn alpha_layer_opacity(&self, key: SurfaceKey, base: u16) -> u16 {
-        scale_opacity(base, self.alpha_modifier.committed_factor(key))
+        scale_opacity(base, self.alpha_modifier.records.committed(key))
     }
 
     /// Re-present an already-mapped surface after a state-only alpha multiplier
-    /// commit, reusing its retained snapshot and the existing atomic scene/WM
-    /// transaction path. Returns false when the surface is not mapped into the
-    /// retained scene (the factor applies at its next presentation).
+    /// or viewport commit, reusing its retained snapshot and the existing
+    /// atomic scene/WM transaction path. Returns false when the surface is not
+    /// mapped into the retained scene (the state applies at its next
+    /// presentation).
     pub(super) fn alpha_state_present(&mut self, key: SurfaceKey) -> bool {
-        if (self.core.lock_active() && self.lock_phase != SessionLockPhase::Unlocked)
+        if (self.core.lock_active && self.lock_phase != SessionLockPhase::Unlocked)
             || !self.core.scene.contains_key(&key)
             || (self.config.wm_enabled && !self.wm.contains(key))
         {
@@ -304,7 +230,11 @@ impl SessionState {
 
 #[cfg(test)]
 mod tests {
+    use super::super::protocol::{
+        MAX_SURFACE_OBJECT_RECORDS, MAX_SURFACE_OBJECT_RECORDS_PER_CONNECTION,
+    };
     use super::*;
+    use smithay::reexports::wayland_server::backend::ObjectId;
 
     #[test]
     fn opacity_formula_default_zero_mid_and_rounding() {
@@ -327,85 +257,141 @@ mod tests {
         };
         let object = ObjectId::null();
         let mut state = AlphaModifierState::default();
-        assert_eq!(state.committed_factor(surface), u32::MAX);
-        assert!(!state.attach(ConnectionId(1), surface, object.clone()));
-        assert!(state.attach(ConnectionId(1), surface, ObjectId::null()));
-        assert_eq!(state.records.len(), 1);
-        assert_eq!(state.records[0].object.as_ref(), Some(&object));
+        assert_eq!(state.records.committed(surface), u32::MAX);
+        assert_eq!(
+            state
+                .records
+                .attach(ConnectionId(1), surface, object.clone()),
+            SurfaceAttach::Attached
+        );
+        assert_eq!(
+            state
+                .records
+                .attach(ConnectionId(1), surface, ObjectId::null()),
+            SurfaceAttach::Duplicate
+        );
+        assert_eq!(state.records.entries.len(), 1);
+        assert_eq!(state.records.entries[0].object.as_ref(), Some(&object));
         // set_multiplier is pending until the surface commit.
-        assert!(!state.touch(ConnectionId(1), &object, Some(0x8000_0000)));
-        assert_eq!(state.committed_factor(surface), u32::MAX);
+        state.records.entries[0].pending = 0x8000_0000;
+        assert_eq!(state.records.committed(surface), u32::MAX);
         assert!(state.apply_commit(surface));
-        assert_eq!(state.committed_factor(surface), 0x8000_0000);
+        assert_eq!(state.records.committed(surface), 0x8000_0000);
         // destroy is a double-buffered revert to opaque applied on next commit.
-        assert!(!state.touch(ConnectionId(1), &object, None));
-        assert_eq!(state.committed_factor(surface), 0x8000_0000);
+        state.records.detach(0);
+        assert_eq!(state.records.committed(surface), 0x8000_0000);
         assert!(state.apply_commit(surface));
-        assert_eq!(state.committed_factor(surface), u32::MAX);
-        assert!(state.records.is_empty());
+        assert_eq!(state.records.committed(surface), u32::MAX);
+        assert!(state.records.entries.is_empty());
         // Recreation after destroy works and the fresh record starts opaque.
-        assert!(!state.attach(ConnectionId(1), surface, object.clone()));
-        assert!(!state.touch(ConnectionId(1), &object, Some(0)));
+        assert_eq!(
+            state
+                .records
+                .attach(ConnectionId(1), surface, object.clone()),
+            SurfaceAttach::Attached
+        );
+        state.records.entries[0].pending = 0;
         assert!(state.apply_commit(surface));
-        assert_eq!(state.committed_factor(surface), 0);
+        assert_eq!(state.records.committed(surface), 0);
         // Surface destruction makes later requests error and drops the value.
-        state.forget_surface(surface);
-        assert_eq!(state.committed_factor(surface), u32::MAX);
-        assert!(state.touch(ConnectionId(1), &object, Some(1)));
-        assert!(state.records.is_empty());
+        state.records.forget_surface(surface);
+        assert_eq!(state.records.committed(surface), u32::MAX);
+        assert_eq!(
+            state.records.locate(ConnectionId(1), &object),
+            SurfaceLookup::DeadSurface
+        );
+        assert_eq!(state.records.entries.len(), 1);
+        state.records.forget_object(ConnectionId(1), &object);
+        assert!(state.records.entries.is_empty());
         // Disconnect cleanup drops only that connection's records.
         let other = SurfaceKey {
             connection: ConnectionId(2),
             surface: 2,
         };
-        assert!(!state.attach(ConnectionId(1), surface, object.clone()));
-        assert!(!state.attach(ConnectionId(2), other, ObjectId::null()));
-        retain_other_connections(&mut state.records, ConnectionId(1));
-        assert_eq!(state.records.len(), 1);
-        assert_eq!(state.committed_factor(other), u32::MAX);
+        assert_eq!(
+            state
+                .records
+                .attach(ConnectionId(1), surface, object.clone()),
+            SurfaceAttach::Attached
+        );
+        assert_eq!(
+            state
+                .records
+                .attach(ConnectionId(2), other, ObjectId::null()),
+            SurfaceAttach::Attached
+        );
+        state.records.forget_connection(ConnectionId(1));
+        assert_eq!(state.records.entries.len(), 1);
+        assert_eq!(state.records.committed(other), u32::MAX);
     }
 
     #[test]
     fn state_bounds_are_per_connection_and_session_wide() {
         let mut state = AlphaModifierState::default();
-        for surface in 0..MAX_ALPHA_RECORDS_PER_CONNECTION {
+        for surface in 0..MAX_SURFACE_OBJECT_RECORDS_PER_CONNECTION {
             let key = SurfaceKey {
                 connection: ConnectionId(1),
                 surface: surface as u64,
             };
-            assert!(!state.attach(ConnectionId(1), key, ObjectId::null()));
+            assert_eq!(
+                state.records.attach(ConnectionId(1), key, ObjectId::null()),
+                SurfaceAttach::Attached
+            );
         }
         let over = SurfaceKey {
             connection: ConnectionId(1),
             surface: 99,
         };
-        assert!(!state.attach(ConnectionId(1), over, ObjectId::null()));
-        assert_eq!(state.records.len(), MAX_ALPHA_RECORDS_PER_CONNECTION);
+        assert_eq!(
+            state
+                .records
+                .attach(ConnectionId(1), over, ObjectId::null()),
+            SurfaceAttach::Inert
+        );
+        assert_eq!(
+            state.records.entries.len(),
+            MAX_SURFACE_OBJECT_RECORDS_PER_CONNECTION
+        );
         for connection in 2..=4u64 {
-            for surface in 0..MAX_ALPHA_RECORDS_PER_CONNECTION {
+            for surface in 0..MAX_SURFACE_OBJECT_RECORDS_PER_CONNECTION {
                 let key = SurfaceKey {
                     connection: ConnectionId(connection),
                     surface: surface as u64,
                 };
-                assert!(!state.attach(ConnectionId(connection), key, ObjectId::null()));
+                assert_eq!(
+                    state
+                        .records
+                        .attach(ConnectionId(connection), key, ObjectId::null()),
+                    SurfaceAttach::Attached
+                );
             }
         }
-        assert_eq!(state.records.len(), MAX_ALPHA_RECORDS);
+        assert_eq!(state.records.entries.len(), MAX_SURFACE_OBJECT_RECORDS);
         let fifth = SurfaceKey {
             connection: ConnectionId(5),
             surface: 1,
         };
-        assert!(!state.attach(ConnectionId(5), fifth, ObjectId::null()));
-        assert_eq!(state.records.len(), MAX_ALPHA_RECORDS);
-        retain_other_connections(&mut state.records, ConnectionId(1));
         assert_eq!(
-            state.records.len(),
-            MAX_ALPHA_RECORDS - MAX_ALPHA_RECORDS_PER_CONNECTION
+            state
+                .records
+                .attach(ConnectionId(5), fifth, ObjectId::null()),
+            SurfaceAttach::Inert
         );
-        assert!(!state.attach(ConnectionId(5), fifth, ObjectId::null()));
+        assert_eq!(state.records.entries.len(), MAX_SURFACE_OBJECT_RECORDS);
+        state.records.forget_connection(ConnectionId(1));
         assert_eq!(
-            state.records.len(),
-            MAX_ALPHA_RECORDS - MAX_ALPHA_RECORDS_PER_CONNECTION + 1
+            state.records.entries.len(),
+            MAX_SURFACE_OBJECT_RECORDS - MAX_SURFACE_OBJECT_RECORDS_PER_CONNECTION
+        );
+        assert_eq!(
+            state
+                .records
+                .attach(ConnectionId(5), fifth, ObjectId::null()),
+            SurfaceAttach::Attached
+        );
+        assert_eq!(
+            state.records.entries.len(),
+            MAX_SURFACE_OBJECT_RECORDS - MAX_SURFACE_OBJECT_RECORDS_PER_CONNECTION + 1
         );
     }
 }

@@ -271,6 +271,8 @@ fn layer_meta() -> LayerMeta {
         border: pikes::core::BorderStyle::default(),
         src_x: 0,
         src_y: 0,
+        src_width: 0,
+        src_height: 0,
         clip: pikes::core::ClipRect::NONE,
         dim: 0,
         opacity: 1000,
@@ -2350,6 +2352,8 @@ fn primitive_layer(n: u64) -> Layer {
         border: pikes::core::BorderStyle::default(),
         src_x: 0,
         src_y: 0,
+        src_width: 0,
+        src_height: 0,
         clip: pikes::core::ClipRect::NONE,
         dim: 0,
         opacity: 1000,
@@ -2512,9 +2516,9 @@ fn run_primitive_benchmarks() {
         journal_lat.push(start.elapsed().as_nanos() as u64);
     }
     assert_eq!(journal.len(), iters.min(JOURNAL_CAPACITY));
-    assert_eq!(journal.total_recorded(), iters as u64);
+    assert_eq!(journal.total, iters as u64);
     assert_eq!(
-        journal.dropped(),
+        journal.dropped,
         iters.saturating_sub(JOURNAL_CAPACITY) as u64
     );
     print_primitive("journal_ring_record", &journal_lat, iters);

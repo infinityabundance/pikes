@@ -453,15 +453,15 @@ fn validate_native_command(command: &WmCommand) -> Result<(), BindError> {
 /// fallback checked by the session after configured records.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BindingTable {
-    records: Vec<BindingRecord>,
+    pub records: Vec<BindingRecord>,
     labels: BTreeMap<(u32, u32), BindingLabel>,
-    installed: bool,
-    generation: u64,
-    rejected: u64,
-    native: usize,
-    aliases: usize,
-    globals: usize,
-    last_error: Option<&'static str>,
+    pub installed: bool,
+    pub generation: u64,
+    pub rejected: u64,
+    pub native: usize,
+    pub aliases: usize,
+    pub globals: usize,
+    pub last_error: Option<&'static str>,
 }
 
 impl Default for BindingTable {
@@ -625,44 +625,8 @@ impl BindingTable {
             .map(|record| record.action.clone())
     }
 
-    pub fn is_installed(&self) -> bool {
-        self.installed
-    }
-
-    pub fn generation(&self) -> u64 {
-        self.generation
-    }
-
-    pub fn records(&self) -> &[BindingRecord] {
-        &self.records
-    }
-
     pub fn label_for(&self, keycode: u32, modifiers: u32) -> Option<&BindingLabel> {
         self.labels.get(&(modifiers, keycode))
-    }
-
-    pub fn record_count(&self) -> usize {
-        self.records.len()
-    }
-
-    pub fn native_count(&self) -> usize {
-        self.native
-    }
-
-    pub fn alias_count(&self) -> usize {
-        self.aliases
-    }
-
-    pub fn global_count(&self) -> usize {
-        self.globals
-    }
-
-    pub fn rejected_count(&self) -> u64 {
-        self.rejected
-    }
-
-    pub fn last_error(&self) -> Option<&'static str> {
-        self.last_error
     }
 }
 
@@ -682,7 +646,7 @@ mod tests {
     #[test]
     fn installs_native_and_alias_records_atomically() {
         let mut table = BindingTable::new();
-        assert!(!table.is_installed());
+        assert!(!table.installed);
         assert_eq!(table.match_action(28, MOD_SUPER), None);
         let summary = table
             .install(vec![
@@ -701,7 +665,7 @@ mod tests {
         assert_eq!(summary.records, 4);
         assert_eq!(summary.native, 3);
         assert_eq!(summary.aliases, 1);
-        assert!(table.is_installed());
+        assert!(table.installed);
         assert_eq!(
             table.match_action(28, MOD_SUPER),
             Some(BindingAction::Native(WmCommand::FocusNext))
@@ -743,10 +707,10 @@ mod tests {
             ]),
             Err(BindError::DuplicateChord)
         );
-        assert_eq!(table.records(), before.records());
-        assert_eq!(table.generation(), 1);
-        assert_eq!(table.rejected_count(), 1);
-        assert_eq!(table.last_error(), Some("duplicate_chord"));
+        assert_eq!(table.records, before.records);
+        assert_eq!(table.generation, 1);
+        assert_eq!(table.rejected, 1);
+        assert_eq!(table.last_error, Some("duplicate_chord"));
         assert_eq!(
             table.match_action(28, MOD_SUPER),
             Some(BindingAction::Native(WmCommand::FocusNext))
@@ -800,10 +764,10 @@ mod tests {
                 Err(BindError::InvalidAlias)
             );
         }
-        assert_eq!(table.generation(), 1);
+        assert_eq!(table.generation, 1);
         assert_eq!(
             table.match_action(28, MOD_SUPER),
-            Some(before.records()[0].action.clone())
+            Some(before.records[0].action.clone())
         );
     }
 
@@ -1080,7 +1044,7 @@ mod tests {
         assert_eq!(summary.native, 1);
         assert_eq!(summary.aliases, 1);
         assert_eq!(summary.globals, 1);
-        assert_eq!(table.global_count(), 1);
+        assert_eq!(table.globals, 1);
         assert_eq!(
             table.match_action(50, MOD_SUPER),
             Some(BindingAction::GlobalShortcut(
@@ -1301,7 +1265,7 @@ mod tests {
         ] {
             assert_eq!(table.install(vec![bad]), Err(BindError::InvalidOptions));
         }
-        assert_eq!(table.records().len(), 2);
+        assert_eq!(table.records.len(), 2);
     }
 
     #[test]
@@ -1402,7 +1366,7 @@ mod tests {
         ] {
             assert_eq!(table.install(vec![bad]), Err(BindError::InvalidOptions));
         }
-        assert_eq!(table.record_count(), 2);
+        assert_eq!(table.records.len(), 2);
     }
 
     #[test]
@@ -1420,7 +1384,7 @@ mod tests {
         table
             .install_with_labels(vec![native(28, MOD_SUPER, WmCommand::FocusNext)], labels)
             .expect("labeled install");
-        assert_eq!(table.record_count(), 1);
+        assert_eq!(table.records.len(), 1);
         assert_eq!(
             table
                 .label_for(28, MOD_SUPER)
@@ -1440,7 +1404,7 @@ mod tests {
             ),
             Err(BindError::InvalidModifiers)
         );
-        assert_eq!(table.record_count(), 1);
+        assert_eq!(table.records.len(), 1);
         assert_eq!(
             table
                 .label_for(28, MOD_SUPER)
@@ -1452,7 +1416,7 @@ mod tests {
             .expect("plain install");
         assert!(table.label_for(28, MOD_SUPER).is_none());
         assert!(table.label_for(105, MOD_SUPER).is_none());
-        assert_eq!(table.record_count(), 1);
+        assert_eq!(table.records.len(), 1);
     }
 
     fn native_with_options(

@@ -778,7 +778,8 @@ impl SessionState {
     pub(super) fn capture_drain_transport(&mut self) {
         self.capture_pending.clear();
         self.capture_done.clear();
-        self.screencopy_drain_transport();
+        self.screencopy.frames.clear();
+        self.screencopy.pending.clear();
     }
 }
 

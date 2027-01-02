@@ -150,7 +150,11 @@ impl SessionState {
     }
 
     fn layer_geometry(&self, surface: &crate::core::layer::LayerSurface) -> (i32, i32, u32, u32) {
-        match compute_geometry(&surface.state, self.output_width(), self.output_height()) {
+        match compute_geometry(
+            &surface.state,
+            self.config.output_width,
+            self.config.output_height,
+        ) {
             Ok(rect) => (rect.x, rect.y, rect.width, rect.height),
             Err(_) => (0, 0, 0, 0),
         }
@@ -216,14 +220,14 @@ impl SessionState {
         // Fixed single output advertised by the authority (`HEADLESS-1`,
         // `wl_output` scale Integer(1)).
         write_field!(out, "output_name", "HEADLESS-1");
-        write_field!(out, "output_width", self.output_width());
-        write_field!(out, "output_height", self.output_height());
+        write_field!(out, "output_width", self.config.output_width);
+        write_field!(out, "output_height", self.config.output_height);
         write_field!(out, "output_scale", 1);
         write_field!(out, "wm", u8::from(self.config.wm_enabled));
         // Effective closed Pikes policy facts reported to the external
         // compatibility adapter (no rounding, animations, blur, shadows or
         // automatic config-file reload; config errors are reported).
-        let wm_cfg = self.wm.config();
+        let wm_cfg = self.wm.config;
         write_field!(out, "wm_layout", self.wm.layout_label());
         write_field!(out, "wm_gaps_in", wm_cfg.gaps_in);
         write_field!(out, "wm_gaps_out", wm_cfg.gaps_out);
@@ -237,7 +241,7 @@ impl SessionState {
         let (keymap_layout, keymap_variant) = self.keymap.layout_variant().unwrap_or(("-", "-"));
         write_field!(out, "keymap_layout", keymap_layout);
         write_field!(out, "keymap_variant", keymap_variant);
-        let current = self.wm.current_workspace();
+        let current = self.wm.current;
         write_field!(out, "workspace", current + 1);
         write_field!(out, "workspace_count", WORKSPACE_COUNT);
         for workspace in 0..WORKSPACE_COUNT {
@@ -246,7 +250,7 @@ impl SessionState {
             let layout = self.wm.workspace_layout_label(workspace);
             let _ = writeln!(out, "workspace_entry={ws},{active},{count},{layout}");
         }
-        for (slot, name) in self.wm.special_names().iter().enumerate() {
+        for (slot, name) in self.wm.specials.iter().enumerate() {
             let workspace = WORKSPACE_COUNT + slot;
             let ws = workspace + 1;
             let name = name.as_str();
@@ -429,7 +433,7 @@ impl SessionState {
         let (event_label, event_seq, event_gen, event_epoch) = self.recovery_event_summary();
         let fallback_reason = self
             .presenter
-            .fallback_reason()
+            .fallback_reason
             .map(FallbackReason::label)
             .unwrap_or("none");
         let (arena_bytes, arena_free_bytes, arena_allocations, arena_reuses) = self.arena_stats();
@@ -445,7 +449,7 @@ impl SessionState {
         b.numeric("authority_state_generation", self.state_generation);
         let v = presentation_mode_label(self.config.in_process_presenter);
         b.label("presentation_mode", v);
-        b.label("worker_presenter", self.presenter.current().label());
+        b.label("worker_presenter", self.presenter.current.label());
         b.label("worker_phase", worker_phase_label(self.core.phase));
         b.numeric("worker_epoch", self.core.epoch.0);
         b.numeric("worker_output_epoch", self.output_epoch);
@@ -468,14 +472,14 @@ impl SessionState {
         b.numeric("recovery_last_recover_us", self.last_recover_us);
         let v = self.core.restore_watermark().unwrap_or(0);
         b.numeric("recovery_restore_watermark", v);
-        let v = u64::from(self.presenter.transitions());
+        let v = u64::from(self.presenter.transitions);
         b.numeric("recovery_presenter_transitions", v);
-        let v = self.presenter.preferred_failures();
+        let v = self.presenter.preferred_failures;
         b.numeric("recovery_presenter_failures", v);
-        let v = u64::from(self.presenter.fallback_used());
+        let v = u64::from(self.presenter.fallback_used);
         b.numeric("recovery_fallback_used", v);
         b.label("recovery_fallback_reason", fallback_reason);
-        let v = self.presenter.fallback_epoch().unwrap_or(0);
+        let v = self.presenter.fallback_epoch.unwrap_or(0);
         b.numeric("recovery_fallback_epoch", v);
         b.numeric("presented_seq", self.core.presented_seq);
         b.numeric("scene_generation", self.core.scene_generation);
@@ -483,9 +487,9 @@ impl SessionState {
         b.numeric("scene_pending", u64::from(self.core.scene_pending()));
         b.numeric("restoring", u64::from(self.core.restore_in_progress()));
         b.numeric("outstanding_in_flight", self.core.in_flight_len() as u64);
-        let v = self.core.pending_callbacks() as u64;
+        let v = self.core.uncompleted.len() as u64;
         b.numeric("outstanding_pending_callbacks", v);
-        let v = self.core.pending_removes() as u64;
+        let v = self.core.pending_removes.len() as u64;
         b.numeric("outstanding_pending_removes", v);
         let v = self.core.pending_scene_callbacks() as u64;
         b.numeric("outstanding_pending_scene_callbacks", v);
@@ -531,9 +535,9 @@ impl SessionState {
         b.numeric("config_trusted_lockers", v);
         b.label("config_theme_source", self.theme_source_label());
         b.numeric("journal_capacity", self.journal.capacity() as u64);
-        b.numeric("journal_total", self.journal.total_recorded());
+        b.numeric("journal_total", self.journal.total);
         b.numeric("journal_stored", self.journal.len() as u64);
-        b.numeric("journal_dropped", self.journal.dropped());
+        b.numeric("journal_dropped", self.journal.dropped);
         let v = self.journal.newest_stored_seq().unwrap_or(0);
         b.numeric("journal_last_seq", v);
         let out = b.finish();
@@ -652,24 +656,24 @@ impl SessionState {
         write_field!(out, "layout_generation", self.layout_generation);
         let v = presentation_mode_label(self.config.in_process_presenter);
         write_field!(out, "presenter", v);
-        write_field!(out, "worker_presenter", self.presenter.current().label());
-        write_field!(out, "presenter_preferred", presenter.preferred().label());
-        write_field!(out, "presenter_transitions", self.presenter.transitions());
-        write_field!(out, "presenter_failures", presenter.preferred_failures());
+        write_field!(out, "worker_presenter", self.presenter.current.label());
+        write_field!(out, "presenter_preferred", presenter.preferred.label());
+        write_field!(out, "presenter_transitions", self.presenter.transitions);
+        write_field!(out, "presenter_failures", presenter.preferred_failures);
         write_field!(out, "fallback_threshold", FALLBACK_MAX_CONSECUTIVE_FAILURES);
         let v = presenter.failures_in_window(now_ms);
         write_field!(out, "presenter_failures_in_window", v);
-        let v = presenter.failure_window_ms();
+        let v = presenter.failure_window_ms;
         write_field!(out, "presenter_failure_window_ms", v);
-        let v = presenter.max_failures_in_window();
+        let v = presenter.max_failures_in_window;
         write_field!(out, "presenter_failure_budget", v);
-        write_field!(out, "fallback_used", u8::from(presenter.fallback_used()));
+        write_field!(out, "fallback_used", u8::from(presenter.fallback_used));
         let fallback_reason = presenter
-            .fallback_reason()
+            .fallback_reason
             .map(FallbackReason::label)
             .unwrap_or("-");
         write_field!(out, "fallback_reason", fallback_reason);
-        let v = presenter.fallback_epoch().unwrap_or(0);
+        let v = presenter.fallback_epoch.unwrap_or(0);
         write_field!(out, "fallback_epoch", v);
         write_field!(out, "fallback_spawns", self.fallback_spawns);
         #[cfg(feature = "lab-hooks")]
@@ -686,8 +690,8 @@ impl SessionState {
         write_field!(out, "active_connections", self.core.active.len());
         let v = u8::from(self.focus_grab.is_active());
         write_field!(out, "focus_grab_active", v);
-        write_field!(out, "focus_grab_grabs", self.focus_grab.grab_count());
-        let v = self.shortcuts_inhibit.inhibitor_count();
+        write_field!(out, "focus_grab_grabs", self.focus_grab.grabs.len());
+        let v = self.shortcuts_inhibit.inhibitors.len();
         write_field!(out, "shortcuts_inhibitors", v);
         let v = self.shortcuts_inhibit.active_count();
         write_field!(out, "shortcuts_inhibitors_active", v);
@@ -695,15 +699,19 @@ impl SessionState {
         write_field!(out, "pointer_constraints", self.pointer_constraints.count());
         let constraints_active = u8::from(self.pointer_constraints.active_count() > 0);
         write_field!(out, "pointer_constraints_active", constraints_active);
-        let v = self.global_shortcuts.manager_count();
+        let v = self.global_shortcuts.managers.len();
         write_field!(out, "global_shortcut_managers", v);
-        let v = self.global_shortcuts.shortcut_count();
+        let v = self.global_shortcuts.shortcuts.len();
         write_field!(out, "global_shortcuts", v);
-        write_field!(out, "idle_notifications", self.idle_notification_count());
-        write_field!(out, "idle_inhibitors", self.idle_inhibitor_count());
-        let v = self.idle_window_inhibitor_count();
+        write_field!(
+            out,
+            "idle_notifications",
+            self.idle.state.notifications.len()
+        );
+        write_field!(out, "idle_inhibitors", self.idle.state.inhibitor_count());
+        let v = self.idle.state.window_inhibitors.len();
         write_field!(out, "idle_window_inhibitors", v);
-        write_field!(out, "idle_inhibited", u8::from(self.idle_inhibited()));
+        write_field!(out, "idle_inhibited", u8::from(self.idle.state.inhibited));
         out.push_str("active_connection_ids=");
         for (index, connection) in self.core.active.iter().enumerate() {
             if index > 0 {
@@ -738,7 +746,7 @@ impl SessionState {
         write_field!(out, "stale_rejected", self.core.stale_rejected);
         write_field!(out, "duplicates_ignored", self.core.duplicates_ignored);
         write_field!(out, "in_flight", self.core.in_flight_len());
-        write_field!(out, "pending_callbacks", self.core.pending_callbacks());
+        write_field!(out, "pending_callbacks", self.core.uncompleted.len());
         write_field!(out, "snapshots", self.snapshots.len());
         let v = self.config.snapshot_budget_bytes;
         write_field!(out, "snapshot_budget_bytes", v);
@@ -786,9 +794,9 @@ impl SessionState {
         write_field!(out, "restoring", u8::from(self.core.restore_in_progress()));
         let v = core.restore_watermark().unwrap_or(0);
         write_field!(out, "restore_watermark", v);
-        let v = core.pending_restore_commits();
+        let v = core.restore_commits.len();
         write_field!(out, "pending_restore_commits", v);
-        write_field!(out, "pending_removes", self.core.pending_removes());
+        write_field!(out, "pending_removes", self.core.pending_removes.len());
         #[cfg(feature = "lab-hooks")]
         {
             let v = worker.pending_fault.as_deref().unwrap_or("-");
@@ -826,26 +834,26 @@ impl SessionState {
         let v = self.snapshot_incremental_updates;
         write_field!(out, "snapshot_incremental_updates", v);
         write_field!(out, "snapshot_full_copies", self.snapshot_full_copies);
-        write_focus_field(&mut out, "keyboard_focus", self.input.keyboard_focus());
-        write_focus_field(&mut out, "pointer_focus", self.input.pointer_focus());
+        write_focus_field(&mut out, "keyboard_focus", self.input.keyboard_focus);
+        write_focus_field(&mut out, "pointer_focus", self.input.pointer_focus);
         let (pointer_x, pointer_y) = self.input.pointer_position();
         let pointer_inside = pointer_x >= 0
             && pointer_y >= 0
-            && pointer_x < self.output_width() as i32
-            && pointer_y < self.output_height() as i32;
+            && pointer_x < self.config.output_width as i32
+            && pointer_y < self.config.output_height as i32;
         write_field!(out, "pointer_inside", u8::from(pointer_inside));
-        let modifiers = self.input.modifiers();
+        let modifiers = self.input.modifiers;
         let modifiers_active =
             modifiers.depressed != 0 || modifiers.latched != 0 || modifiers.group != 0;
         write_field!(out, "modifiers_active", u8::from(modifiers_active));
         write_field!(out, "keys_down", self.input.keys_down().len());
         write_field!(out, "pointer_buttons", self.input.buttons_down().len());
-        write_field!(out, "input_serial_next", self.input.next_serial_preview());
+        write_field!(out, "input_serial_next", self.input.next_serial);
         write_field!(out, "seat_objects", self.seat_objects);
         write_field!(out, "seat_keyboard_objects", self.keyboards.len());
         write_field!(out, "seat_pointer_objects", self.pointers.len());
         write_field!(out, "wm_enabled", u8::from(self.config.wm_enabled));
-        let wm_cfg = self.wm.config();
+        let wm_cfg = self.wm.config;
         write_field!(out, "wm_layout_policy", self.wm.current_layout_label());
         write_field!(out, "wm_default_layout", self.wm.layout_label());
         let v = wm_cfg.scrolling_column_width;
@@ -855,11 +863,11 @@ impl SessionState {
         write_field!(out, "wm_border_size", wm_cfg.border_size);
         let _ = writeln!(out, "wm_col_active_border={:06x}", wm_cfg.active_border);
         let _ = writeln!(out, "wm_col_inactive_border={:06x}", wm_cfg.inactive_border);
-        write_field!(out, "workspace", self.wm.current_workspace() + 1);
+        write_field!(out, "workspace", self.wm.current + 1);
         write_field!(out, "workspace_count", WORKSPACE_COUNT);
         let v = self.wm.active_special().unwrap_or("-");
         write_field!(out, "wm_special_active", v);
-        write_field!(out, "wm_special_count", self.wm.special_names().len());
+        write_field!(out, "wm_special_count", self.wm.specials.len());
         write_field!(out, "wm_windows", self.wm.window_count());
         write_field!(out, "wm_visible", self.wm.visible_windows().len());
         let (mut no_follow, mut no_dim, mut idle_inhibit, mut keep_aspect, mut no_share) =
@@ -899,23 +907,27 @@ impl SessionState {
         write_field!(out, "wm_tx_coalesced", self.wm_tx_coalesced);
         let v = u8::from(self.pending_target.is_some());
         write_field!(out, "wm_tx_pending", v);
-        let size = format!("{}x{}", self.output_width(), self.output_height());
+        let size = format!("{}x{}", self.config.output_width, self.config.output_height);
         let _ = writeln!(out, "output_size={size}");
-        write_field!(out, "wm_layout_recomputes", self.wm.layout_recomputes());
-        write_field!(out, "wm_layout_cache_reuses", self.wm.layout_cache_reuses());
+        write_field!(out, "wm_layout_recomputes", self.wm.layout_recomputes.get());
+        write_field!(
+            out,
+            "wm_layout_cache_reuses",
+            self.wm.layout_cache_reuses.get()
+        );
         out.push_str(&self.adapter.status_text());
-        write_field!(out, "session_exec_live", self.session_exec.live_count());
+        write_field!(out, "session_exec_live", self.session_exec.children.len());
         let se = &self.session_exec;
-        write_field!(out, "session_exec_spawned", se.spawned_total());
-        write_field!(out, "session_exec_rejected", se.rejected_total());
-        write_field!(out, "session_exec_failed", se.failed_total());
-        write_field!(out, "session_exec_reaped", se.reaped_total());
-        write_field!(out, "session_exec_startup", se.startup_count());
-        write_field!(out, "session_exec_startup_skipped", se.startup_skipped());
+        write_field!(out, "session_exec_spawned", se.spawned_total);
+        write_field!(out, "session_exec_rejected", se.rejected_total);
+        write_field!(out, "session_exec_failed", se.failed_total);
+        write_field!(out, "session_exec_reaped", se.reaped_total);
+        write_field!(out, "session_exec_startup", se.startup_done.len());
+        write_field!(out, "session_exec_startup_skipped", se.startup_skipped);
         write_field!(out, "session_env_entries", self.session_exec.env_count());
         let identity = self.session_exec.identity_signature().unwrap_or("-");
         write_field!(out, "session_identity_signature", identity);
-        let v = u8::from(self.session_exec.bus_configured());
+        let v = u8::from(self.session_exec.session_bus_address.is_some());
         write_field!(out, "session_bus_configured", v);
         write_field!(out, "session_exec_startup_service_initialized", "unknown");
         out.push_str("session_locker_group=");
@@ -1054,14 +1066,14 @@ impl SessionState {
         write_field!(out, "input_source_epoch_fenced", v);
         let v = self.input_source_token_rejected;
         write_field!(out, "input_source_token_rejected", v);
-        write_field!(out, "keymap_generation", self.keymap.generation());
-        write_field!(out, "keymap_installs", self.keymap.installed_count());
-        write_field!(out, "keymap_rejected", self.keymap.rejected_count());
+        write_field!(out, "keymap_generation", self.keymap.generation);
+        write_field!(out, "keymap_installs", self.keymap.installed);
+        write_field!(out, "keymap_rejected", self.keymap.rejected);
         write_field!(out, "keymap_last_error", self.keymap.last_error());
         write_field!(out, "journal_capacity", self.journal.capacity());
-        write_field!(out, "journal_total", self.journal.total_recorded());
+        write_field!(out, "journal_total", self.journal.total);
         write_field!(out, "journal_stored", self.journal.len());
-        write_field!(out, "journal_dropped", self.journal.dropped());
+        write_field!(out, "journal_dropped", self.journal.dropped);
         out
     }
 }

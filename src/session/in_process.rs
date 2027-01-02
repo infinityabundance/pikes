@@ -78,8 +78,8 @@ impl SessionState {
         epoch: WorkerEpoch,
         op: InProcessRenderOp,
     ) -> bool {
-        let width = self.output_width();
-        let height = self.output_height();
+        let width = self.config.output_width;
+        let height = self.config.output_height;
         let mut composer = std::mem::take(&mut self.in_process_composer);
         let old_metas: Vec<LayerMeta> = self.in_process_layers.clone();
         let ordered: Vec<Layer> = match &op {

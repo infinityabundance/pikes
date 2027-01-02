@@ -142,7 +142,7 @@ impl InputRegionRect {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SurfaceInputRegion {
     rects: Vec<InputRegionRect>,
-    overflow: bool,
+    pub overflow: bool,
 }
 
 impl SurfaceInputRegion {
@@ -181,10 +181,6 @@ impl SurfaceInputRegion {
 
     pub fn rects(&self) -> &[InputRegionRect] {
         &self.rects
-    }
-
-    pub fn is_overflow(&self) -> bool {
-        self.overflow
     }
 
     pub fn is_empty(&self) -> bool {
@@ -415,21 +411,21 @@ pub struct PointerInteraction {
 pub struct InputState {
     output_width: u32,
     output_height: u32,
-    next_serial: u32,
+    pub next_serial: u32,
     next_seat_token: u32,
     serial_grants: VecDeque<SerialGrant>,
     /// Pressed keyboard actions whose release serial has not been delivered
     /// yet. Used to pair press/release serials for single user actions.
     key_actions: VecDeque<KeyActionRecord>,
-    keyboard_focus: Option<SurfaceKey>,
-    pointer_focus: Option<SurfaceKey>,
+    pub keyboard_focus: Option<SurfaceKey>,
+    pub pointer_focus: Option<SurfaceKey>,
     pointer_grab: Option<SurfaceKey>,
     pointer_x: i32,
     pointer_y: i32,
     /// Physically held keys, independent of keyboard focus.
     keys_down: BTreeSet<u32>,
     /// Physically held modifiers, independent of keyboard focus.
-    modifiers: Modifiers,
+    pub modifiers: Modifiers,
     /// Physically held pointer buttons, independent of pointer focus.
     buttons_down: BTreeSet<u32>,
     /// Pointer buttons whose press was consumed by a WM binding or border
@@ -437,7 +433,7 @@ pub struct InputState {
     /// paired and clean.
     consumed_pointer_buttons: BTreeSet<u32>,
     /// Active interactive pointer move/resize, if any.
-    pointer_interaction: Option<PointerInteraction>,
+    pub pointer_interaction: Option<PointerInteraction>,
     /// Mapped xdg_toplevel geometry. The `BTreeMap` key order matches the
     /// unmanaged software compositor's bottom-to-top layer order.
     toplevels: BTreeMap<SurfaceKey, HierarchyInputSurface>,
@@ -459,7 +455,7 @@ pub struct InputState {
     /// True while authority session-lock mode is active (engaging, locked or
     /// lost). Input is routed only to lock surfaces; ordinary clients receive
     /// no key/button/motion/axis events and hold no keyboard/pointer focus.
-    lock_active: bool,
+    pub lock_active: bool,
     /// Lock surfaces in stable authority order (first receives keyboard focus,
     /// last is topmost for pointer hit-testing within the output).
     lock_surfaces: Vec<LockInputSurface>,
@@ -542,14 +538,6 @@ impl InputState {
         self.output_width = width;
         self.output_height = height;
         self
-    }
-
-    pub fn lock_active(&self) -> bool {
-        self.lock_active
-    }
-
-    pub fn lock_surface_count(&self) -> usize {
-        self.lock_surfaces.len()
     }
 
     /// Replace the lock-surface input set (per-output lock surfaces). Only
@@ -659,10 +647,6 @@ impl InputState {
     }
 
     /// Next serial that will be allocated (for read-only status reporting).
-    pub fn next_serial_preview(&self) -> u32 {
-        self.next_serial
-    }
-
     /// Allocate a non-reused opaque token for one live `wl_seat` object; the
     /// serial registry binds grants to this token (protocol handles stay out
     /// of this pure module).
@@ -950,20 +934,8 @@ impl InputState {
         Ok(grant)
     }
 
-    pub fn keyboard_focus(&self) -> Option<SurfaceKey> {
-        self.keyboard_focus
-    }
-
-    pub fn pointer_focus(&self) -> Option<SurfaceKey> {
-        self.pointer_focus
-    }
-
     pub fn pointer_position(&self) -> (i32, i32) {
         (self.pointer_x, self.pointer_y)
-    }
-
-    pub fn modifiers(&self) -> Modifiers {
-        self.modifiers
     }
 
     pub fn keys_down(&self) -> &BTreeSet<u32> {
@@ -974,14 +946,9 @@ impl InputState {
         &self.buttons_down
     }
 
-    pub fn pointer_interaction(&self) -> Option<PointerInteraction> {
-        self.pointer_interaction
-    }
-
     pub fn pointer_interaction_mut(&mut self) -> Option<&mut PointerInteraction> {
         self.pointer_interaction.as_mut()
     }
-
     pub fn set_pointer_interaction(&mut self, interaction: PointerInteraction) {
         self.pointer_interaction = Some(interaction);
     }
@@ -1875,7 +1842,7 @@ mod tests {
             order: 0,
         };
         input.sync_layer_surfaces(vec![layer_surface], Vec::new());
-        assert_eq!(input.keyboard_focus(), Some(layer));
+        assert_eq!(input.keyboard_focus, Some(layer));
         assert_eq!(input.focused_window_for(Some(window)), None);
         input.sync_layer_surfaces(Vec::new(), Vec::new());
         assert_eq!(input.focused_window_for(Some(window)), Some(window));
@@ -1888,7 +1855,7 @@ mod tests {
             order: 0,
         }]);
         input.set_lock_active(true);
-        assert_eq!(input.keyboard_focus(), Some(lock));
+        assert_eq!(input.keyboard_focus, Some(lock));
         assert_eq!(input.focused_window_for(Some(window)), None);
         input.set_lock_active(false);
         assert_eq!(input.focused_window_for(Some(window)), Some(window));
@@ -1901,7 +1868,7 @@ mod tests {
             None,
             Some(popup),
         );
-        assert_eq!(input.keyboard_focus(), Some(popup));
+        assert_eq!(input.keyboard_focus, Some(popup));
         assert_eq!(input.focused_window_for(Some(window)), None);
     }
 
@@ -1910,33 +1877,33 @@ mod tests {
         let mut input = InputState::new();
         let a = skey(1, 1);
         let b = skey(2, 1);
-        assert_eq!(input.keyboard_focus(), None);
+        assert_eq!(input.keyboard_focus, None);
         let delta = input.map_toplevel(a, rect(160, 120), None).unwrap();
         assert_eq!(delta.keyboard_leave, None);
         assert_eq!(delta.keyboard_enter, Some(a));
-        assert_eq!(input.keyboard_focus(), Some(a));
+        assert_eq!(input.keyboard_focus, Some(a));
 
         // Re-committing the already-mapped surface does not steal focus.
         let delta = input.map_toplevel(a, rect(200, 140), None).unwrap();
         assert!(!delta.keyboard_changed());
-        assert_eq!(input.keyboard_focus(), Some(a));
+        assert_eq!(input.keyboard_focus, Some(a));
 
         // A newly mapped toplevel takes focus (leave old before enter new).
         let delta = input.map_toplevel(b, rect(160, 120), None).unwrap();
         assert_eq!(delta.keyboard_leave, Some(a));
         assert_eq!(delta.keyboard_enter, Some(b));
-        assert_eq!(input.keyboard_focus(), Some(b));
+        assert_eq!(input.keyboard_focus, Some(b));
 
         // Removing the focused toplevel falls back to the most recent live one.
         let delta = input.remove_toplevel(b);
         assert_eq!(delta.keyboard_leave, Some(b));
         assert_eq!(delta.keyboard_enter, Some(a));
-        assert_eq!(input.keyboard_focus(), Some(a));
+        assert_eq!(input.keyboard_focus, Some(a));
 
         let delta = input.remove_toplevel(a);
         assert_eq!(delta.keyboard_leave, Some(a));
         assert_eq!(delta.keyboard_enter, None);
-        assert_eq!(input.keyboard_focus(), None);
+        assert_eq!(input.keyboard_focus, None);
 
         // Removing unknown/duplicate surfaces is a no-op.
         assert_eq!(input.remove_toplevel(a), InputDelta::default());
@@ -1945,7 +1912,7 @@ mod tests {
     #[test]
     fn pointer_hit_test_is_topmost_bounded_and_geometry_aware() {
         let mut input = InputState::new();
-        assert_eq!(input.pointer_focus(), None);
+        assert_eq!(input.pointer_focus, None);
         assert_eq!(input.pointer_position(), (-1, -1));
         let a = skey(1, 1);
         let b = skey(2, 1);
@@ -1953,7 +1920,7 @@ mod tests {
             .map_toplevel(a, InputRect::new(0, 0, 160, 120), None)
             .unwrap();
         // Pointer starts outside the output, so mapping alone does not focus.
-        assert_eq!(input.pointer_focus(), None);
+        assert_eq!(input.pointer_focus, None);
         let delta = input.move_pointer(10, 20).unwrap();
         assert_eq!(delta.pointer_leave, None);
         assert_eq!(delta.pointer_enter, Some(a));
@@ -2064,7 +2031,7 @@ mod tests {
             locked: 0,
             group: 0,
         });
-        assert_eq!(input.modifiers().depressed, 1);
+        assert_eq!(input.modifiers.depressed, 1);
         assert_eq!(
             input.move_pointer(MAX_POINTER_COORD + 1, 0),
             Err(InputError::PointerOutOfRange)
@@ -2109,9 +2076,9 @@ mod tests {
         let delta = input.remove_toplevel(a);
         assert_eq!(delta.keyboard_leave, Some(a));
         assert_eq!(delta.keyboard_enter, None);
-        assert_eq!(input.keyboard_focus(), None);
+        assert_eq!(input.keyboard_focus, None);
         assert_eq!(delta.pointer_leave, Some(a));
-        assert_eq!(input.pointer_focus(), None);
+        assert_eq!(input.pointer_focus, None);
         assert_eq!(input.release_key(30), Ok(InputResult::NoFocus));
         assert_eq!(input.release_button(272), Ok(InputResult::NoFocus));
         assert!(input.keys_down().is_empty());
@@ -2191,7 +2158,7 @@ mod tests {
             .map(|i| InputRegionRect::add(i as i32, 0, 1, 1).unwrap())
             .collect();
         let exact = SurfaceInputRegion::from_rects(exact_rects.clone());
-        assert!(!exact.is_overflow());
+        assert!(!exact.overflow);
         assert_eq!(exact.rects().len(), MAX_INPUT_REGION_RECTS);
         assert!(exact.contains_local((MAX_INPUT_REGION_RECTS - 1) as i32, 0));
         assert!(!exact.contains_local(MAX_INPUT_REGION_RECTS as i32, 0));
@@ -2202,7 +2169,7 @@ mod tests {
                 .into_iter()
                 .chain(std::iter::once(InputRegionRect::add(0, 0, 1, 1).unwrap())),
         );
-        assert!(overflow.is_overflow());
+        assert!(overflow.overflow);
         assert!(overflow.is_empty());
         assert!(overflow.rects().is_empty());
         assert!(!overflow.contains_local(0, 0));
@@ -2218,11 +2185,11 @@ mod tests {
             rects.push(InputRegionRect::add(1000 + i as i32, 0, 1, 1).unwrap());
         }
         let truncated = SurfaceInputRegion::from_rects(rects.clone());
-        assert!(!truncated.is_overflow());
+        assert!(!truncated.overflow);
         assert!(truncated.contains_local(5, 5));
         rects.push(InputRegionRect::subtract(0, 0, 100, 100).unwrap());
         let overflow = SurfaceInputRegion::from_rects(rects);
-        assert!(overflow.is_overflow());
+        assert!(overflow.overflow);
         assert!(overflow.is_empty());
         assert!(overflow.rects().is_empty());
         assert!(!overflow.contains_local(5, 5));
@@ -2234,7 +2201,7 @@ mod tests {
             InputRegionRect::subtract(10, 10, 20, 20).unwrap(),
             InputRegionRect::subtract(40, 40, 20, 20).unwrap(),
         ]);
-        assert!(!exact.is_overflow());
+        assert!(!exact.overflow);
         assert!(!exact.contains_local(15, 15));
         assert!(!exact.contains_local(45, 45));
         assert!(exact.contains_local(5, 5));
@@ -2258,7 +2225,7 @@ mod tests {
             });
         }
         let bounded = SurfaceInputRegion::from_rects(capped);
-        assert!(!bounded.is_overflow());
+        assert!(!bounded.overflow);
         assert_eq!(bounded.rects().len(), MAX_INPUT_REGION_RECTS);
         assert!(bounded.contains_local(0, 0));
         assert!(bounded.contains_local((MAX_INPUT_REGION_RECTS - 1) as i32, 0));
@@ -2266,7 +2233,7 @@ mod tests {
 
         // Overflow regions reject every point, including the explicit form.
         let explicit = SurfaceInputRegion::overflow();
-        assert!(explicit.is_overflow());
+        assert!(explicit.overflow);
         assert!(explicit.is_empty());
         assert!(explicit.rects().is_empty());
         for (x, y) in [(0, 0), (5, 5), (-100, -100), (1000, 1000)] {
@@ -2304,7 +2271,7 @@ mod tests {
         assert_eq!(delta.pointer_enter, None);
         let delta = input.move_pointer(15, 15).unwrap();
         assert_eq!(delta.pointer_enter, Some(toplevel));
-        assert_eq!(input.pointer_focus(), Some(toplevel));
+        assert_eq!(input.pointer_focus, Some(toplevel));
 
         // A committed add region limits the overlay hit area: points inside
         // hit the overlay, points outside fall through to the toplevel.
@@ -2319,7 +2286,7 @@ mod tests {
         );
         assert_eq!(delta.pointer_leave, Some(toplevel));
         assert_eq!(delta.pointer_enter, Some(overlay));
-        assert_eq!(input.pointer_focus(), Some(overlay));
+        assert_eq!(input.pointer_focus, Some(overlay));
         let delta = input.move_pointer(15, 15).unwrap();
         assert_eq!(delta.pointer_leave, Some(overlay));
         assert_eq!(delta.pointer_enter, Some(toplevel));
@@ -2335,9 +2302,9 @@ mod tests {
             SurfaceInputRegion::from_rects([InputRegionRect::add(12, 10, 4, 4).unwrap()]);
         input.sync_layer_surfaces(vec![layer(overlay, mapped, Some(local_region))], Vec::new());
         input.move_pointer(25, 35).unwrap(); // local (15, 13)
-        assert_eq!(input.pointer_focus(), Some(overlay));
+        assert_eq!(input.pointer_focus, Some(overlay));
         input.move_pointer(20, 30).unwrap(); // local (10, 8), outside
-        assert_eq!(input.pointer_focus(), Some(toplevel));
+        assert_eq!(input.pointer_focus, Some(toplevel));
 
         // Layer popup input regions are enforced independently of the parent.
         let full_parent =
@@ -2361,9 +2328,9 @@ mod tests {
             }],
         );
         input.move_pointer(110, 110).unwrap(); // popup local (10, 10)
-        assert_eq!(input.pointer_focus(), Some(popup));
+        assert_eq!(input.pointer_focus, Some(popup));
         input.move_pointer(150, 150).unwrap(); // parent wins outside popup region
-        assert_eq!(input.pointer_focus(), Some(overlay));
+        assert_eq!(input.pointer_focus, Some(overlay));
     }
 
     #[test]
@@ -2403,7 +2370,7 @@ mod tests {
             InputDelta::default()
         );
         input.move_pointer(95, 85).unwrap();
-        assert_eq!(input.pointer_focus(), Some(lower));
+        assert_eq!(input.pointer_focus, Some(lower));
 
         // Hierarchy records honor clip-adjusted local coordinates per surface.
         let clipped = InputRect::from_rect_and_origin(40, 20, 20, 20, 5, 4);
@@ -2426,9 +2393,9 @@ mod tests {
             None,
         );
         input.move_pointer(41, 21).unwrap(); // clipped local (6,5)
-        assert_eq!(input.pointer_focus(), Some(upper));
+        assert_eq!(input.pointer_focus, Some(upper));
         input.move_pointer(45, 25).unwrap(); // clipped local (10,9), outside
-        assert_eq!(input.pointer_focus(), Some(lower));
+        assert_eq!(input.pointer_focus, Some(lower));
         assert_eq!(input.pointer_local(upper), Some((10, 9)));
     }
 
@@ -2444,14 +2411,14 @@ mod tests {
 
         let delta = input.sync_wm_toplevels(&[hsurf(a, left), hsurf(b, right)], Some(b));
         assert_eq!(delta.keyboard_enter, Some(b));
-        assert_eq!(input.keyboard_focus(), Some(b));
+        assert_eq!(input.keyboard_focus, Some(b));
         assert_eq!(input.toplevel_surfaces(), vec![a, b]);
         assert_eq!(input.toplevel_rect(b), Some(right));
 
         // Pointer hit-testing uses tile rects, with surface-local coordinates.
         let delta = input.move_pointer(200, 10).unwrap();
         assert_eq!(delta.pointer_enter, Some(b));
-        assert_eq!(input.pointer_focus(), Some(b));
+        assert_eq!(input.pointer_focus, Some(b));
         assert_eq!(input.pointer_local(b), Some((40, 10)));
         let delta = input.move_pointer(20, 10).unwrap();
         assert_eq!(delta.pointer_leave, Some(b));
@@ -2469,13 +2436,13 @@ mod tests {
             delta.pointer_motion,
             "tile geometry change moves pointer local"
         );
-        assert_eq!(input.keyboard_focus(), Some(a));
+        assert_eq!(input.keyboard_focus, Some(a));
         assert_eq!(input.toplevel_surfaces(), vec![a]);
         let delta = input.sync_wm_toplevels(&[hsurf(a, full)], None);
         assert_eq!(delta.keyboard_leave, Some(a));
         assert_eq!(delta.keyboard_enter, None);
-        assert_eq!(input.keyboard_focus(), None);
-        assert_eq!(input.pointer_focus(), Some(a));
+        assert_eq!(input.keyboard_focus, None);
+        assert_eq!(input.pointer_focus, Some(a));
 
         // Geometry change for the focused pointer surface emits motion; focus
         // passed for a hidden/unknown surface is rejected to None.
@@ -2484,8 +2451,8 @@ mod tests {
         assert_eq!(delta.keyboard_leave, None);
         assert_eq!(delta.pointer_leave, Some(a));
         assert_eq!(delta.pointer_enter, Some(c));
-        assert_eq!(input.keyboard_focus(), None);
-        assert_eq!(input.pointer_focus(), Some(c));
+        assert_eq!(input.keyboard_focus, None);
+        assert_eq!(input.pointer_focus, Some(c));
         let moved = InputRect::new(0, 0, 200, 240);
         assert!(input.sync_wm_toplevels(&[], None).pointer_leave == Some(c));
         let delta = input.sync_wm_toplevels(&[hsurf(c, moved)], Some(c));
@@ -2749,7 +2716,7 @@ mod tests {
         let second = input.next_serial();
         assert_ne!(first, 0);
         assert!(second > first);
-        assert_eq!(input.next_serial_preview(), third_serial(second));
+        assert_eq!(input.next_serial, third_serial(second));
     }
 
     fn third_serial(second: u32) -> u32 {

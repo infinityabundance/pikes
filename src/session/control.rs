@@ -144,14 +144,12 @@ impl SessionState {
         Ok(())
     }
 
-    fn resolved_wm_window(&self, id: u64) -> Option<SurfaceKey> {
-        self.resolve_window_id(id)
-            .filter(|key| self.wm.contains(*key))
-    }
-
     fn ready_wm_window(&self, id: u64) -> Result<SurfaceKey, ControlDispatch> {
         self.wm_control_ready()?;
-        let Some(key) = self.resolved_wm_window(id) else {
+        let Some(key) = self
+            .resolve_window_id(id)
+            .filter(|key| self.wm.contains(*key))
+        else {
             return Err("err unknown window\n".into());
         };
         Ok(key)
@@ -165,7 +163,7 @@ impl SessionState {
 
     fn wm_special_capacity_ok(&self, special: SpecialWorkspaceName) -> bool {
         self.wm.special_workspace_slot(special.as_str()).is_some()
-            || self.wm.special_names().len() < MAX_SPECIAL_WORKSPACES
+            || self.wm.specials.len() < MAX_SPECIAL_WORKSPACES
     }
 
     fn dispatch_window_command(
@@ -190,11 +188,11 @@ impl SessionState {
     }
 
     fn omarchy_binds_text(&self) -> String {
-        let table = self.adapter.bindings_table();
-        let total = table.record_count();
+        let table = &self.adapter.bindings;
+        let total = table.records.len();
         let mut out = String::from("ok\n");
         let mut included = 0usize;
-        for record in table.records() {
+        for record in &table.records {
             let (key, description) = table
                 .label_for(record.keycode, record.modifiers)
                 .map(|label| (label.key_label.as_str(), label.description.as_str()))
@@ -249,8 +247,8 @@ impl SessionState {
                 let tokens: Vec<&str> = parts.collect();
                 let response = match exec::parse_exec_args(&tokens) {
                     Ok((command, startup, locker_launcher)) => {
-                        let locked = self.core.lock_active()
-                            || self.lock_phase != SessionLockPhase::Unlocked;
+                        let locked =
+                            self.core.lock_active || self.lock_phase != SessionLockPhase::Unlocked;
                         // A Lost lock has no live owner; the session shell
                         // launcher may be (re)started in its bounded marked
                         // role so the session can regain a locker. The new
@@ -266,7 +264,7 @@ impl SessionState {
                             "err exec locked\n".to_string()
                         } else {
                             if !locked {
-                                self.session_exec.clear_locked_grants();
+                                self.session_exec.locked_grants = 0;
                             }
                             match self.session_exec.exec(&command, startup, locker_launcher) {
                                 ExecStatus::Spawned(pid) => format!("ok exec pid={pid}\n"),
@@ -380,7 +378,7 @@ impl SessionState {
                 reject_if(parts.next().is_some(), "err usage: omarchy-configerrors\n")?;
                 format!(
                     "ok\nconfig_error={}\nend\n",
-                    self.adapter.config_error().unwrap_or("-")
+                    self.adapter.config_error.as_deref().unwrap_or("-")
                 )
             }
             Some("omarchy-binds") => {
@@ -651,8 +649,8 @@ impl SessionState {
                 // authority output geometry before touching pointer focus.
                 if x < 0
                     || y < 0
-                    || x >= self.output_width() as i32
-                    || y >= self.output_height() as i32
+                    || x >= self.config.output_width as i32
+                    || y >= self.config.output_height as i32
                 {
                     return Err("err pointer out of range\n".into());
                 }
@@ -660,7 +658,7 @@ impl SessionState {
                 // mutates authority focus state, so it follows the shared
                 // wm-disabled/locked guard rather than bypassing input routing.
                 self.wm_control_ready()?;
-                if self.compositor_pointer_warp(x, y).is_err() {
+                if self.pointer_move_internal(x, y, None, false).is_err() {
                     return Err("err pointer out of range\n".into());
                 }
                 format!("ok wm-pointer-warp {x} {y}\n")

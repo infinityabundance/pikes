@@ -183,7 +183,9 @@ fn meta_clip(meta: &LayerMeta) -> Option<Rect> {
 
 /// Destination pixels covered by valid source pixels, clipped to the tile and
 /// optional clip rectangle. `src_x/src_y` is the buffer source at the tile
-/// origin (window geometry coordinates relative to the buffer).
+/// origin (window geometry coordinates relative to the buffer). A non-zero
+/// `src_width/src_height` is a declared viewport source span scaled onto the
+/// whole destination tile.
 fn content_rect(meta: &LayerMeta) -> Rect {
     let tile = Rect::from_xywh(
         i64::from(meta.x),
@@ -191,13 +193,16 @@ fn content_rect(meta: &LayerMeta) -> Rect {
         i64::from(meta.tile_width),
         i64::from(meta.tile_height),
     );
-    let source = Rect::from_xywh(
-        i64::from(meta.x) - i64::from(meta.src_x),
-        i64::from(meta.y) - i64::from(meta.src_y),
-        i64::from(meta.width),
-        i64::from(meta.height),
-    );
-    let rect = tile.intersect(source);
+    let rect = if meta.src_width != 0 {
+        tile
+    } else {
+        tile.intersect(Rect::from_xywh(
+            i64::from(meta.x) - i64::from(meta.src_x),
+            i64::from(meta.y) - i64::from(meta.src_y),
+            i64::from(meta.width),
+            i64::from(meta.height),
+        ))
+    };
     match meta_clip(meta) {
         Some(clip) => rect.intersect(clip),
         None => rect,
@@ -234,12 +239,13 @@ pub fn opaque_layer_rect(layer: &LayerView<'_>) -> Option<Rect> {
     if expected == 0 || layer.pixels.len() != expected {
         return None;
     }
-    let drawn_ok = i64::from(layer.meta.width) - i64::from(layer.meta.src_x)
-        >= i64::from(layer.meta.tile_width)
-        && i64::from(layer.meta.height) - i64::from(layer.meta.src_y)
-            >= i64::from(layer.meta.tile_height)
-        && layer.meta.src_x >= 0
-        && layer.meta.src_y >= 0;
+    let drawn_ok = layer.meta.src_width != 0
+        || (i64::from(layer.meta.width) - i64::from(layer.meta.src_x)
+            >= i64::from(layer.meta.tile_width)
+            && i64::from(layer.meta.height) - i64::from(layer.meta.src_y)
+                >= i64::from(layer.meta.tile_height)
+            && layer.meta.src_x >= 0
+            && layer.meta.src_y >= 0);
     if (layer.meta.border.width > 0 || !layer.meta.clip.is_none()) && !drawn_ok {
         return None;
     }
@@ -393,7 +399,10 @@ pub fn map_surface_damage(
     width: u32,
     height: u32,
 ) -> Vec<IpcRect> {
-    if meta.width == 0 || meta.height == 0 || damage.is_empty() {
+    if meta.width == 0 || meta.height == 0 || meta.src_width != 0 || damage.is_empty() {
+        // Viewport-scaled layers report the full layer rectangle as damage
+        // (conservative: surface damage is not inverse-mapped through the
+        // source scaling); callers fall back to the layer rect on empty.
         return Vec::new();
     }
     let content = content_rect(meta);
@@ -434,6 +443,8 @@ pub fn placement_eq(a: &LayerMeta, b: &LayerMeta) -> bool {
         && a.border == b.border
         && a.src_x == b.src_x
         && a.src_y == b.src_y
+        && a.src_width == b.src_width
+        && a.src_height == b.src_height
         && a.clip == b.clip
         && a.dim == b.dim
         && a.opacity == b.opacity
@@ -799,6 +810,36 @@ pub fn compose_damage_into_with_background(
     true
 }
 
+/// Blend one sampled source pixel into `out[dst..dst + 4]` with the layer's
+/// dim and opacity (shared by premultiplied ARGB and opaque XRGB sources).
+fn blend_pixel(out: &mut [u8], dst: usize, mut s: [u8; 4], dim: u8, opacity: u16) {
+    if dim != 0 {
+        let keep = 255 - u32::from(dim);
+        for channel in &mut s[..3] {
+            *channel = dim_channel(*channel, keep);
+        }
+    }
+    let (a, opacity32) = (s[3] as u32, u32::from(opacity));
+    let a_scaled = u64::from(a) * u64::from(opacity32);
+    if a_scaled == 0 {
+        return;
+    }
+    if a == 255 && opacity32 == 1000 {
+        out[dst..dst + 4].copy_from_slice(&[s[0], s[1], s[2], 0xFF]);
+        return;
+    }
+    // Premultiplied ARGB with opacity: source contribution is
+    // `s * opacity / 1000`, destination is attenuated by
+    // `(1 - a*m/255000)`; combined denominator 255000.
+    let dest_keep = 255_000 - a_scaled;
+    for c in 0..3 {
+        let src_num = u64::from(s[c]) * u64::from(opacity32) * 255;
+        let dst_num = u64::from(out[dst + c]) * dest_keep;
+        out[dst + c] = ((src_num + dst_num + 127_500) / 255_000).min(255) as u8;
+    }
+    out[dst + 3] = 0xFF;
+}
+
 fn composite_layer_in_region(
     out: &mut [u8],
     width: u32,
@@ -806,8 +847,8 @@ fn composite_layer_in_region(
     layer: &LayerView<'_>,
     region: Rect,
 ) {
-    let lw = layer.meta.width as i64;
-    let lh = layer.meta.height as i64;
+    let meta = &layer.meta;
+    let (lw, lh) = (meta.width as i64, meta.height as i64);
     let expected = (lw as usize)
         .checked_mul(lh as usize)
         .and_then(|p| p.checked_mul(4))
@@ -815,76 +856,65 @@ fn composite_layer_in_region(
     if expected == 0 || layer.pixels.len() != expected {
         return;
     }
-    composite_border_in_region(out, width, height, &layer.meta, region);
-    let start_x = i64::from(layer.meta.x) - i64::from(layer.meta.src_x);
-    let start_y = i64::from(layer.meta.y) - i64::from(layer.meta.src_y);
+    composite_border_in_region(out, width, height, meta, region);
     let output = Rect::from_xywh(0, 0, width as i64, height as i64);
-    let clip = content_rect(&layer.meta)
-        .intersect(output)
-        .intersect(region);
+    let clip = content_rect(meta).intersect(output).intersect(region);
     if clip.is_empty() {
         return;
     }
-    match layer.meta.format {
-        PixelFormat::Xrgb8888 => {
-            let sx0 = (clip.x0 - start_x) as usize;
-            let sy0 = (clip.y0 - start_y) as usize;
-            let row_bytes = (clip.x1 - clip.x0) as usize * 4;
+    // Nearest-neighbour source sampling `src_x + floor(rel * span / tile)`:
+    // legacy layers use span == tile (exactly the 1:1 crop mapping), viewport
+    // layers use the declared source span mapped onto the destination tile.
+    let (span_w, span_h) = if meta.src_width != 0 {
+        (i64::from(meta.src_width), i64::from(meta.src_height))
+    } else {
+        (i64::from(meta.tile_width), i64::from(meta.tile_height))
+    };
+    let sample_x = |ox: i64| {
+        (i64::from(meta.src_x) + ((ox - i64::from(meta.x)) * span_w) / i64::from(meta.tile_width))
+            as usize
+    };
+    let sample_y = |oy: i64| {
+        (i64::from(meta.src_y) + ((oy - i64::from(meta.y)) * span_h) / i64::from(meta.tile_height))
+            as usize
+    };
+    let direct = span_w == i64::from(meta.tile_width) && span_h == i64::from(meta.tile_height);
+    let row_bytes = (clip.x1 - clip.x0) as usize * 4;
+    match meta.format {
+        PixelFormat::Xrgb8888 if direct => {
+            let sx0 = sample_x(clip.x0);
             for oy in clip.y0..clip.y1 {
-                let sy = sy0 + (oy - clip.y0) as usize;
-                let src = (sy * (lw as usize) + sx0) * 4;
+                let src = (sample_y(oy) * lw as usize + sx0) * 4;
                 let dst = ((oy as usize) * (width as usize) + clip.x0 as usize) * 4;
                 copy_xrgb_row_masked(
                     &mut out[dst..dst + row_bytes],
                     &layer.pixels[src..src + row_bytes],
-                    layer.meta.dim,
-                    layer.meta.opacity,
+                    meta.dim,
+                    meta.opacity,
                 );
+            }
+        }
+        PixelFormat::Xrgb8888 => {
+            let mut row = vec![0u8; row_bytes];
+            for oy in clip.y0..clip.y1 {
+                let sy = sample_y(oy);
+                for (index, ox) in (clip.x0..clip.x1).enumerate() {
+                    let src = (sy * lw as usize + sample_x(ox)) * 4;
+                    row[index * 4..index * 4 + 4].copy_from_slice(&layer.pixels[src..src + 4]);
+                }
+                let dst = ((oy as usize) * (width as usize) + clip.x0 as usize) * 4;
+                copy_xrgb_row_masked(&mut out[dst..dst + row_bytes], &row, meta.dim, meta.opacity);
             }
         }
         PixelFormat::Argb8888 => {
             for oy in clip.y0..clip.y1 {
-                let sy = (oy - start_y) as usize;
+                let sy = sample_y(oy);
                 for ox in clip.x0..clip.x1 {
-                    let sx = (ox - start_x) as usize;
-                    let src = (sy * (lw as usize) + sx) * 4;
+                    let src = (sy * lw as usize + sample_x(ox)) * 4;
+                    let pixel: [u8; 4] =
+                        layer.pixels[src..src + 4].try_into().expect("4-byte pixel");
                     let dst = ((oy as usize) * (width as usize) + ox as usize) * 4;
-                    let mut s = [
-                        layer.pixels[src],
-                        layer.pixels[src + 1],
-                        layer.pixels[src + 2],
-                        layer.pixels[src + 3],
-                    ];
-                    if layer.meta.dim != 0 {
-                        let keep = 255 - u32::from(layer.meta.dim);
-                        for channel in &mut s[..3] {
-                            *channel = dim_channel(*channel, keep);
-                        }
-                    }
-                    let s = &s;
-                    let a = s[3] as u32;
-                    let opacity = u32::from(layer.meta.opacity);
-                    let a_scaled = u64::from(a) * u64::from(opacity);
-                    if a_scaled == 0 {
-                        continue;
-                    }
-                    if a == 255 && opacity == 1000 {
-                        out[dst] = s[0];
-                        out[dst + 1] = s[1];
-                        out[dst + 2] = s[2];
-                        out[dst + 3] = 0xFF;
-                    } else {
-                        // Premultiplied ARGB with opacity: source contribution
-                        // is `s * opacity / 1000`, destination is attenuated by
-                        // `(1 - a*m/255000)`; combined denominator 255000.
-                        let dest_keep = 255_000 - a_scaled;
-                        for c in 0..3 {
-                            let src_num = u64::from(s[c]) * u64::from(opacity) * 255;
-                            let dst_num = u64::from(out[dst + c]) * dest_keep;
-                            out[dst + c] = ((src_num + dst_num + 127_500) / 255_000).min(255) as u8;
-                        }
-                        out[dst + 3] = 0xFF;
-                    }
+                    blend_pixel(out, dst, pixel, meta.dim, meta.opacity);
                 }
             }
         }
@@ -949,6 +979,8 @@ pub(crate) mod tests {
             border: crate::core::BorderStyle::default(),
             src_x: 0,
             src_y: 0,
+            src_width: 0,
+            src_height: 0,
             clip: ClipRect::NONE,
             dim: 0,
             opacity: 1000,
@@ -1190,6 +1222,8 @@ pub(crate) mod tests {
             border: crate::core::BorderStyle::default(),
             src_x: 0,
             src_y: 0,
+            src_width: 0,
+            src_height: 0,
             clip: ClipRect::NONE,
             dim: 0,
             opacity: 1000,

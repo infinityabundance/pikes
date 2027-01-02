@@ -182,7 +182,7 @@ impl InputAxis {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TextInput {
     keys: Box<str>,
-    sequence: Box<[u16]>,
+    pub sequence: Box<[u16]>,
 }
 
 fn input_alphabet_index(byte: u8) -> Result<usize, ControlErrorCode> {
@@ -253,10 +253,6 @@ impl TextInput {
 
     pub fn sequence(&self) -> &[u16] {
         &self.sequence
-    }
-
-    pub fn char_count(&self) -> usize {
-        self.sequence.len()
     }
 
     fn render_json(&self, out: &mut String) {
@@ -3456,7 +3452,7 @@ mod tests {
         assert_eq!(parse_request_json(&wide_rendered), Ok(wide_action));
         let max_text =
             TextInput::parse("x", &"A".repeat(MAX_INPUT_TEXT_BYTES)).expect("1024-byte payload");
-        assert_eq!(max_text.char_count(), MAX_INPUT_TEXT_BYTES);
+        assert_eq!(max_text.sequence.len(), MAX_INPUT_TEXT_BYTES);
         let max_command = ControlCommand::Input {
             window_id: 9,
             expected_layout_generation: None,

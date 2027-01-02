@@ -63,8 +63,7 @@ use smithay::wayland::shm::{with_buffer_contents, with_buffer_contents_mut, Buff
 
 use super::presentation::monotonic_timestamp;
 use super::{
-    capture, resource_alive_for_client, retain_other_connections, ConnectionId, SessionLockPhase,
-    SessionState, WorkerPhase,
+    capture, resource_alive_for_client, ConnectionId, SessionLockPhase, SessionState, WorkerPhase,
 };
 use crate::core::{capture_geometry_fits, capture_payload_bytes, Layer};
 
@@ -73,7 +72,7 @@ const MAX_SCREENCOPY_FRAMES: usize = 32;
 const MAX_SCREENCOPY_FRAMES_PER_CONNECTION: usize = 16;
 const MAX_SCREENCOPY_PENDING: usize = 16;
 
-struct FrameRecord {
+pub(super) struct FrameRecord {
     id: ObjectId,
     connection: ConnectionId,
     width: u32,
@@ -84,8 +83,8 @@ struct FrameRecord {
 
 connection_owned!(FrameRecord);
 
-struct PendingScreencopy {
-    connection: ConnectionId,
+pub(super) struct PendingScreencopy {
+    pub(super) connection: ConnectionId,
     frame: Option<ZwlrScreencopyFrameV1>,
     frame_id: ObjectId,
     width: u32,
@@ -100,8 +99,8 @@ struct PendingScreencopy {
 
 #[derive(Default)]
 pub(crate) struct ScreencopyState {
-    frames: Vec<FrameRecord>,
-    pending: std::collections::BTreeMap<u64, PendingScreencopy>,
+    pub(super) frames: Vec<FrameRecord>,
+    pub(super) pending: std::collections::BTreeMap<u64, PendingScreencopy>,
 }
 
 authority_global!(ZwlrScreencopyManagerV1, SCREENCOPY_MANAGER_VERSION);
@@ -277,14 +276,14 @@ impl SessionState {
         region: Option<(i32, i32, i32, i32)>,
     ) -> Option<(i32, i32, u32, u32)> {
         let (out_w, out_h) = (
-            i64::from(self.output_width()),
-            i64::from(self.output_height()),
+            i64::from(self.config.output_width),
+            i64::from(self.config.output_height),
         );
         let (x, y, width, height) = region.unwrap_or((
             0,
             0,
-            self.output_width() as i32,
-            self.output_height() as i32,
+            self.config.output_width as i32,
+            self.config.output_height as i32,
         ));
         if out_w <= 0 || out_h <= 0 || width <= 0 || height <= 0 {
             return None;
@@ -469,7 +468,10 @@ impl SessionState {
         );
     }
 
-    fn screencopy_cancel_pending(&mut self, mut pred: impl FnMut(&PendingScreencopy) -> bool) {
+    pub(super) fn screencopy_cancel_pending(
+        &mut self,
+        mut pred: impl FnMut(&PendingScreencopy) -> bool,
+    ) {
         for pending in self.screencopy.pending.values_mut() {
             if pred(pending) {
                 pending.canceled = true;
@@ -608,19 +610,5 @@ impl SessionState {
             .values()
             .map(|pending| pending.started + capture::CAPTURE_TIMEOUT)
             .min()
-    }
-
-    pub(super) fn has_pending_screencopy(&self) -> bool {
-        !self.screencopy.pending.is_empty()
-    }
-
-    pub(super) fn forget_screencopy_connection(&mut self, connection: ConnectionId) {
-        retain_other_connections(&mut self.screencopy.frames, connection);
-        self.screencopy_cancel_pending(|pending| pending.connection == connection);
-    }
-
-    pub(super) fn screencopy_drain_transport(&mut self) {
-        self.screencopy.frames.clear();
-        self.screencopy.pending.clear();
     }
 }

@@ -24,13 +24,13 @@ use crate::core::{
 };
 
 pub const IPC_MAGIC: u32 = 0x5049_4B53; // "PIKS" little endian
-pub const IPC_VERSION: u16 = 13;
+pub const IPC_VERSION: u16 = 14;
 pub const IPC_HEADER_LEN: usize = 64;
-const LAYER_RECORD_LEN: usize = 104;
-const ARENA_LAYER_RECORD_LEN: usize = 120;
+const LAYER_RECORD_LEN: usize = 112;
+const ARENA_LAYER_RECORD_LEN: usize = 128;
 const DAMAGE_RECT_LEN: usize = 16;
-const PRESENT_PAYLOAD_LEN: usize = 84;
-const PRESENT_ARENA_PAYLOAD_LEN: usize = 96;
+const PRESENT_PAYLOAD_LEN: usize = 92;
+const PRESENT_ARENA_PAYLOAD_LEN: usize = 104;
 const PRESENTED_PAYLOAD_LEN: usize = 32;
 const MAX_ERROR_TEXT: usize = 512;
 
@@ -79,6 +79,10 @@ pub struct LayerMeta {
     /// Source origin inside the buffer mapped to the window-rectangle origin.
     pub src_x: i32,
     pub src_y: i32,
+    /// Declared `wp_viewport` source span in buffer pixels (`0/0` = legacy 1:1
+    /// crop); non-zero spans scale nearest-neighbour onto the destination tile.
+    pub src_width: u32,
+    pub src_height: u32,
     /// Optional destination clip (zero width/height = unclipped).
     pub clip: ClipRect,
     /// Per-layer black overlay alpha (`0` normal, `153` = 0.6 dim).
@@ -478,6 +482,17 @@ fn validate_layer_meta(meta: &LayerMeta) -> Result<(), IpcError> {
     {
         return Err(IpcError::Protocol("invalid layer source/clip"));
     }
+    if meta.src_width > meta.width
+        || meta.src_height > meta.height
+        || (meta.src_width == 0) != (meta.src_height == 0)
+        || (meta.src_width != 0
+            && (meta.src_x < 0
+                || meta.src_y < 0
+                || meta.src_x as u32 > meta.width - meta.src_width
+                || meta.src_y as u32 > meta.height - meta.src_height))
+    {
+        return Err(IpcError::Protocol("invalid viewport source span"));
+    }
     if meta.opacity > crate::core::wm::MAX_WINDOW_OPACITY_MILLI {
         return Err(IpcError::Protocol("invalid opacity"));
     }
@@ -556,8 +571,13 @@ fn validate_arena_slice(meta: &LayerMeta, offset: u64, len: u64) -> Result<(), I
 fn encode_layer_meta(out: &mut Vec<u8>, meta: &LayerMeta) {
     put_u64(out, meta.surface.connection.0);
     put_u64(out, meta.surface.surface);
-    put_u64(out, meta.snapshot.0);
     put_u64(out, meta.generation);
+    encode_layer_body(out, meta);
+}
+
+/// Layer fields after the header-surfaced `connection/surface/generation`.
+fn encode_layer_body(out: &mut Vec<u8>, meta: &LayerMeta) {
+    put_u64(out, meta.snapshot.0);
     put_u32(out, meta.width);
     put_u32(out, meta.height);
     put_u32(out, meta.tile_width);
@@ -570,6 +590,8 @@ fn encode_layer_meta(out: &mut Vec<u8>, meta: &LayerMeta) {
     put_u32(out, meta.border.rgb);
     put_i32(out, meta.src_x);
     put_i32(out, meta.src_y);
+    put_u32(out, meta.src_width);
+    put_u32(out, meta.src_height);
     put_i32(out, meta.clip.x);
     put_i32(out, meta.clip.y);
     put_u32(out, meta.clip.width);
@@ -585,100 +607,59 @@ fn decode_border(cur: &mut Cursor<'_>) -> Result<BorderStyle, IpcError> {
     })
 }
 
-struct PresentLayerHead {
-    snapshot: u64,
-    width: u32,
-    height: u32,
-    x: i32,
-    y: i32,
-    tile_width: u32,
-    tile_height: u32,
-    format_raw: u32,
-    stack: u32,
-    border: BorderStyle,
-    src_x: i32,
-    src_y: i32,
-    clip: ClipRect,
-    dim: u8,
-    opacity: u16,
-}
-
-fn encode_present_layer_fields(out: &mut Vec<u8>, layer: &LayerMeta) {
-    put_u32(out, layer.width);
-    put_u32(out, layer.height);
-    put_i32(out, layer.x);
-    put_i32(out, layer.y);
-    put_u32(out, layer.tile_width);
-    put_u32(out, layer.tile_height);
-    put_u32(out, layer.format.to_wl());
-    put_u32(out, layer.stack);
-    put_u32(out, layer.border.width);
-    put_u32(out, layer.border.rgb);
-    put_u64(out, layer.snapshot.0);
-    put_i32(out, layer.src_x);
-    put_i32(out, layer.src_y);
-    put_i32(out, layer.clip.x);
-    put_i32(out, layer.clip.y);
-    put_u32(out, layer.clip.width);
-    put_u32(out, layer.clip.height);
-    put_u32(out, u32::from(layer.dim));
-    put_u32(out, u32::from(layer.opacity));
-}
-
-fn decode_present_layer_head(cur: &mut Cursor<'_>) -> Result<PresentLayerHead, IpcError> {
-    Ok(PresentLayerHead {
-        width: cur.u32()?,
-        height: cur.u32()?,
-        x: cur.i32()?,
-        y: cur.i32()?,
-        tile_width: cur.u32()?,
-        tile_height: cur.u32()?,
-        format_raw: cur.u32()?,
-        stack: cur.u32()?,
-        border: decode_border(cur)?,
-        snapshot: cur.u64()?,
-        src_x: cur.i32()?,
-        src_y: cur.i32()?,
-        clip: ClipRect {
-            x: cur.i32()?,
-            y: cur.i32()?,
-            width: cur.u32()?,
-            height: cur.u32()?,
-        },
-        dim: u8::try_from(cur.u32()?).map_err(|_| IpcError::Protocol("invalid dim"))?,
-        opacity: u16::try_from(cur.u32()?).map_err(|_| IpcError::Protocol("invalid opacity"))?,
-    })
-}
-
-fn decode_present_layer(
-    head: PresentLayerHead,
+fn decode_layer_body(
+    cur: &mut Cursor<'_>,
     connection: u64,
     surface: u64,
     generation: u64,
 ) -> Result<LayerMeta, IpcError> {
-    let format = PixelFormat::from_wl(head.format_raw)
-        .ok_or(IpcError::Protocol("unsupported pixel format"))?;
+    let snapshot = cur.u64()?;
+    let width = cur.u32()?;
+    let height = cur.u32()?;
+    let tile_width = cur.u32()?;
+    let tile_height = cur.u32()?;
+    let x = cur.i32()?;
+    let y = cur.i32()?;
+    let format_raw = cur.u32()?;
+    let stack = cur.u32()?;
+    let border = decode_border(cur)?;
+    let src_x = cur.i32()?;
+    let src_y = cur.i32()?;
+    let src_width = cur.u32()?;
+    let src_height = cur.u32()?;
+    let clip = ClipRect {
+        x: cur.i32()?,
+        y: cur.i32()?,
+        width: cur.u32()?,
+        height: cur.u32()?,
+    };
+    let dim = u8::try_from(cur.u32()?).map_err(|_| IpcError::Protocol("invalid dim"))?;
+    let opacity = u16::try_from(cur.u32()?).map_err(|_| IpcError::Protocol("invalid opacity"))?;
+    let format =
+        PixelFormat::from_wl(format_raw).ok_or(IpcError::Protocol("unsupported pixel format"))?;
     Ok(LayerMeta {
         surface: SurfaceKey {
             connection: crate::core::ConnectionId(connection),
             surface,
         },
-        snapshot: SnapshotId(head.snapshot),
+        snapshot: SnapshotId(snapshot),
         generation,
-        width: head.width,
-        height: head.height,
-        x: head.x,
-        y: head.y,
-        tile_width: head.tile_width,
-        tile_height: head.tile_height,
+        width,
+        height,
+        x,
+        y,
+        tile_width,
+        tile_height,
         format,
-        stack: head.stack,
-        border: head.border,
-        src_x: head.src_x,
-        src_y: head.src_y,
-        clip: head.clip,
-        dim: head.dim,
-        opacity: head.opacity,
+        stack,
+        border,
+        src_x,
+        src_y,
+        src_width,
+        src_height,
+        clip,
+        dim,
+        opacity,
     })
 }
 
@@ -747,51 +728,8 @@ fn decode_arena_layer_entries(
 fn decode_layer_meta(cur: &mut Cursor<'_>) -> Result<LayerMeta, IpcError> {
     let connection = cur.u64()?;
     let surface = cur.u64()?;
-    let snapshot = cur.u64()?;
     let generation = cur.u64()?;
-    let width = cur.u32()?;
-    let height = cur.u32()?;
-    let tile_width = cur.u32()?;
-    let tile_height = cur.u32()?;
-    let x = cur.i32()?;
-    let y = cur.i32()?;
-    let format_raw = cur.u32()?;
-    let stack = cur.u32()?;
-    let border = decode_border(cur)?;
-    let src_x = cur.i32()?;
-    let src_y = cur.i32()?;
-    let clip = ClipRect {
-        x: cur.i32()?,
-        y: cur.i32()?,
-        width: cur.u32()?,
-        height: cur.u32()?,
-    };
-    let dim = u8::try_from(cur.u32()?).map_err(|_| IpcError::Protocol("invalid dim"))?;
-    let opacity = u16::try_from(cur.u32()?).map_err(|_| IpcError::Protocol("invalid opacity"))?;
-    let format =
-        PixelFormat::from_wl(format_raw).ok_or(IpcError::Protocol("unsupported pixel format"))?;
-    let meta = LayerMeta {
-        surface: SurfaceKey {
-            connection: crate::core::ConnectionId(connection),
-            surface,
-        },
-        snapshot: SnapshotId(snapshot),
-        generation,
-        width,
-        height,
-        x,
-        y,
-        tile_width,
-        tile_height,
-        format,
-        stack,
-        border,
-        src_x,
-        src_y,
-        clip,
-        dim,
-        opacity,
-    };
+    let meta = decode_layer_body(cur, connection, surface, generation)?;
     validate_layer_meta(&meta)?;
     Ok(meta)
 }
@@ -827,7 +765,7 @@ pub fn encode_message_into(msg: &Message, out: &mut Vec<u8>) -> Result<(), IpcEr
             validate_layer_meta(layer)?;
             validate_damage_rects(damage)?;
             validate_snapshot_damage(snapshot_damage, layer)?;
-            encode_present_layer_fields(out, layer);
+            encode_layer_body(out, layer);
             put_u32(out, snapshot_damage.len() as u32);
             encode_damage_rects(out, damage);
             encode_damage_rects(out, snapshot_damage);
@@ -983,7 +921,7 @@ pub fn encode_message_into(msg: &Message, out: &mut Vec<u8>) -> Result<(), IpcEr
         } => {
             validate_arena_slice(layer, *offset, *len)?;
             validate_damage_rects(damage)?;
-            encode_present_layer_fields(out, layer);
+            encode_layer_body(out, layer);
             put_u64(out, *offset);
             put_u64(out, *len);
             encode_damage_rects(out, damage);
@@ -1127,7 +1065,7 @@ pub fn decode_message(
             if payload_len < PRESENT_PAYLOAD_LEN + damage_count * DAMAGE_RECT_LEN {
                 return Err(IpcError::Protocol("present payload length"));
             }
-            let head = decode_present_layer_head(&mut payload)?;
+            let layer = decode_layer_body(&mut payload, arg0, arg1, arg2)?;
             let snapshot_damage_count = usize::try_from(payload.u32()?)
                 .map_err(|_| IpcError::Protocol("snapshot damage count"))?;
             if snapshot_damage_count > MAX_DAMAGE_RECTS {
@@ -1138,7 +1076,6 @@ pub fn decode_message(
             {
                 return Err(IpcError::Protocol("present payload length"));
             }
-            let layer = decode_present_layer(head, arg0, arg1, arg2)?;
             validate_layer_meta(&layer)?;
             let damage = decode_damage_rects(&mut payload, damage_count)?;
             let snapshot_damage = decode_damage_rects(&mut payload, snapshot_damage_count)?;
@@ -1239,10 +1176,9 @@ pub fn decode_message(
             if payload_len != PRESENT_ARENA_PAYLOAD_LEN + damage_count * DAMAGE_RECT_LEN {
                 return Err(IpcError::Protocol("present arena payload length"));
             }
-            let head = decode_present_layer_head(&mut payload)?;
+            let layer = decode_layer_body(&mut payload, arg0, arg1, arg2)?;
             let offset = payload.u64()?;
             let len = payload.u64()?;
-            let layer = decode_present_layer(head, arg0, arg1, arg2)?;
             validate_arena_slice(&layer, offset, len)?;
             let damage = decode_damage_rects(&mut payload, damage_count)?;
             if payload.remaining() != 0 {
@@ -1568,6 +1504,8 @@ mod tests {
             border: BorderStyle::default(),
             src_x: 0,
             src_y: 0,
+            src_width: 0,
+            src_height: 0,
             clip: ClipRect::NONE,
             dim: 0,
             opacity: 1000,

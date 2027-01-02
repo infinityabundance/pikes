@@ -336,10 +336,6 @@ impl SelectionState {
             .retain(|_, offer| &offer.device != device || offer.kind != kind);
     }
 
-    fn remove_offers_for_device(&mut self, device: &ObjectId) {
-        self.offers.retain(|_, offer| &offer.device != device);
-    }
-
     fn next_generation(&mut self) -> u64 {
         self.generation = self.generation.wrapping_add(1).max(1);
         self.generation
@@ -355,7 +351,7 @@ impl SessionState {
     }
 
     fn selection_desired_any(&self, kind: SelectionKind) -> Option<(ObjectId, u64, Vec<String>)> {
-        if self.lock_phase != SessionLockPhase::Unlocked || self.input.lock_active() {
+        if self.lock_phase != SessionLockPhase::Unlocked || self.input.lock_active {
             return None;
         }
         let owner = self.selection.owners.get(&kind)?;
@@ -377,7 +373,7 @@ impl SessionState {
         seat_token: Option<u32>,
     ) -> Option<(ObjectId, u64, Vec<String>)> {
         seat_token?;
-        if self.input.keyboard_focus()?.connection != connection {
+        if self.input.keyboard_focus?.connection != connection {
             return None;
         }
         self.selection_desired_any(kind)
@@ -562,8 +558,7 @@ impl SessionState {
             let control = device.is_control();
             let new_focused = control
                 || (token.is_some()
-                    && self.input.keyboard_focus().map(|focus| focus.connection)
-                        == Some(connection));
+                    && self.input.keyboard_focus.map(|focus| focus.connection) == Some(connection));
             let enter = new_focused && !prev_focused;
             let leave = prev_focused && !new_focused;
             for kind in [SelectionKind::Clipboard, SelectionKind::Primary] {
@@ -847,7 +842,7 @@ impl SessionState {
         source_id: Option<ObjectId>,
         serial: u32,
     ) {
-        if self.lock_phase != SessionLockPhase::Unlocked || self.input.lock_active() {
+        if self.lock_phase != SessionLockPhase::Unlocked || self.input.lock_active {
             return;
         }
         let tracked = self.selection.devices.iter().any(|record| {
@@ -875,7 +870,7 @@ impl SessionState {
         }
         let Some(focused) = self
             .input
-            .keyboard_focus()
+            .keyboard_focus
             .filter(|focus| focus.connection == connection)
         else {
             return;
@@ -899,7 +894,7 @@ impl SessionState {
         connection: ConnectionId,
         source_id: Option<ObjectId>,
     ) {
-        if self.lock_phase != SessionLockPhase::Unlocked || self.input.lock_active() {
+        if self.lock_phase != SessionLockPhase::Unlocked || self.input.lock_active {
             return;
         }
         let Some(seat_id) = self
@@ -1026,15 +1021,13 @@ impl SessionState {
         source.handle.send(mime_type.to_string(), fd);
     }
 
-    fn selection_remove_offer(&mut self, offer_id: &ObjectId) {
-        self.selection.offers.remove(offer_id);
-    }
-
     fn selection_remove_device(&mut self, device_id: &ObjectId) {
         self.selection
             .devices
             .retain_compact(|record| &record.id != device_id);
-        self.selection.remove_offers_for_device(device_id);
+        self.selection
+            .offers
+            .retain(|_, offer| &offer.device != device_id);
     }
 }
 
@@ -1236,7 +1229,7 @@ macro_rules! selection_offer_dispatch {
                         state.selection_offer_receive(&offer.id(), &mime_type, fd);
                     }
                     $module::Request::Destroy => {
-                        state.selection_remove_offer(&offer.id());
+                        state.selection.offers.remove(&offer.id());
                     }
                     _ => {}
                 }
@@ -1336,7 +1329,7 @@ dispatch_request_destroyed!(
                 state.selection_offer_receive(&offer.id(), &mime_type, fd);
             }
             wl_data_offer::Request::Destroy => {
-                state.selection_remove_offer(&offer.id());
+                state.selection.offers.remove(&offer.id());
             }
             _ => {}
         }

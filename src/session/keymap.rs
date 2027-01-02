@@ -175,7 +175,7 @@ impl ModifierMap {
 /// One retained validated keymap descriptor: a sealed memfd and metadata.
 pub(super) struct KeymapDescriptor {
     file: File,
-    size: u32,
+    pub(super) size: u32,
     pub modifiers: ModifierMap,
     layout: Option<(String, String)>,
 }
@@ -258,21 +258,17 @@ impl KeymapDescriptor {
     pub(super) fn fresh_fd(&self) -> std::io::Result<File> {
         File::open(format!("/proc/self/fd/{}", self.file.as_raw_fd()))
     }
-
-    pub(super) fn size(&self) -> u32 {
-        self.size
-    }
 }
 
 /// Authority-owned keymap state: retained descriptor, generation, bounded
 /// staged chunk buffer and reject/install diagnostics.
 pub(super) struct KeymapState {
     active: Option<KeymapDescriptor>,
-    generation: u64,
+    pub(super) generation: u64,
     pending: Vec<u8>,
     pending_total: usize,
-    installed: u64,
-    rejected: u64,
+    pub(super) installed: u64,
+    pub(super) rejected: u64,
     last_error: Option<&'static str>,
 }
 
@@ -422,18 +418,6 @@ impl KeymapState {
         self.last_error = Some(reason);
     }
 
-    pub(super) fn generation(&self) -> u64 {
-        self.generation
-    }
-
-    pub(super) fn installed_count(&self) -> u64 {
-        self.installed
-    }
-
-    pub(super) fn rejected_count(&self) -> u64 {
-        self.rejected
-    }
-
     pub(super) fn last_error(&self) -> &'static str {
         self.last_error.unwrap_or("-")
     }
@@ -444,18 +428,8 @@ impl KeymapState {
 /// events. `\n`/`\t` always use the reserved Return/Tab keycodes and every
 /// phase keymap includes them.
 pub(super) struct TextKeymapPlan {
-    descriptors: Vec<KeymapDescriptor>,
-    events: Vec<(u8, u32)>,
-}
-
-impl TextKeymapPlan {
-    pub(super) fn descriptors(&self) -> &[KeymapDescriptor] {
-        &self.descriptors
-    }
-
-    pub(super) fn events(&self) -> &[(u8, u32)] {
-        &self.events
-    }
+    pub(super) descriptors: Vec<KeymapDescriptor>,
+    pub(super) events: Vec<(u8, u32)>,
 }
 
 /// Build the bounded deterministic phase keymaps and event plan for a
@@ -724,27 +698,24 @@ mod tests {
     fn retained_descriptor_stages_atomically_retains_good_and_reuses_fresh_fds() {
         let mut state = KeymapState::new();
         assert!(install_text(&mut state, DEFAULT_KEYMAP_TEXT.as_bytes()));
-        assert_eq!(state.generation(), 1);
-        assert_eq!(state.installed_count(), 1);
+        assert_eq!(state.generation, 1);
+        assert_eq!(state.installed, 1);
         assert_eq!(state.canonical_modifiers(64), 64);
-        let good = state.descriptor().expect("descriptor").size() as usize;
+        let good = state.descriptor().expect("descriptor").size as usize;
 
         // Invalid complete text is rejected atomically and keeps the descriptor.
         assert!(!install_text(&mut state, b"not a keymap"));
-        assert_eq!(state.generation(), 1);
-        assert_eq!(state.installed_count(), 1);
-        assert_eq!(state.rejected_count(), 1);
+        assert_eq!(state.generation, 1);
+        assert_eq!(state.installed, 1);
+        assert_eq!(state.rejected, 1);
         assert_eq!(state.last_error(), "keymap_structure");
-        assert_eq!(
-            state.descriptor().expect("descriptor").size() as usize,
-            good
-        );
+        assert_eq!(state.descriptor().expect("descriptor").size as usize, good);
 
         // Missing modifier declarations fail safely instead of guessing masks.
         let no_modifiers = b"xkb_keymap { xkb_symbols \"x\" { }; };";
         assert!(!install_text(&mut state, no_modifiers));
         assert_eq!(state.last_error(), "keymap_modifiers");
-        assert_eq!(state.generation(), 1);
+        assert_eq!(state.generation, 1);
 
         // Overflow and offset-tagged staging reject without replacing good state.
         let hex = hex_encode(b"abcd");
@@ -752,7 +723,7 @@ mod tests {
         assert_eq!(state.last_error(), "keymap_overflow");
         assert!(!state.accept_chunk(4, 2, b"6162"));
         assert_eq!(state.last_error(), "keymap_interrupted");
-        assert_eq!(state.generation(), 1);
+        assert_eq!(state.generation, 1);
 
         // Explicit offsets: offset 0 starts/resets, mismatches and duplicates
         // reject and abandon, completion installs atomically and post-completion
@@ -774,29 +745,29 @@ mod tests {
         assert!(!state.accept_chunk(tiny.len(), part + 1, hex_encode(second).as_bytes()));
         assert_eq!(state.last_error(), "keymap_offset");
         assert!(install_text(&mut state, tiny));
-        assert_eq!(state.generation(), 2);
-        assert_eq!(state.installed_count(), 2);
+        assert_eq!(state.generation, 2);
+        assert_eq!(state.installed, 2);
         assert_eq!(state.last_error(), "-");
         assert!(!state.accept_chunk(tiny.len(), part, hex_encode(second).as_bytes()));
         assert_eq!(state.last_error(), "keymap_interrupted");
-        assert_eq!(state.generation(), 2);
+        assert_eq!(state.generation, 2);
 
         // Lifecycle discard clears an incomplete transfer but retains the
         // active descriptor; stale continuation is then rejected.
-        let rejected = state.rejected_count();
+        let rejected = state.rejected;
         assert!(!state.accept_chunk(tiny.len(), 0, hex_encode(first).as_bytes()));
         state.discard_pending();
-        assert_eq!(state.rejected_count(), rejected + 1);
+        assert_eq!(state.rejected, rejected + 1);
         assert_eq!(state.last_error(), "keymap_interrupted");
-        assert_eq!(state.generation(), 2);
+        assert_eq!(state.generation, 2);
         state.discard_pending();
-        assert_eq!(state.rejected_count(), rejected + 1);
+        assert_eq!(state.rejected, rejected + 1);
         assert!(!state.accept_chunk(tiny.len(), part, hex_encode(second).as_bytes()));
         assert_eq!(state.last_error(), "keymap_interrupted");
-        assert_eq!(state.generation(), 2);
+        assert_eq!(state.generation, 2);
 
         // Each send gets an independent offset; one reader cannot starve another.
-        let good = state.descriptor().expect("descriptor").size() as usize;
+        let good = state.descriptor().expect("descriptor").size as usize;
         let descriptor = state.descriptor().expect("descriptor");
         let mut first = descriptor.fresh_fd().expect("first fresh fd");
         let mut drained = Vec::new();
@@ -874,8 +845,8 @@ mod tests {
         let keys = "aß @€\n\t";
         let sequence: Vec<u16> = vec![0, 1, 2, 3, 3, 2, 4, 5, 6];
         let plan = text_keymap_plan(keys, &sequence).expect("text keymap plan");
-        assert_eq!(plan.descriptors().len(), 1);
-        let text = descriptor_text(&plan.descriptors()[0]);
+        assert_eq!(plan.descriptors.len(), 1);
+        let text = descriptor_text(&plan.descriptors[0]);
         assert!(text.contains("minimum=8;maximum=127;"), "{text}");
         assert!(text.contains("<RTRN>=36;<TAB>=23;<M>=8;"), "{text}");
         assert!(text.contains(&format!("<K0>={};", 2 + 8)), "{text}");
@@ -893,9 +864,9 @@ mod tests {
         assert!(text.contains("type \"ONE_LEVEL\""), "{text}");
         assert!(text.contains("modifier_map Shift {<M>};"), "{text}");
         assert_xkbcommon_compiles(&text);
-        assert_eq!(plan.events()[0], (0, 2));
-        assert_eq!(plan.events()[7], (0, TEXT_RETURN_KEYCODE));
-        assert_eq!(plan.events()[8], (0, TEXT_TAB_KEYCODE));
+        assert_eq!(plan.events[0], (0, 2));
+        assert_eq!(plan.events[7], (0, TEXT_RETURN_KEYCODE));
+        assert_eq!(plan.events[8], (0, TEXT_TAB_KEYCODE));
 
         // More unique symbols than one ordinary pool phase: bounded multi-phase
         // keymaps reuse the same ordinary keycodes in distinct phases.
@@ -904,8 +875,8 @@ mod tests {
             .collect();
         let wide_sequence: Vec<u16> = (0..wide.chars().count() as u16).collect();
         let wide_plan = text_keymap_plan(&wide, &wide_sequence).expect("multi-phase plan");
-        assert_eq!(wide_plan.descriptors().len(), 2);
-        for (phase, descriptor) in wide_plan.descriptors().iter().enumerate() {
+        assert_eq!(wide_plan.descriptors.len(), 2);
+        for (phase, descriptor) in wide_plan.descriptors.iter().enumerate() {
             let phase_text = descriptor_text(descriptor);
             assert!(
                 phase_text.contains("minimum=8;maximum=127;"),
@@ -918,17 +889,17 @@ mod tests {
             );
             assert_xkbcommon_compiles(&phase_text);
             let phase_events: Vec<_> = wide_plan
-                .events()
+                .events
                 .iter()
                 .filter(|event| event.0 == phase as u8)
                 .collect();
             assert!(!phase_events.is_empty(), "phase {phase} unused");
         }
-        assert_eq!(wide_plan.events()[TEXT_KEYCODE_POOL_SIZE - 1].0, 0);
-        assert_eq!(wide_plan.events()[TEXT_KEYCODE_POOL_SIZE].0, 1);
+        assert_eq!(wide_plan.events[TEXT_KEYCODE_POOL_SIZE - 1].0, 0);
+        assert_eq!(wide_plan.events[TEXT_KEYCODE_POOL_SIZE].0, 1);
         assert_eq!(
-            wide_plan.events()[TEXT_KEYCODE_POOL_SIZE].1,
-            wide_plan.events()[0].1
+            wide_plan.events[TEXT_KEYCODE_POOL_SIZE].1,
+            wide_plan.events[0].1
         );
 
         assert_eq!(

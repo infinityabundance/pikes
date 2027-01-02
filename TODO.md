@@ -4374,6 +4374,33 @@ claim without evidence. Keep classifications honest and the authority razor-thin
   D292 (D290 live measured 29 interfaces at D289; current code advertises 32
   by construction); no Verified parity claim; `requirements-v3.tsv`, budgets
   and adapter untouched.
+  **D299 `wp_viewporter` and `wp_fractional_scale_manager_v1` (v1):** both
+  globals are now advertised from pinned `wayland-protocols` 0.32.8 (34
+  interfaces by construction): `src/session/viewporter.rs` (double-buffered
+  24.8 fixed source rectangle and destination size, immediate `bad_value`,
+  commit `bad_size`/`out_of_buffer` reverting pending, `viewport_exists`
+  duplicate, `no_surface` tombstone until object destroy, silent destroy,
+  bounds 32/8 via shared `SurfaceObjectTable`) and
+  `src/session/fractional_scale.rs` (`preferred_scale(120)` once, duplicate
+  `fractional_scale_exists`, destroy/recreate, surface/disconnect cleanup).
+  Viewport state resolves into `Layer.src_width/src_height` + destination
+  tile (IPC version 14; legacy layers keep `src_width == 0` and the exact
+  previous 1:1 path) and the software composer samples nearest-neighbour
+  `src_x + floor(d_x * src_width / tile_width)` with conservative full-layer
+  damage for scaled layers. Tests: `tests/viewporter.rs` 18 real-client
+  tests, `tests/alpha_modifier.rs` 12/0 (dead-surface destroy silent per
+  protocol), `--lib session` 58/0, full `./lab/run test` 1,237/0/61
+  (`test-1798866654`); fmt PASS (`fmt-1798866647`); focused
+  (`shell-1798866559`); budget PASS (`budget-1798866801`): authority
+  52,397/52,400, renderer 2,399/2,400, adapter 13,449 unchanged, deployment
+  72,758, stripped authority 4,194,648 B, deployment stripped 5,921,848 B,
+  RSS 5,536, idle 0/0; audit PASS (`shell-1798866903`). Release profile now
+  sets `panic = "abort"` because the authority has no unwind-recovery sites
+  and the stripped binary measured 4,730,896 B without it (`budget-1798866910`
+  diagnostic FAIL) vs 4,194,648 B with it; consolidation freed ~520
+  authority lines before adding the protocols. Non-claims: no DMA-BUF,
+  fractional buffer scaling, filtering, output scale changes, GL resampling
+  or WM layout/viewport integration; no live/differential run for D299.
   **D293 Q85 pinned Dock multiline Lua function dispatch:** the pinned
   consumer `shell/plugins/dock/Dock.qml:287-293` sends raw `dispatch
   function() … end` over the Hyprland request socket (Quickshell 0.3.2

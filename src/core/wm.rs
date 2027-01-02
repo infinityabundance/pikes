@@ -1367,13 +1367,13 @@ struct LayoutCache {
 /// Pure single-writer window/workspace/focus state.
 #[derive(Debug, Clone)]
 pub struct Wm {
-    current: usize,
+    pub current: usize,
     /// Previously focused normal workspace (single monitor model).
     last_workspace: Option<usize>,
     /// Normal workspaces `0..WORKSPACE_COUNT` followed by special workspaces
     /// in creation order; `specials[i]` names slot `WORKSPACE_COUNT + i`.
     workspaces: Vec<Workspace>,
-    specials: Vec<SpecialWorkspaceName>,
+    pub specials: Vec<SpecialWorkspaceName>,
     /// Active named special workspace overlay (index into `specials`); hidden
     /// normal workspace state in `current` is preserved while it is shown.
     active_special: Option<usize>,
@@ -1381,13 +1381,13 @@ pub struct Wm {
     windows: BTreeMap<SurfaceKey, WindowMeta>,
     /// Keys whose press was consumed as a WM shortcut and whose release must
     /// also be consumed instead of leaking to the focused client.
-    consumed_keys: BTreeSet<u32>,
-    config: WmConfig,
-    default_layout: WorkspaceLayout,
-    layout_version: u64,
+    pub consumed_keys: BTreeSet<u32>,
+    pub config: WmConfig,
+    pub default_layout: WorkspaceLayout,
+    pub layout_version: u64,
     layout_cache: RefCell<Option<LayoutCache>>,
-    layout_recomputes: Cell<u64>,
-    layout_cache_reuses: Cell<u64>,
+    pub layout_recomputes: Cell<u64>,
+    pub layout_cache_reuses: Cell<u64>,
 }
 
 impl Default for Wm {
@@ -1415,17 +1415,9 @@ impl Wm {
         }
     }
 
-    pub fn config(&self) -> WmConfig {
-        self.config
-    }
-
     /// Global default tiled layout (pinned `general:layout`).
     pub fn layout_label(&self) -> &'static str {
         self.default_layout.label()
-    }
-
-    pub fn default_layout(&self) -> WorkspaceLayout {
-        self.default_layout
     }
 
     /// Effective tiled layout of one workspace slot (special workspaces follow
@@ -1615,18 +1607,6 @@ impl Wm {
         true
     }
 
-    pub fn layout_version(&self) -> u64 {
-        self.layout_version
-    }
-
-    pub fn layout_recomputes(&self) -> u64 {
-        self.layout_recomputes.get()
-    }
-
-    pub fn layout_cache_reuses(&self) -> u64 {
-        self.layout_cache_reuses.get()
-    }
-
     fn note_layout_intent(&mut self) {
         self.layout_version = self.layout_version.saturating_add(1);
         *self.layout_cache.borrow_mut() = None;
@@ -1634,10 +1614,6 @@ impl Wm {
 
     fn invalidate_layout_cache(&self) {
         *self.layout_cache.borrow_mut() = None;
-    }
-
-    pub fn current_workspace(&self) -> usize {
-        self.current
     }
 
     pub fn active_special(&self) -> Option<&str> {
@@ -1648,10 +1624,6 @@ impl Wm {
 
     pub fn active_special_workspace(&self) -> Option<usize> {
         self.active_special.map(|index| WORKSPACE_COUNT + index)
-    }
-
-    pub fn special_names(&self) -> &[SpecialWorkspaceName] {
-        &self.specials
     }
 
     pub fn special_workspace_slot(&self, name: &str) -> Option<usize> {
@@ -4667,13 +4639,7 @@ impl Wm {
         self.consumed_keys.remove(&keycode)
     }
 
-    /// Drop all consumed-key markers (called when session lock activates so
-    /// held physical keys are reported accurately to lock surfaces).
-    pub fn clear_consumed(&mut self) {
-        self.consumed_keys.clear();
-    }
-
-    /// Restore focus to a still-tracked window on its workspace when the
+    /// Restore focus to a still-tracked window on its workspace when it
     /// workspace is current, using explicit output/usable geometry.
     pub fn focus_surface_in(
         &mut self,
@@ -4886,14 +4852,14 @@ mod tests {
         assert_eq!(WORKSPACE_COUNT, 10);
         wm.map_window(key(1), 320, 240);
         wm.map_window(key(2), 320, 240);
-        assert_eq!(wm.current_workspace(), 0);
+        assert_eq!(wm.current, 0);
         assert_eq!(wm.visible_windows(), vec![key(1), key(2)]);
         assert_eq!(wm.focused(), Some(key(2)));
         assert!(wm.focus_prev());
         assert_eq!(wm.focused(), Some(key(1)));
 
         assert!(wm.switch_workspace(1));
-        assert_eq!(wm.current_workspace(), 1);
+        assert_eq!(wm.current, 1);
         assert!(wm.visible_windows().is_empty());
         assert_eq!(wm.focused(), None);
         assert!(wm.map_window(key(3), 320, 240));
@@ -4914,7 +4880,7 @@ mod tests {
         assert_eq!(wm.focused(), Some(key(1)));
         assert!(!wm.switch_workspace(0));
         assert!(!wm.switch_workspace(WORKSPACE_COUNT));
-        assert_eq!(wm.current_workspace(), 0);
+        assert_eq!(wm.current, 0);
         // Highest workspace (10) is reachable and retained.
         assert!(wm.switch_workspace(9));
         assert!(wm.map_window(key(9), 320, 240));
@@ -5222,11 +5188,11 @@ mod tests {
         assert!(wm.map_window_in(key(2), output, output));
         assert_eq!(wm.fullscreen_mode(key(2)), FullscreenMode::None);
         let tiled = wm.clone();
-        let version = wm.layout_version();
+        let version = wm.layout_version;
         assert!(wm
             .apply_command_in(WmCommand::ToggleMaximized(None), output, output)
             .changed());
-        assert_eq!(wm.layout_version(), version + 1);
+        assert_eq!(wm.layout_version, version + 1);
         assert_eq!(wm.fullscreen_mode(key(2)), FullscreenMode::Maximized);
         assert!(wm.is_fullscreen(key(2)));
         assert!(!wm.layout_equal(&tiled));
@@ -5343,9 +5309,9 @@ mod tests {
             wm.tile_for(key(2), 320, 240),
             Some(TileRect::new(160, 0, 160, 240))
         );
-        let version = wm.layout_version();
+        let version = wm.layout_version;
         assert!(wm.apply_command(WmCommand::ToggleSplit).changed());
-        assert_eq!(wm.layout_version(), version + 1);
+        assert_eq!(wm.layout_version, version + 1);
         assert_eq!(
             wm.tile_for(key(1), 320, 240),
             Some(TileRect::new(0, 0, 320, 120))
@@ -5449,11 +5415,11 @@ mod tests {
         assert!(wm
             .apply_command(WmCommand::SwitchWorkspaceRelative(1))
             .changed());
-        assert_eq!(wm.current_workspace(), 0);
+        assert_eq!(wm.current, 0);
         assert!(wm
             .apply_command(WmCommand::SwitchWorkspaceRelative(-1))
             .changed());
-        assert_eq!(wm.current_workspace(), 9);
+        assert_eq!(wm.current, 9);
 
         let mut history = Wm::new();
         assert!(history.switch_workspace(3));
@@ -5461,11 +5427,11 @@ mod tests {
         assert!(history
             .apply_command(WmCommand::SwitchWorkspacePrevious)
             .changed());
-        assert_eq!(history.current_workspace(), 3);
+        assert_eq!(history.current, 3);
         assert!(history
             .apply_command(WmCommand::SwitchWorkspacePrevious)
             .changed());
-        assert_eq!(history.current_workspace(), 5);
+        assert_eq!(history.current, 5);
 
         // Focus of a hidden window and follow-moves update the previous
         // workspace history too.
@@ -5474,11 +5440,11 @@ mod tests {
         assert!(hidden.move_window_to_workspace(key(1), 4));
         assert!(hidden.switch_workspace(2));
         assert!(hidden.focus_window(key(1)));
-        assert_eq!(hidden.current_workspace(), 4);
+        assert_eq!(hidden.current, 4);
         assert!(hidden
             .apply_command(WmCommand::SwitchWorkspacePrevious)
             .changed());
-        assert_eq!(hidden.current_workspace(), 2);
+        assert_eq!(hidden.current, 2);
 
         let mut follow = Wm::new();
         follow.map_window(key(1), 320, 240);
@@ -5491,11 +5457,11 @@ mod tests {
                 follow: true,
             })
             .changed());
-        assert_eq!(follow.current_workspace(), 5);
+        assert_eq!(follow.current, 5);
         assert!(follow
             .apply_command(WmCommand::SwitchWorkspacePrevious)
             .changed());
-        assert_eq!(follow.current_workspace(), 2);
+        assert_eq!(follow.current, 2);
 
         let mut a = Wm::new();
         assert!(a.switch_workspace(1));
@@ -5562,7 +5528,7 @@ mod tests {
         focus.map_window(key(1), 320, 240);
         assert!(focus.move_window_to_workspace(key(1), 7));
         assert!(focus.focus_window(key(1)));
-        assert_eq!(focus.current_workspace(), 7);
+        assert_eq!(focus.current, 7);
         assert_eq!(focus.focused(), Some(key(1)));
         assert!(!focus.focus_window(key(999)));
         // Close resolves focused or explicit targets without mutating state.
@@ -5599,7 +5565,7 @@ mod tests {
             }),
             CommandOutcome::Changed
         );
-        assert_eq!(wm.current_workspace(), 0);
+        assert_eq!(wm.current, 0);
         assert_eq!(wm.focused(), Some(key(3)));
         assert_eq!(wm.focused_in(1), Some(key(2)));
         // With follow: move and workspace switch are one reducer transition;
@@ -5612,7 +5578,7 @@ mod tests {
             }),
             CommandOutcome::Changed
         );
-        assert_eq!(wm.current_workspace(), 2);
+        assert_eq!(wm.current, 2);
         assert_eq!(wm.focused(), Some(key(3)));
         assert_eq!(wm.workspace_of(key(3)), Some(2));
         assert_eq!(wm.workspace_of(key(1)), Some(0));
@@ -5631,7 +5597,7 @@ mod tests {
             target: 1,
             follow: true,
         });
-        assert_eq!(target.current_workspace(), 1);
+        assert_eq!(target.current, 1);
         assert_eq!(target.focused(), Some(key(11)));
         assert_eq!(target.workspace_of(key(12)), Some(1));
     }
@@ -5654,9 +5620,9 @@ mod tests {
         // Mapping a new regular window while fullscreen takes over fullscreen
         // and focus atomically in one layout-intent transition (pinned
         // Omarchy option-1 behavior).
-        let version = wm.layout_version();
+        let version = wm.layout_version;
         assert!(wm.map_window(key(3), 320, 240));
-        assert_eq!(wm.layout_version(), version + 1);
+        assert_eq!(wm.layout_version, version + 1);
         assert_eq!(wm.focused(), Some(key(3)));
         assert!(wm.is_fullscreen(key(3)));
         assert!(!wm.is_fullscreen(key(1)));
@@ -5676,11 +5642,11 @@ mod tests {
             .changed());
         assert_eq!(wm.focused(), Some(key(3)));
         assert!(wm.is_fullscreen(key(3)));
-        let before = wm.layout_version();
+        let before = wm.layout_version;
         assert!(wm
             .apply_command_in(WmCommand::FocusNext, output, output)
             .changed());
-        assert!(wm.layout_version() > before);
+        assert!(wm.layout_version > before);
         assert_eq!(wm.focused(), Some(key(1)));
         assert!(wm.is_fullscreen(key(1)));
         assert!(!wm.is_fullscreen(key(2)));
@@ -5735,9 +5701,9 @@ mod tests {
             wm.apply_command_in(WmCommand::ToggleFullscreen(Some(key(1))), output, output),
             CommandOutcome::Changed
         );
-        let version = wm.layout_version();
+        let version = wm.layout_version;
         assert!(wm.map_window(key(2), 320, 240));
-        assert_eq!(wm.layout_version(), version + 1);
+        assert_eq!(wm.layout_version, version + 1);
         assert!(wm.is_fullscreen(key(2)));
         assert!(!wm.is_fullscreen(key(1)));
         assert_eq!(wm.focused(), Some(key(2)));
@@ -5748,9 +5714,9 @@ mod tests {
         assert!(zero
             .apply_command_in(WmCommand::ToggleFullscreen(Some(key(1))), output, empty)
             .changed());
-        let version = zero.layout_version();
+        let version = zero.layout_version;
         assert!(zero.map_window_in(key(2), output, empty));
-        assert_eq!(zero.layout_version(), version + 1);
+        assert_eq!(zero.layout_version, version + 1);
         assert!(zero.is_fullscreen(key(1)));
         assert!(!zero.is_fullscreen(key(2)));
         assert_ne!(zero.focused(), Some(key(2)));
@@ -5832,15 +5798,15 @@ mod tests {
         wm.map_window(key(1), 320, 240);
         wm.map_window(key(2), 320, 240);
         assert_layout_matches_uncached_oracle(&wm, output, area);
-        let before = wm.layout_recomputes();
+        let before = wm.layout_recomputes.get();
         assert_layout_matches_uncached_oracle(&wm, output, area);
         assert_eq!(
-            wm.layout_recomputes(),
+            wm.layout_recomputes.get(),
             before,
             "unchanged layout must not recompute"
         );
-        let reuses = wm.layout_cache_reuses();
-        let version = wm.layout_version();
+        let reuses = wm.layout_cache_reuses.get();
+        let version = wm.layout_version;
         // Focus/workspace-only transitions do not change per-workspace geometry
         // and therefore do not invalidate the layout cache when evaluated with
         // the same configured output/usable geometry.
@@ -5853,51 +5819,51 @@ mod tests {
         assert!(wm
             .apply_command_in(WmCommand::SwitchWorkspace(0), output, area)
             .changed());
-        assert_eq!(wm.layout_version(), version);
+        assert_eq!(wm.layout_version, version);
         assert_layout_matches_uncached_oracle(&wm, output, area);
-        assert_eq!(wm.layout_recomputes(), before);
-        assert!(wm.layout_cache_reuses() > reuses);
+        assert_eq!(wm.layout_recomputes.get(), before);
+        assert!(wm.layout_cache_reuses.get() > reuses);
 
         // Each layout-intent mutation invalidates the cache and recomputes once
         // per geometry; the cached result equals the uncached scalar oracle.
         let check_change = |wm: &mut Wm, label: &str, changed: bool| {
             assert!(changed, "{label}: expected change");
             assert_layout_matches_uncached_oracle(wm, output, area);
-            let prev_recomputes = wm.layout_recomputes();
+            let prev_recomputes = wm.layout_recomputes.get();
             assert_layout_matches_uncached_oracle(wm, output, area);
             assert_eq!(
-                wm.layout_recomputes(),
+                wm.layout_recomputes.get(),
                 prev_recomputes,
                 "{label}: cached oracle must reuse one layout"
             );
         };
-        let version = wm.layout_version();
+        let version = wm.layout_version;
         let changed = wm.toggle_floating(Some(key(2)));
-        assert!(wm.layout_version() > version, "toggle_floating version");
+        assert!(wm.layout_version > version, "toggle_floating version");
         check_change(&mut wm, "toggle_floating", changed);
-        let version = wm.layout_version();
+        let version = wm.layout_version;
         let changed = wm.toggle_floating(Some(key(2)));
-        assert!(wm.layout_version() > version, "toggle_floating restore");
+        assert!(wm.layout_version > version, "toggle_floating restore");
         check_change(&mut wm, "toggle_floating restore", changed);
-        let version = wm.layout_version();
+        let version = wm.layout_version;
         let changed = wm.toggle_fullscreen(Some(key(1)));
-        assert!(wm.layout_version() > version, "toggle_fullscreen version");
+        assert!(wm.layout_version > version, "toggle_fullscreen version");
         check_change(&mut wm, "toggle_fullscreen", changed);
-        let version = wm.layout_version();
+        let version = wm.layout_version;
         let changed = wm.swap_prev();
-        assert!(wm.layout_version() > version, "swap version");
+        assert!(wm.layout_version > version, "swap version");
         check_change(&mut wm, "swap", changed);
-        let version = wm.layout_version();
+        let version = wm.layout_version;
         let changed = wm.move_window_to_workspace(key(1), 3);
-        assert!(wm.layout_version() > version, "move version");
+        assert!(wm.layout_version > version, "move version");
         check_change(&mut wm, "move workspace", changed);
-        let version = wm.layout_version();
+        let version = wm.layout_version;
         let changed = wm.remove_window_in(key(2), output, area);
-        assert!(wm.layout_version() > version, "remove version");
+        assert!(wm.layout_version > version, "remove version");
         check_change(&mut wm, "remove_window_in", changed);
-        let version = wm.layout_version();
+        let version = wm.layout_version;
         let changed = wm.map_window(key(9), 320, 240);
-        assert!(wm.layout_version() > version, "map version");
+        assert!(wm.layout_version > version, "map version");
         check_change(&mut wm, "map", changed);
 
         // Geometry change invalidates without a layout-intent version bump.
@@ -5909,9 +5875,9 @@ mod tests {
         ] {
             let out = TileRect::new(0, 0, w, h);
             let ar = TileRect::new(ax, ay, aw, ah);
-            let prev = wm.layout_recomputes();
+            let prev = wm.layout_recomputes.get();
             assert_layout_matches_uncached_oracle(&wm, out, ar);
-            assert_eq!(wm.layout_recomputes(), prev + 1, "geometry recompute");
+            assert_eq!(wm.layout_recomputes.get(), prev + 1, "geometry recompute");
         }
 
         // Deterministic mixed transition sequence across workspaces/geometries.
@@ -6040,7 +6006,7 @@ mod tests {
         assert!(wm.is_visible(key(1)) && wm.workspace_is_visible(0));
         assert!(wm.workspace_is_visible(WORKSPACE_COUNT));
         assert!(wm.displayed_windows().is_empty());
-        assert_eq!(wm.current_workspace(), 0);
+        assert_eq!(wm.current, 0);
 
         // Toggling it off restores the normal scene and remembered focus.
         assert!(wm
@@ -6116,7 +6082,7 @@ mod tests {
             .apply_command_in(WmCommand::ToggleSpecial(special("qconsole")), output, area)
             .changed());
         assert!(!shown.layout_equal(&renamed));
-        assert_eq!(renamed.special_names().len(), 2);
+        assert_eq!(renamed.specials.len(), 2);
         assert_eq!(renamed.special_workspace_slot("scratchpad"), Some(10));
         assert_eq!(renamed.special_workspace_slot("qconsole"), Some(11));
         assert_eq!(renamed.special_name_for(11), Some("qconsole"));
@@ -6191,7 +6157,7 @@ mod tests {
         assert!(two
             .apply_command_in(WmCommand::SwitchWorkspace(1), output, area)
             .changed());
-        assert_eq!(two.current_workspace(), 1);
+        assert_eq!(two.current, 1);
         assert_eq!(two.active_special(), None);
         assert!(two.visible_windows().is_empty());
         assert!(two
@@ -6324,7 +6290,7 @@ mod tests {
                 .apply_command_in(WmCommand::ToggleSpecial(special(&name)), output, area)
                 .changed());
         }
-        assert_eq!(wm.special_names().len(), MAX_SPECIAL_WORKSPACES);
+        assert_eq!(wm.specials.len(), MAX_SPECIAL_WORKSPACES);
         assert_eq!(
             wm.workspace_slots(),
             WORKSPACE_COUNT + MAX_SPECIAL_WORKSPACES
@@ -6346,7 +6312,7 @@ mod tests {
             ),
             CommandOutcome::Unchanged
         );
-        assert_eq!(wm.special_names().len(), MAX_SPECIAL_WORKSPACES);
+        assert_eq!(wm.specials.len(), MAX_SPECIAL_WORKSPACES);
         assert_eq!(wm.workspace_of(key(1)), Some(0));
         // Existing names still toggle normally at the limit.
         let last = names.last().expect("last special name");
@@ -6399,7 +6365,7 @@ mod tests {
         assert_eq!(wm.effective_workspace(), 0);
         assert_eq!(wm.visible_windows(), vec![key(1)]);
         assert_eq!(wm.workspace_of(key(2)), Some(1));
-        assert_eq!(wm.special_names().len(), 1);
+        assert_eq!(wm.specials.len(), 1);
 
         // Closing the only window in an active special also hides it.
         assert!(wm
@@ -6436,7 +6402,7 @@ mod tests {
             ),
             CommandOutcome::Unchanged
         );
-        assert!(empty.special_names().is_empty());
+        assert!(empty.specials.is_empty());
     }
 
     #[test]
@@ -6458,11 +6424,11 @@ mod tests {
             ]
         );
         let before = wm.clone();
-        let version = wm.layout_version();
+        let version = wm.layout_version;
         assert!(wm
             .apply_command_in(WmCommand::Resize { x: -80, y: 0 }, output, output)
             .changed());
-        assert_eq!(wm.layout_version(), version + 1);
+        assert_eq!(wm.layout_version, version + 1);
         assert!(!wm.layout_equal(&before));
         assert_eq!(
             wm.layout_in_output(0, output, output),
@@ -7533,7 +7499,7 @@ mod tests {
             ..WmConfig::default()
         });
         assert_eq!(
-            wm.config(),
+            wm.config,
             WmConfig {
                 border_size: 2,
                 resize_on_border: true,
@@ -8224,7 +8190,7 @@ mod tests {
         let before_layout = wm.layout_in_output(0, output, output);
         let before_one = wm.rect_for(key(1), output, output).unwrap();
         let before_three = wm.rect_for(key(3), output, output).unwrap();
-        let version = wm.layout_version();
+        let version = wm.layout_version;
         assert!(wm
             .apply_command_in(
                 WmCommand::SwapWindow {
@@ -8235,7 +8201,7 @@ mod tests {
                 output,
             )
             .changed());
-        assert_eq!(wm.layout_version(), version + 1);
+        assert_eq!(wm.layout_version, version + 1);
         assert_eq!(wm.focused(), Some(key(3)));
         assert_eq!(wm.rect_for(key(1), output, output), Some(before_three));
         assert_eq!(wm.rect_for(key(3), output, output), Some(before_one));
@@ -8434,9 +8400,9 @@ mod tests {
         // box is full-width 120px high so the drop splits it horizontally.
         // Left half puts source first and 2 down one level instead of swapping.
         let mut wm = three();
-        let version = wm.layout_version();
+        let version = wm.layout_version;
         assert!(drop(&mut wm, 1, 2, 40, 60).changed());
-        assert_eq!(wm.layout_version(), version + 1);
+        assert_eq!(wm.layout_version, version + 1);
         assert_eq!(wm.focused(), Some(key(1)));
         assert_eq!(wm.workspace_windows(0), &[key(1), key(2), key(3)]);
         assert_eq!(
@@ -8655,11 +8621,11 @@ mod tests {
             )
             .changed());
         assert_eq!(wm.workspaces[0].scroll_columns[1].width, 5_900);
-        let version = wm.layout_version();
+        let version = wm.layout_version;
         // Source 2 is removed first; its preserved 0.59 column width is
         // inserted before target 1 (columns [2, 1, 3]) rather than swapping.
         assert!(drop(&mut wm, 2, 1, 40).changed());
-        assert_eq!(wm.layout_version(), version + 1);
+        assert_eq!(wm.layout_version, version + 1);
         assert_eq!(wm.focused(), Some(key(2)));
         assert_eq!(wm.workspace_windows(0), &[key(2), key(1), key(3)]);
         let columns = &wm.workspaces[0].scroll_columns;

@@ -777,8 +777,8 @@ pub struct Journal {
     write: usize,
     len: usize,
     next_seq: u64,
-    total: u64,
-    dropped: u64,
+    pub total: u64,
+    pub dropped: u64,
 }
 
 impl Journal {
@@ -803,14 +803,6 @@ impl Journal {
 
     pub fn is_empty(&self) -> bool {
         self.len == 0
-    }
-
-    pub fn total_recorded(&self) -> u64 {
-        self.total
-    }
-
-    pub fn dropped(&self) -> u64 {
-        self.dropped
     }
 
     /// Append one typed event. Allocation-free: writes one fixed slot in the
@@ -970,8 +962,8 @@ mod tests {
             assert_eq!(seq, i + 1, "sequence starts at one and increases by one");
         }
         assert_eq!(journal.len(), JOURNAL_CAPACITY);
-        assert_eq!(journal.total_recorded(), JOURNAL_CAPACITY as u64 + extra);
-        assert_eq!(journal.dropped(), extra);
+        assert_eq!(journal.total, JOURNAL_CAPACITY as u64 + extra);
+        assert_eq!(journal.dropped, extra);
         assert_eq!(
             journal.oldest_stored_seq(),
             Some(extra + 1),

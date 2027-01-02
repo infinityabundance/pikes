@@ -78,7 +78,7 @@ pub(crate) struct SurfaceHierarchy {
     pub nodes: BTreeMap<SurfaceKey, SurfaceNode>,
     /// Subsurface edges whose parent wl_surface has not acquired a hierarchy
     /// role yet (wl_subcompositor.get_subsurface permits any wl_surface).
-    pending_subs: Vec<(SurfaceKey, SurfaceKey, u64)>,
+    pub(crate) pending_subs: Vec<(SurfaceKey, SurfaceKey, u64)>,
 }
 
 fn unmap_popup_node(candidate: &mut SurfaceHierarchy, key: SurfaceKey) {
@@ -177,10 +177,6 @@ impl SurfaceHierarchy {
             }
         }
         None
-    }
-
-    pub fn pending_len(&self) -> usize {
-        self.pending_subs.len()
     }
 
     pub fn ensure_toplevel(&mut self, key: SurfaceKey, order: u64) {
@@ -606,7 +602,7 @@ fn capture_hash_input_region(hash: &mut u64, region: Option<&SurfaceInputRegion>
         return;
     };
     capture_hash_u64(hash, 1);
-    capture_hash_u64(hash, u64::from(region.is_overflow()));
+    capture_hash_u64(hash, u64::from(region.overflow));
     capture_hash_u64(hash, region.rects().len() as u64);
     for rect in region.rects() {
         capture_hash_u64(
@@ -697,13 +693,20 @@ impl PlacedNode {
 /// is hit-tested while surface-local coordinates retain the layer source
 /// origin (window geometry / placed `src_x`/`src_y`).
 pub(super) fn layer_input_mapping(layer: &Layer) -> InputRect {
+    // Viewport layers deliver surface-local coordinates from the placed
+    // destination origin; the source origin is buffer-space only.
+    let (origin_x, origin_y) = if layer.src_width != 0 {
+        (0, 0)
+    } else {
+        (layer.src_x, layer.src_y)
+    };
     InputRect::from_rect_and_origin(
         layer.x,
         layer.y,
         layer.tile_width,
         layer.tile_height,
-        layer.src_x,
-        layer.src_y,
+        origin_x,
+        origin_y,
     )
 }
 
@@ -855,8 +858,8 @@ impl SessionState {
             return Err("surface hierarchy limit reached");
         }
         let order = self.hierarchy_next_order();
-        let mapped = self.layer_stack.is_mapped(key);
-        self.hierarchy.ensure_layer(key, order, mapped);
+        self.hierarchy
+            .ensure_layer(key, order, self.layer_stack.is_mapped(key));
         Ok(())
     }
 
@@ -876,10 +879,6 @@ impl SessionState {
     ) -> Result<bool, &'static str> {
         let order = self.hierarchy_next_order();
         self.hierarchy.ensure_subsurface(child, parent, order)
-    }
-
-    fn wm_area(&self, layers: &LayerRegistry) -> TileRect {
-        self.usable_area_for(layers)
     }
 
     /// Input mapping matching `placed_node`'s WM toplevel placement. With an
@@ -948,8 +947,12 @@ impl SessionState {
             if !surface.mapped {
                 return None;
             }
-            let rect =
-                compute_geometry(&surface.state, self.output_width(), self.output_height()).ok()?;
+            let rect = compute_geometry(
+                &surface.state,
+                self.config.output_width,
+                self.config.output_height,
+            )
+            .ok()?;
             if rect.is_empty() {
                 return None;
             }
@@ -968,6 +971,9 @@ impl SessionState {
             return None;
         }
         let base = self.committed_base_layer(key, commits)?;
+        let viewport = self
+            .viewport_geometry(key, (base.width, base.height))
+            .is_some();
         match &node.role {
             NodeRole::Layer => None,
             NodeRole::Toplevel => {
@@ -978,10 +984,18 @@ impl SessionState {
                 {
                     return None;
                 }
-                let geometry =
-                    self.effective_window_geometry(hierarchy, key, (base.width, base.height))?;
+                let geometry = self.effective_window_geometry(
+                    hierarchy,
+                    key,
+                    self.surface_size(key, (base.width, base.height)),
+                )?;
+                let (src_x, src_y) = if viewport {
+                    (0, 0)
+                } else {
+                    (geometry.x, geometry.y)
+                };
                 if self.config.wm_enabled {
-                    let area = self.wm_area(layers);
+                    let area = self.usable_area_for(layers);
                     let tile = wm.rect_for(key, self.wm_output_rect(), area)?;
                     if tile.is_empty() {
                         return None;
@@ -1003,8 +1017,8 @@ impl SessionState {
                         y: tile.y,
                         width: visible_w,
                         height: visible_h,
-                        src_x: geometry.x,
-                        src_y: geometry.y,
+                        src_x,
+                        src_y,
                         border,
                         clip: ClipRect::NONE,
                     })
@@ -1014,8 +1028,8 @@ impl SessionState {
                         y: 0,
                         width: geometry.width,
                         height: geometry.height,
-                        src_x: geometry.x,
-                        src_y: geometry.y,
+                        src_x,
+                        src_y,
                         border: BorderStyle::default(),
                         clip: ClipRect::NONE,
                     })
@@ -1028,8 +1042,11 @@ impl SessionState {
                 let parent = node.parent?;
                 let parent_placed = self.placed_node(hierarchy, parent, wm, layers, commits)?;
                 let applied = popup.applied?;
-                let geometry =
-                    self.effective_window_geometry(hierarchy, key, (base.width, base.height))?;
+                let geometry = self.effective_window_geometry(
+                    hierarchy,
+                    key,
+                    self.surface_size(key, (base.width, base.height)),
+                )?;
                 let width = if node.geometry.is_some() {
                     applied.width.min(geometry.width)
                 } else {
@@ -1045,8 +1062,8 @@ impl SessionState {
                     y: parent_placed.y.saturating_add(applied.y),
                     width,
                     height,
-                    src_x: geometry.x,
-                    src_y: geometry.y,
+                    src_x: if viewport { 0 } else { geometry.x },
+                    src_y: if viewport { 0 } else { geometry.y },
                     border: BorderStyle::default(),
                     clip: parent_placed.clip,
                 })
@@ -1106,6 +1123,7 @@ impl SessionState {
         let root = hierarchy.root_of(key).unwrap_or(key);
         layer.dim = wm.window_dim(root);
         layer.opacity = self.alpha_layer_opacity(key, self.wm_layer_opacity(wm, root));
+        self.apply_viewport_layer(&mut layer);
         Some(layer)
     }
 
@@ -1391,7 +1409,7 @@ impl SessionState {
                 push_root(key, &mut out);
             }
         } else {
-            let lock_active = self.core.lock_active();
+            let lock_active = self.core.lock_active;
             let mut keys: Vec<SurfaceKey> = self
                 .core
                 .scene
@@ -1544,8 +1562,8 @@ impl SessionState {
             (
                 parent_placed.x.saturating_neg(),
                 parent_placed.y.saturating_neg(),
-                self.output_width().min(i32::MAX as u32) as i32,
-                self.output_height().min(i32::MAX as u32) as i32,
+                self.config.output_width.min(i32::MAX as u32) as i32,
+                self.config.output_height.min(i32::MAX as u32) as i32,
             )
         } else {
             let area = self.usable_area_for(&self.layer_stack);
@@ -1858,7 +1876,7 @@ impl SessionState {
     /// Apply a hierarchy-only change (geometry/reposition/removal) by
     /// recomputing the complete visible scene without new content snapshots.
     pub(super) fn refresh_scene_after_hierarchy_change(&mut self, removals: &[SurfaceKey]) {
-        if self.core.lock_active() && self.lock_phase != SessionLockPhase::Unlocked {
+        if self.core.lock_active && self.lock_phase != SessionLockPhase::Unlocked {
             for key in removals {
                 if self.core.scene.contains_key(key) {
                     if let Ok(effects) = self.core.reduce(Event::RemoveSurface { surface: *key }) {
@@ -2045,8 +2063,11 @@ impl SessionState {
         let sid = self.popup_surface_id(key)?;
         let (popup_res, xdg_surface, serial) = {
             let record = self.xdg_records.get(&sid)?;
-            let serial = next_config_serial(record.serial);
-            (record.popup.clone()?, record.xdg_surface.clone(), serial)
+            (
+                record.popup.clone()?,
+                record.xdg_surface.clone(),
+                next_config_serial(record.serial),
+            )
         };
         popup_res.configure(
             geometry.x,
@@ -2215,7 +2236,7 @@ impl SessionState {
     /// Send initial configure to popups whose parent became mapped after the
     /// popup's own initial bufferless commit (deferred without error).
     pub(super) fn send_deferred_popup_configures(&mut self) {
-        if self.core.lock_active() && self.lock_phase != SessionLockPhase::Unlocked {
+        if self.core.lock_active && self.lock_phase != SessionLockPhase::Unlocked {
             return;
         }
         let keys: Vec<SurfaceKey> = self
@@ -2255,7 +2276,7 @@ impl SessionState {
     /// The new geometry is sent as a configure event; placement only changes
     /// when the client acknowledges the new serial.
     pub(super) fn reconstrain_reactive_popups(&mut self) {
-        if self.core.lock_active() && self.lock_phase != SessionLockPhase::Unlocked {
+        if self.core.lock_active && self.lock_phase != SessionLockPhase::Unlocked {
             return;
         }
         let keys: Vec<SurfaceKey> = self
@@ -2342,10 +2363,6 @@ impl SessionState {
             self.hierarchy.remove_node(*current);
         }
         all
-    }
-
-    pub(super) fn on_surface_forgotten(&mut self, key: SurfaceKey) {
-        self.hierarchy.forget_pending(key);
     }
 
     pub(super) fn on_xdg_surface_gone(&mut self, surface_id: &ObjectId) {
@@ -2477,7 +2494,7 @@ impl SessionState {
             self.hierarchy.remove_node(root_key);
             return;
         }
-        if self.core.lock_active()
+        if self.core.lock_active
             && self.lock_phase != SessionLockPhase::Unlocked
             && matches!(root_node.role, NodeRole::Popup(_))
         {
@@ -2555,7 +2572,7 @@ impl SessionState {
         // hierarchy/geometry/removal changes (common while popups/subsurfaces
         // exist elsewhere in the session): reuse the authoritative hierarchy
         // and WM state directly and update only the mapped node size.
-        let fast_content = !self.core.lock_active()
+        let fast_content = !self.core.lock_active
             && pending_geometry.is_none()
             && stored_committed_geometry.is_none()
             && staged.is_empty()
@@ -2606,8 +2623,11 @@ impl SessionState {
                             self.wm_sync_input();
                         } else if let Some(layer) = root_placed {
                             let rect = layer_input_mapping(&layer);
-                            let region = self.committed_input_region(root_key);
-                            match self.input.map_toplevel(root_key, rect, region) {
+                            match self.input.map_toplevel(
+                                root_key,
+                                rect,
+                                self.committed_input_region(root_key),
+                            ) {
                                 Ok(delta) => self.apply_input_delta(delta),
                                 Err(err) => {
                                     self.set_last_error(format!("input map rejected: {err}"))
@@ -2826,7 +2846,7 @@ impl SessionState {
         remove_keys.dedup();
         if root_unmapped {
             let was_toplevel = matches!(root_node.role, NodeRole::Toplevel);
-            if self.core.lock_active() && self.lock_phase != SessionLockPhase::Unlocked {
+            if self.core.lock_active && self.lock_phase != SessionLockPhase::Unlocked {
                 let mut candidate_wm = self.wm.clone();
                 let mut layout_changed = false;
                 if was_toplevel {
@@ -2838,8 +2858,8 @@ impl SessionState {
                         let output = self.wm_output_rect();
                         let area = self.usable_area_for(&self.layer_stack);
                         let changed = candidate_wm.remove_window_in(root_key, output, area);
-                        let enforced = candidate_wm.enforce_focus_visibility(output, area);
-                        layout_changed = changed || enforced;
+                        layout_changed =
+                            changed || candidate_wm.enforce_focus_visibility(output, area);
                         self.wm = candidate_wm;
                     }
                 }
@@ -2881,8 +2901,7 @@ impl SessionState {
                 let output = self.wm_output_rect();
                 let area = self.usable_area_for(&self.layer_stack);
                 let changed = candidate_wm.remove_window_in(root_key, output, area);
-                let enforced = candidate_wm.enforce_focus_visibility(output, area);
-                changed || enforced
+                changed || candidate_wm.enforce_focus_visibility(output, area)
             } else {
                 false
             };
@@ -2943,7 +2962,7 @@ impl SessionState {
             }
             return;
         }
-        if self.core.lock_active() && self.lock_phase != SessionLockPhase::Unlocked {
+        if self.core.lock_active && self.lock_phase != SessionLockPhase::Unlocked {
             let mut candidate_wm = self.wm.clone();
             let mut new_toplevel = false;
             if self.config.wm_enabled
@@ -3140,8 +3159,11 @@ impl SessionState {
                 } else if matches!(root_node.role, NodeRole::Toplevel) {
                     if let Some(layer) = root_placed {
                         let rect = layer_input_mapping(&layer);
-                        let region = self.committed_input_region(root_key);
-                        match self.input.map_toplevel(root_key, rect, region) {
+                        match self.input.map_toplevel(
+                            root_key,
+                            rect,
+                            self.committed_input_region(root_key),
+                        ) {
                             Ok(delta) => self.apply_input_delta(delta),
                             Err(err) => self.set_last_error(format!("input map rejected: {err}")),
                         }

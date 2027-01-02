@@ -330,7 +330,7 @@ impl SessionState {
         if !self.config.input_source_enabled {
             return false;
         }
-        if self.presenter.current() == PresenterMode::Nested {
+        if self.presenter.current == PresenterMode::Nested {
             return true;
         }
         #[cfg(feature = "lab-hooks")]
@@ -359,10 +359,6 @@ impl SessionState {
             used: false,
         });
         Ok(Some(token))
-    }
-
-    pub(super) fn clear_worker_input_token(&mut self) {
-        self.input_epoch_token = None;
     }
 
     /// Immediately revoke worker-owned nested input on retirement/fence/epoch
@@ -455,7 +451,7 @@ impl SessionState {
         for button in held_buttons {
             let _ = self.synthetic_pointer_button(button, false);
         }
-        let modifiers = self.input.modifiers();
+        let modifiers = self.input.modifiers;
         if modifiers.depressed != 0
             || modifiers.latched != 0
             || modifiers.locked != 0

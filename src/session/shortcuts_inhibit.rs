@@ -78,10 +78,6 @@ pub(super) struct InhibitorRecord {
 connection_owned!(InhibitorRecord);
 
 impl ShortcutsInhibitState {
-    pub(super) fn inhibitor_count(&self) -> usize {
-        self.inhibitors.len()
-    }
-
     pub(super) fn active_count(&self) -> usize {
         self.inhibitors
             .iter()
@@ -118,7 +114,7 @@ impl SessionState {
         if self.shortcuts_inhibit.inhibitors.is_empty() || self.input_or_session_locked() {
             return false;
         }
-        let Some(focus) = self.input.keyboard_focus() else {
+        let Some(focus) = self.input.keyboard_focus else {
             return false;
         };
         self.shortcuts_inhibit.inhibitors.iter().any(|record| {
@@ -168,7 +164,7 @@ impl SessionState {
         let focus = if locked {
             None
         } else {
-            self.input.keyboard_focus()
+            self.input.keyboard_focus
         };
         for index in 0..self.shortcuts_inhibit.inhibitors.len() {
             let matches = {
@@ -191,7 +187,7 @@ impl SessionState {
         if self.shortcuts_inhibited_for_focus() {
             // A repeat started for a binding before the inhibitor became
             // active must not keep replaying the compositor action.
-            self.adapter.clear_repeat();
+            self.adapter.repeat.clear();
         }
     }
 

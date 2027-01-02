@@ -437,7 +437,7 @@ impl SessionState {
                     .iter()
                     .all(|q| !message_references_snapshot(&q.message, id)))
             && (self.capture_pending.is_empty()
-                && !self.has_pending_screencopy()
+                && self.screencopy.pending.is_empty()
                 && self.pending_target.is_none())
             && (self.lock_phase == SessionLockPhase::Unlocked
                 && !self.pending_maps.iter().any(blocks))

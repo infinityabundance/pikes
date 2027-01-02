@@ -435,8 +435,9 @@ pub fn capture_file_bytes(width: u32, height: u32) -> Option<usize> {
 /// compose buffer plus the bounded PPM image.
 pub fn capture_working_bytes(width: u32, height: u32) -> Option<usize> {
     let pixels = (width as usize).checked_mul(height as usize)?;
-    let file_bytes = pixels.checked_mul(3)?.checked_add(64)?;
-    pixels.checked_mul(4)?.checked_add(file_bytes)
+    pixels
+        .checked_mul(4)?
+        .checked_add(pixels.checked_mul(3)?.checked_add(64)?)
 }
 
 /// True when capture geometry fits the independent dimension, pixel-count, PPM
@@ -571,6 +572,9 @@ impl ClipRect {
 /// `(x, y, tile_width, tile_height)` is the logical window rectangle (and
 /// border box); `(src_x, src_y)` is the source pixel in the buffer mapped to
 /// the window-rectangle origin (window geometry offsets / negative cuts).
+/// `(src_width, src_height)` is the declared `wp_viewport` source span in
+/// buffer pixels (`0/0` = legacy 1:1 crop); a non-zero span is scaled
+/// nearest-neighbour onto the whole destination tile.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Layer {
     pub surface: SurfaceKey,
@@ -588,6 +592,8 @@ pub struct Layer {
     pub border: BorderStyle,
     pub src_x: i32,
     pub src_y: i32,
+    pub src_width: u32,
+    pub src_height: u32,
     pub clip: ClipRect,
     /// Black overlay alpha applied to this layer only (`0` normal, `153`
     /// pinned Omarchy `decoration:dim_special = 0.6`). Bounded `u8`.
@@ -629,6 +635,14 @@ impl Layer {
             || self.border.width > 64
             || self.src_x.unsigned_abs() > source_max_dim
             || self.src_y.unsigned_abs() > source_max_dim
+            || self.src_width > self.width
+            || self.src_height > self.height
+            || (self.src_width == 0) != (self.src_height == 0)
+            || (self.src_width != 0
+                && (self.src_x < 0
+                    || self.src_y < 0
+                    || self.src_x as u32 > self.width - self.src_width
+                    || self.src_y as u32 > self.height - self.src_height))
             || !self.clip.validate_with_dim(MAX_OUTPUT_DIM)
             || self.opacity > crate::core::wm::MAX_WINDOW_OPACITY_MILLI
         {
@@ -876,7 +890,7 @@ pub struct SessionCore {
     pending_scene: Option<PendingScene>,
     /// True while the authority owns a granted/pending/lost session lock. Lock
     /// scene keys are tracked separately from retained ordinary scene entries.
-    lock_active: bool,
+    pub lock_active: bool,
     /// Scene keys currently belonging to the lock overlay scene (secure blank
     /// plus committed lock surface layers). Ordinary keys never appear here.
     lock_keys: BTreeSet<SurfaceKey>,
@@ -884,10 +898,10 @@ pub struct SessionCore {
     /// in-flight budget was full. Bounded: newer lock/unlock scenes replace
     /// `layers`/`generation` and only callback sequence ids accumulate.
     pending_override_scene: Option<PendingScene>,
-    uncompleted: BTreeSet<u64>,
-    pending_removes: BTreeSet<u64>,
+    pub uncompleted: BTreeSet<u64>,
+    pub pending_removes: BTreeSet<u64>,
     restore: Option<Restoration>,
-    restore_commits: Vec<PendingPresent>,
+    pub restore_commits: Vec<PendingPresent>,
     restore_removes: Vec<SurfaceKey>,
     next_seq: u64,
     pub accepted_total: u64,
@@ -960,14 +974,6 @@ impl SessionCore {
             .unwrap_or(0)
     }
 
-    pub fn lock_active(&self) -> bool {
-        self.lock_active
-    }
-
-    pub fn lock_key_count(&self) -> usize {
-        self.lock_keys.len()
-    }
-
     pub fn is_lock_scene_key(&self, key: SurfaceKey) -> bool {
         self.lock_keys.contains(&key)
     }
@@ -981,10 +987,6 @@ impl SessionCore {
             .keys()
             .filter(|key| !self.lock_keys.contains(key))
             .count()
-    }
-
-    pub fn pending_callbacks(&self) -> usize {
-        self.uncompleted.len()
     }
 
     pub fn restore_in_progress(&self) -> bool {
@@ -1004,14 +1006,6 @@ impl SessionCore {
     /// Highest sequence covered by the in-progress restoration `Hello`, if any.
     pub fn restore_watermark(&self) -> Option<u64> {
         self.restore.map(|r| r.watermark)
-    }
-
-    pub fn pending_removes(&self) -> usize {
-        self.pending_removes.len()
-    }
-
-    pub fn pending_restore_commits(&self) -> usize {
-        self.restore_commits.len()
     }
 
     /// Complete visible layer set in the authority's explicit stacking order
@@ -1426,8 +1420,7 @@ impl SessionCore {
                 return Ok(effects);
             }
             Event::UnlockScene { visible } => {
-                let effects = self.apply_unlock_scene(visible)?;
-                return Ok(effects);
+                return Ok(self.apply_unlock_scene(visible)?);
             }
             Event::RetainCommit { layer } => {
                 layer.validate()?;
@@ -2216,6 +2209,8 @@ mod tests {
             border: BorderStyle::default(),
             src_x: 0,
             src_y: 0,
+            src_width: 0,
+            src_height: 0,
             clip: ClipRect::NONE,
             dim: 0,
             opacity: 1000,
@@ -2431,7 +2426,7 @@ mod tests {
         assert!(!effects
             .iter()
             .any(|e| matches!(e, Effect::CompleteCallbacks { .. })));
-        assert_eq!(core.pending_restore_commits(), 1);
+        assert_eq!(core.restore_commits.len(), 1);
 
         // The restored frame (A) satisfies only the watermark callback. B is
         // queued for presentation and its callback stays pending.
@@ -2449,7 +2444,7 @@ mod tests {
         }));
         assert_eq!(core.phase, WorkerPhase::Running);
         assert_eq!(core.in_flight_len(), 1);
-        assert_eq!(core.pending_callbacks(), 1);
+        assert_eq!(core.uncompleted.len(), 1);
 
         // B completes once its own presentation is reported, not before.
         let effects = core
@@ -2457,7 +2452,7 @@ mod tests {
             .unwrap();
         assert_eq!(effects, vec![Effect::CompleteCallbacks { seq: seq_b }]);
         assert_eq!(core.in_flight_len(), 0);
-        assert_eq!(core.pending_callbacks(), 0);
+        assert_eq!(core.uncompleted.len(), 0);
     }
 
     #[test]
@@ -2510,7 +2505,7 @@ mod tests {
                 _ => None,
             })
             .expect("send remove");
-        assert_eq!(core.pending_removes(), 1);
+        assert_eq!(core.pending_removes.len(), 1);
 
         let effects = core
             .reduce(Event::WorkerPresented {
@@ -2523,7 +2518,7 @@ mod tests {
             core.duplicates_ignored, 0,
             "removal acknowledgement is not a duplicate"
         );
-        assert_eq!(core.pending_removes(), 0);
+        assert_eq!(core.pending_removes.len(), 0);
     }
 
     #[test]
@@ -2553,7 +2548,7 @@ mod tests {
             })
             .expect("hello");
         assert_eq!(hello_layers, vec![layer(1, 11, 2)]);
-        assert_eq!(core.pending_restore_commits(), 0);
+        assert_eq!(core.restore_commits.len(), 0);
         assert!(!effects
             .iter()
             .any(|e| matches!(e, Effect::ReleaseSnapshot(SnapshotId(11)))));
@@ -2890,7 +2885,7 @@ mod tests {
         assert_eq!(core.scene_generation, generation_before);
         assert_eq!(core.scene.get(&current.surface), Some(&current));
         assert_eq!(core.in_flight_len(), MAX_IN_FLIGHT);
-        assert_eq!(core.pending_callbacks(), 0);
+        assert_eq!(core.uncompleted.len(), 0);
         // Free one slot, then the identical whole transaction is admitted once.
         core.reduce(Event::WorkerPresented {
             epoch: WorkerEpoch(1),
@@ -2986,7 +2981,7 @@ mod tests {
         assert!(effects.contains(&Effect::CompleteCallbacks { seq: callback_seq }));
         assert_eq!(core.scene_acked_generation, 3);
         assert_eq!(core.in_flight_len(), 0);
-        assert_eq!(core.pending_callbacks(), 0);
+        assert_eq!(core.uncompleted.len(), 0);
         assert_eq!(core.scene.get(&a.surface), Some(&a));
         assert_eq!(core.scene.get(&b.surface), Some(&b));
     }
@@ -3054,6 +3049,8 @@ mod tests {
                                 border: BorderStyle::default(),
                                 src_x: 0,
                                 src_y: 0,
+                                src_width: 0,
+                                src_height: 0,
                                 clip: ClipRect::NONE,
                                 dim: 0,
                                 opacity: 1000,
@@ -3208,7 +3205,7 @@ mod tests {
                         assert_eq!(core.phase, phase_before);
                         assert_eq!(core.stale_rejected, stale_before);
                         assert_eq!(core.in_flight_len(), model_in_flight.len());
-                        assert_eq!(core.pending_callbacks(), model_uncompleted.len());
+                        assert_eq!(core.uncompleted.len(), model_uncompleted.len());
                     }
                 }
 
@@ -3216,7 +3213,7 @@ mod tests {
                 // applies to consecutive failures.
                 assert!(core.consecutive_failures <= MAX_RESTART_ATTEMPTS + 1);
                 assert!(core.in_flight_len() <= MAX_IN_FLIGHT);
-                assert!(core.pending_callbacks() <= MAX_PENDING_CALLBACKS);
+                assert!(core.uncompleted.len() <= MAX_PENDING_CALLBACKS);
                 assert!(core.scene.len() <= MAX_LAYERS);
                 assert_eq!(
                     core.in_flight_len(),
@@ -3224,7 +3221,7 @@ mod tests {
                     "in-flight model mismatch: seed={seed} step={step}"
                 );
                 assert_eq!(
-                    core.pending_callbacks(),
+                    core.uncompleted.len(),
                     model_uncompleted.len(),
                     "callback model mismatch: seed={seed} step={step}"
                 );
@@ -3406,6 +3403,8 @@ mod tests {
             border: BorderStyle::default(),
             src_x: 0,
             src_y: 0,
+            src_width: 0,
+            src_height: 0,
             clip: ClipRect::NONE,
             dim: 0,
             opacity: 1000,

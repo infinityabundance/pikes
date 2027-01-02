@@ -84,17 +84,17 @@ const ERROR_CAPACITY: u32 = 2;
 
 #[derive(Default)]
 pub(crate) struct GlobalShortcutState {
-    managers: Vec<GlobalManagerRecord>,
-    shortcuts: Vec<GlobalShortcutRecord>,
-    releases: Vec<(u32, String, bool)>,
+    pub(super) managers: Vec<GlobalManagerRecord>,
+    pub(super) shortcuts: Vec<GlobalShortcutRecord>,
+    pub(super) releases: Vec<(u32, String, bool)>,
 }
 
-struct GlobalManagerRecord {
+pub(super) struct GlobalManagerRecord {
     id: ObjectId,
     connection: ConnectionId,
 }
 
-struct GlobalShortcutRecord {
+pub(super) struct GlobalShortcutRecord {
     id: ObjectId,
     resource: HyprlandGlobalShortcutV1,
     connection: ConnectionId,
@@ -104,16 +104,6 @@ struct GlobalShortcutRecord {
 }
 
 connection_owned!(GlobalManagerRecord, GlobalShortcutRecord);
-
-impl GlobalShortcutState {
-    pub(super) fn manager_count(&self) -> usize {
-        self.managers.len()
-    }
-
-    pub(super) fn shortcut_count(&self) -> usize {
-        self.shortcuts.len()
-    }
-}
 
 fn valid_metadata(value: &str, max_bytes: usize, allow_empty: bool) -> bool {
     (allow_empty || !value.is_empty())
@@ -212,7 +202,7 @@ impl SessionState {
     /// matches `target`. Returns whether a live shortcut matched. Suppressed
     /// while locked; no threads or blocking work.
     pub(super) fn trigger_global_shortcut(&mut self, target: &str, pressed: bool) -> bool {
-        if self.input.lock_active() || self.lock_phase != SessionLockPhase::Unlocked {
+        if self.input.lock_active || self.lock_phase != SessionLockPhase::Unlocked {
             return false;
         }
         self.emit_global_shortcut(target, pressed)
@@ -294,10 +284,6 @@ impl SessionState {
             self.trigger_global_shortcut(&target, false)
         };
         true
-    }
-
-    pub(super) fn clear_global_shortcut_releases(&mut self) {
-        self.global_shortcuts.releases.clear();
     }
 }
 

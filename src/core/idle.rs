@@ -54,13 +54,13 @@ pub enum IdleEvent {
 /// used to map a pure record back to its Wayland resource.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct IdleNotification {
-    id: u64,
-    connection: ConnectionId,
-    timeout_ms: u32,
-    ignore_inhibitor: bool,
-    idle: bool,
-    suspended: bool,
-    deadline_ms: u64,
+    pub id: u64,
+    pub connection: ConnectionId,
+    pub timeout_ms: u32,
+    pub ignore_inhibitor: bool,
+    pub idle: bool,
+    pub suspended: bool,
+    pub deadline_ms: u64,
 }
 
 impl IdleNotification {
@@ -73,40 +73,15 @@ impl IdleNotification {
     pub fn connection(&self) -> ConnectionId {
         self.connection
     }
-
-    /// Configured minimum idle timeout in milliseconds.
-    pub fn timeout_ms(&self) -> u32 {
-        self.timeout_ms
-    }
-
-    /// Whether this notification ignores idle inhibitors (`get_input_idle`).
-    pub fn ignores_inhibitor(&self) -> bool {
-        self.ignore_inhibitor
-    }
-
-    /// Whether the notification has emitted `idled` and not yet `resumed`.
-    pub fn is_idle(&self) -> bool {
-        self.idle
-    }
-
-    /// Whether an honored idle inhibitor currently suspends this notification.
-    pub fn is_suspended(&self) -> bool {
-        self.suspended
-    }
-
-    /// Current absolute monotonic deadline in milliseconds.
-    pub fn deadline_ms(&self) -> u64 {
-        self.deadline_ms
-    }
 }
 
 /// Bounded inhibitor record bound to an authority surface key.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct IdleInhibitor {
-    id: u64,
-    connection: ConnectionId,
-    surface: SurfaceKey,
-    honored: bool,
+    pub id: u64,
+    pub connection: ConnectionId,
+    pub surface: SurfaceKey,
+    pub honored: bool,
 }
 
 impl IdleInhibitor {
@@ -123,11 +98,6 @@ impl IdleInhibitor {
     /// Surface the inhibitor is attached to.
     pub fn surface(&self) -> SurfaceKey {
         self.surface
-    }
-
-    /// Whether the authority currently considers the surface visible.
-    pub fn is_honored(&self) -> bool {
-        self.honored
     }
 }
 
@@ -148,15 +118,15 @@ pub enum IdleInhibitError {
 /// Pure authority-owned idle notification and inhibitor state.
 #[derive(Debug, Default)]
 pub struct IdleState {
-    notifications: Vec<IdleNotification>,
+    pub notifications: Vec<IdleNotification>,
     inhibitors: Vec<IdleInhibitor>,
     /// Authority window-rule inhibitors (`idle_inhibit`), honored only while
     /// the window is visible and its closed mode condition holds.
-    window_inhibitors: Vec<SurfaceKey>,
+    pub window_inhibitors: Vec<SurfaceKey>,
     next_id: u64,
     next_inhibitor_id: u64,
-    last_activity_ms: u64,
-    inhibited: bool,
+    pub last_activity_ms: u64,
+    pub inhibited: bool,
 }
 
 impl IdleState {
@@ -181,27 +151,12 @@ impl IdleState {
             .saturating_add(self.window_inhibitors.len())
     }
 
-    /// Number of currently honored window-rule inhibitors.
-    pub fn window_inhibitor_count(&self) -> usize {
-        self.window_inhibitors.len()
-    }
-
     /// Number of live inhibitor records owned by `connection`.
     pub fn connection_inhibitor_count(&self, connection: ConnectionId) -> usize {
         self.inhibitors
             .iter()
             .filter(|record| record.connection == connection)
             .count()
-    }
-
-    /// Whether any honored inhibitor currently suppresses inhibit-aware idle.
-    pub fn is_inhibited(&self) -> bool {
-        self.inhibited
-    }
-
-    /// Monotonic millisecond timestamp of the most recently noted user activity.
-    pub fn last_activity_ms(&self) -> u64 {
-        self.last_activity_ms
     }
 
     /// Look up a bounded notification record by id.
@@ -520,7 +475,7 @@ mod tests {
         assert_eq!(state.next_deadline_ms(), Some(100));
         assert!(state.sync(99).is_empty());
         assert_eq!(state.sync(100), vec![IdleEvent::Idled(id)]);
-        assert!(state.notification(id).unwrap().is_idle());
+        assert!(state.notification(id).unwrap().idle);
         assert_eq!(state.sync(200), Vec::<IdleEvent>::new());
         assert_eq!(state.next_deadline_ms(), None);
         assert_eq!(state.note_activity(200), vec![IdleEvent::Resumed(id)]);
@@ -559,8 +514,8 @@ mod tests {
         let mut state = IdleState::default();
         let id = state.add_notification(0, C1, 100).unwrap();
         assert_eq!(state.note_activity(50), Vec::<IdleEvent>::new());
-        assert_eq!(state.last_activity_ms(), 50);
-        assert_eq!(state.notification(id).unwrap().deadline_ms(), 150);
+        assert_eq!(state.last_activity_ms, 50);
+        assert_eq!(state.notification(id).unwrap().deadline_ms, 150);
         assert!(state.sync(100).is_empty());
         assert!(state.sync(149).is_empty());
         assert_eq!(state.sync(150), vec![IdleEvent::Idled(id)]);
@@ -573,8 +528,8 @@ mod tests {
         assert_eq!(state.sync(100), vec![IdleEvent::Idled(id)]);
         assert_eq!(state.note_activity(120), vec![IdleEvent::Resumed(id)]);
         assert_eq!(state.note_activity(121), Vec::<IdleEvent>::new());
-        assert!(!state.notification(id).unwrap().is_idle());
-        assert_eq!(state.notification(id).unwrap().deadline_ms(), 221);
+        assert!(!state.notification(id).unwrap().idle);
+        assert_eq!(state.notification(id).unwrap().deadline_ms, 221);
         assert!(state.sync(150).is_empty());
         assert_eq!(state.sync(221), vec![IdleEvent::Idled(id)]);
         assert_eq!(state.sync(500), Vec::<IdleEvent>::new());
@@ -589,13 +544,13 @@ mod tests {
         let c = state.add_notification(0, C2, 300).unwrap();
         assert!(state.remove_notification(a));
         assert!(!state.remove_notification(a));
-        assert_eq!(state.notification_count(), 2);
+        assert_eq!(state.notifications.len(), 2);
         assert_eq!(state.remove_connection(C1), 1);
-        assert_eq!(state.notification_count(), 1);
+        assert_eq!(state.notifications.len(), 1);
         assert_eq!(state.next_deadline_ms(), Some(300));
         assert_eq!(state.sync(300), vec![IdleEvent::Idled(c)]);
         assert_eq!(state.remove_connection(C2), 1);
-        assert_eq!(state.notification_count(), 0);
+        assert_eq!(state.notifications.len(), 0);
         assert_eq!(state.next_deadline_ms(), None);
         assert!(state.sync(1000).is_empty());
         assert_eq!(state.remove_connection(C1), 0);
@@ -623,19 +578,19 @@ mod tests {
                     .unwrap();
             }
         }
-        assert_eq!(state.notification_count(), MAX_IDLE_NOTIFICATIONS);
+        assert_eq!(state.notifications.len(), MAX_IDLE_NOTIFICATIONS);
         assert_eq!(
             state.add_notification(0, ConnectionId(99), 1000),
             Err(IdleAddError::GlobalCapacity)
         );
-        assert_eq!(state.notification_count(), MAX_IDLE_NOTIFICATIONS);
+        assert_eq!(state.notifications.len(), MAX_IDLE_NOTIFICATIONS);
     }
 
     #[test]
     fn deadline_arithmetic_saturates_without_panic() {
         let mut state = IdleState::default();
         let id = state.add_notification(u64::MAX - 5, C1, u32::MAX).unwrap();
-        assert_eq!(state.notification(id).unwrap().deadline_ms(), u64::MAX);
+        assert_eq!(state.notification(id).unwrap().deadline_ms, u64::MAX);
         assert_eq!(state.note_activity(u64::MAX), Vec::<IdleEvent>::new());
         assert_eq!(state.sync(u64::MAX), vec![IdleEvent::Idled(id)]);
     }
@@ -646,22 +601,22 @@ mod tests {
         let id = state.add_notification(0, C1, 100).unwrap();
         let (inhibitor, events) = state.add_inhibitor(50, C1, skey(C1, 1), true).unwrap();
         assert!(events.is_empty());
-        assert!(state.is_inhibited());
+        assert!(state.inhibited);
         assert_eq!(state.inhibitor_count(), 1);
         assert_eq!(state.inhibitor(inhibitor).unwrap().surface(), skey(C1, 1));
-        assert!(state.inhibitor(inhibitor).unwrap().is_honored());
-        assert!(state.notification(id).unwrap().is_suspended());
+        assert!(state.inhibitor(inhibitor).unwrap().honored);
+        assert!(state.notification(id).unwrap().suspended);
         assert_eq!(state.next_deadline_ms(), None);
         assert!(state.sync(100).is_empty());
         assert!(state.sync(1_000).is_empty());
-        assert!(!state.notification(id).unwrap().is_idle());
+        assert!(!state.notification(id).unwrap().idle);
 
         let (removed, events) = state.remove_inhibitor(1_000, inhibitor);
         assert!(removed);
         assert!(events.is_empty());
-        assert!(!state.is_inhibited());
-        assert!(!state.notification(id).unwrap().is_suspended());
-        assert_eq!(state.notification(id).unwrap().deadline_ms(), 1_100);
+        assert!(!state.inhibited);
+        assert!(!state.notification(id).unwrap().suspended);
+        assert_eq!(state.notification(id).unwrap().deadline_ms, 1_100);
         assert_eq!(state.next_deadline_ms(), Some(1_100));
         assert!(state.sync(1_099).is_empty());
         assert_eq!(state.sync(1_100), vec![IdleEvent::Idled(id)]);
@@ -674,12 +629,12 @@ mod tests {
         assert_eq!(state.sync(100), vec![IdleEvent::Idled(id)]);
         let (inhibitor, events) = state.add_inhibitor(150, C1, skey(C1, 1), true).unwrap();
         assert_eq!(events, vec![IdleEvent::Resumed(id)]);
-        assert!(!state.notification(id).unwrap().is_idle());
-        assert!(state.notification(id).unwrap().is_suspended());
+        assert!(!state.notification(id).unwrap().idle);
+        assert!(state.notification(id).unwrap().suspended);
         assert!(state.sync(500).is_empty());
         let (_, events) = state.remove_inhibitor(500, inhibitor);
         assert!(events.is_empty());
-        assert_eq!(state.notification(id).unwrap().deadline_ms(), 600);
+        assert_eq!(state.notification(id).unwrap().deadline_ms, 600);
         assert!(state.sync(599).is_empty());
         assert_eq!(state.sync(600), vec![IdleEvent::Idled(id)]);
     }
@@ -689,14 +644,14 @@ mod tests {
         let mut state = IdleState::default();
         let normal = state.add_notification(0, C1, 100).unwrap();
         let input = state.add_input_notification(0, C1, 100).unwrap();
-        assert!(state.notification(input).unwrap().ignores_inhibitor());
+        assert!(state.notification(input).unwrap().ignore_inhibitor);
         let _ = state.add_inhibitor(10, C1, skey(C1, 1), true).unwrap();
-        assert!(state.notification(normal).unwrap().is_suspended());
-        assert!(!state.notification(input).unwrap().is_suspended());
+        assert!(state.notification(normal).unwrap().suspended);
+        assert!(!state.notification(input).unwrap().suspended);
         assert_eq!(state.next_deadline_ms(), Some(100));
         assert_eq!(state.sync(100), vec![IdleEvent::Idled(input)]);
         assert!(state.sync(500).is_empty());
-        assert!(!state.notification(normal).unwrap().is_idle());
+        assert!(!state.notification(normal).unwrap().idle);
     }
 
     #[test]
@@ -704,12 +659,12 @@ mod tests {
         let mut state = IdleState::default();
         let (inhibitor, _) = state.add_inhibitor(0, C1, skey(C1, 1), true).unwrap();
         let id = state.add_notification(0, C1, 100).unwrap();
-        assert!(state.notification(id).unwrap().is_suspended());
+        assert!(state.notification(id).unwrap().suspended);
         assert_eq!(state.next_deadline_ms(), None);
         assert!(state.sync(1_000).is_empty());
         let (_, events) = state.remove_inhibitor(1_500, inhibitor);
         assert!(events.is_empty());
-        assert_eq!(state.notification(id).unwrap().deadline_ms(), 1_600);
+        assert_eq!(state.notification(id).unwrap().deadline_ms, 1_600);
         assert!(state.sync(1_599).is_empty());
         assert_eq!(state.sync(1_600), vec![IdleEvent::Idled(id)]);
     }
@@ -721,12 +676,12 @@ mod tests {
         let normal = state.add_notification(0, C1, 100).unwrap();
         let (inhibitor, _) = state.add_inhibitor(10, C1, skey(C1, 1), true).unwrap();
         assert_eq!(state.note_activity(50), Vec::<IdleEvent>::new());
-        assert_eq!(state.notification(input).unwrap().deadline_ms(), 150);
-        assert_eq!(state.notification(normal).unwrap().deadline_ms(), 100);
+        assert_eq!(state.notification(input).unwrap().deadline_ms, 150);
+        assert_eq!(state.notification(normal).unwrap().deadline_ms, 100);
         assert_eq!(state.sync(150), vec![IdleEvent::Idled(input)]);
         let (_, events) = state.remove_inhibitor(200, inhibitor);
         assert!(events.is_empty());
-        assert_eq!(state.notification(normal).unwrap().deadline_ms(), 300);
+        assert_eq!(state.notification(normal).unwrap().deadline_ms, 300);
         assert!(state.sync(299).is_empty());
         assert_eq!(state.sync(300), vec![IdleEvent::Idled(normal)]);
     }
@@ -737,11 +692,11 @@ mod tests {
         let id = state.add_notification(0, C1, 100).unwrap();
         let first = state.add_inhibitor(0, C1, skey(C1, 1), true).unwrap().0;
         let second = state.add_inhibitor(0, C2, skey(C2, 1), true).unwrap().0;
-        assert!(state.is_inhibited());
+        assert!(state.inhibited);
         let (removed, events) = state.remove_inhibitor(100, first);
         assert!(removed);
         assert!(events.is_empty());
-        assert!(state.is_inhibited());
+        assert!(state.inhibited);
         assert_eq!(state.next_deadline_ms(), None);
         assert!(state.sync(1_000).is_empty());
 
@@ -750,18 +705,18 @@ mod tests {
         let (changed, events) = state.set_surface_honored(1_000, skey(C2, 1), false);
         assert!(changed);
         assert!(events.is_empty());
-        assert!(!state.is_inhibited());
-        assert_eq!(state.notification(id).unwrap().deadline_ms(), 1_100);
+        assert!(!state.inhibited);
+        assert_eq!(state.notification(id).unwrap().deadline_ms, 1_100);
         let (changed, events) = state.set_surface_honored(1_050, skey(C2, 1), true);
         assert!(changed);
         assert!(events.is_empty());
-        assert!(state.is_inhibited());
-        assert!(state.notification(id).unwrap().is_suspended());
+        assert!(state.inhibited);
+        assert!(state.notification(id).unwrap().suspended);
         let (removed, events) = state.remove_inhibitor(1_100, second);
         assert!(removed);
         assert!(events.is_empty());
-        assert!(!state.is_inhibited());
-        assert_eq!(state.notification(id).unwrap().deadline_ms(), 1_200);
+        assert!(!state.inhibited);
+        assert_eq!(state.notification(id).unwrap().deadline_ms, 1_200);
         assert_eq!(state.sync(1_200), vec![IdleEvent::Idled(id)]);
     }
 
@@ -771,19 +726,19 @@ mod tests {
         let id = state.add_notification(0, C1, 100).unwrap();
         let (inhibitor, events) = state.add_inhibitor(0, C1, skey(C1, 1), false).unwrap();
         assert!(events.is_empty());
-        assert!(!state.is_inhibited());
+        assert!(!state.inhibited);
         assert_eq!(state.sync(100), vec![IdleEvent::Idled(id)]);
 
         let (changed, events) = state.set_surface_honored(150, skey(C1, 1), true);
         assert!(changed);
         assert_eq!(events, vec![IdleEvent::Resumed(id)]);
-        assert!(state.is_inhibited());
+        assert!(state.inhibited);
         assert!(state.sync(500).is_empty());
 
         let (changed, events) = state.set_surface_honored(600, skey(C1, 1), false);
         assert!(changed);
         assert!(events.is_empty());
-        assert_eq!(state.notification(id).unwrap().deadline_ms(), 700);
+        assert_eq!(state.notification(id).unwrap().deadline_ms, 700);
         assert!(state.sync(699).is_empty());
         assert_eq!(state.sync(700), vec![IdleEvent::Idled(id)]);
         assert!(state.inhibitor(inhibitor).is_some());
@@ -856,11 +811,11 @@ mod tests {
         let (changed, events) = state.set_window_inhibitors(0, &[window]);
         assert!(changed);
         assert!(events.is_empty());
-        assert!(state.is_inhibited());
-        assert_eq!(state.window_inhibitor_count(), 1);
+        assert!(state.inhibited);
+        assert_eq!(state.window_inhibitors.len(), 1);
         assert_eq!(state.inhibitor_count(), 1);
-        assert!(state.notification(normal).unwrap().is_suspended());
-        assert!(!state.notification(input).unwrap().is_suspended());
+        assert!(state.notification(normal).unwrap().suspended);
+        assert!(!state.notification(input).unwrap().suspended);
         assert!(state.sync(500).contains(&IdleEvent::Idled(input)));
         assert!(!state.sync(500).contains(&IdleEvent::Idled(normal)));
         assert_eq!(state.next_deadline_ms(), None);
@@ -869,26 +824,26 @@ mod tests {
         let (changed, events) = state.set_window_inhibitors(600, &[]);
         assert!(changed);
         assert!(events.is_empty());
-        assert!(!state.is_inhibited());
-        assert_eq!(state.window_inhibitor_count(), 0);
-        assert_eq!(state.notification(normal).unwrap().deadline_ms(), 700);
+        assert!(!state.inhibited);
+        assert_eq!(state.window_inhibitors.len(), 0);
+        assert_eq!(state.notification(normal).unwrap().deadline_ms, 700);
         assert!(state.sync(699).is_empty());
         assert_eq!(state.sync(700), vec![IdleEvent::Idled(normal)]);
         // Re-inhibiting after expiry resumes once and holds the deadline.
         let (changed, events) = state.set_window_inhibitors(700, &[window, skey(C1, 41)]);
         assert!(changed);
         assert_eq!(events, vec![IdleEvent::Resumed(normal)]);
-        assert_eq!(state.window_inhibitor_count(), 2);
+        assert_eq!(state.window_inhibitors.len(), 2);
         assert_eq!(state.inhibitor_count(), 2);
         assert!(state.sync(2_000).is_empty());
         let (removed, events) = state.remove_inhibitors_for_surface(2_000, window);
         assert_eq!(removed, 1);
         assert!(events.is_empty());
-        assert!(state.is_inhibited(), "second window inhibitor remains");
+        assert!(state.inhibited, "second window inhibitor remains");
         let (changed, events) = state.set_window_inhibitors(2_000, &[]);
         assert!(changed);
         assert!(events.is_empty());
-        assert_eq!(state.notification(normal).unwrap().deadline_ms(), 2_100);
+        assert_eq!(state.notification(normal).unwrap().deadline_ms, 2_100);
         assert_eq!(state.sync(2_100), vec![IdleEvent::Idled(normal)]);
         // Setting the same set is a no-op (no spurious events/state changes).
         assert_eq!(state.set_window_inhibitors(2_100, &[]), (false, Vec::new()));

@@ -54,7 +54,7 @@ use wayland_protocols::xdg::shell::server::xdg_toplevel::XdgToplevel;
 use wayland_protocols::xdg::shell::server::xdg_wm_base::{self, XdgWmBase};
 
 use super::{
-    bounded_label, retain_other_connections, selection, DecorationRecord, LayerSurfaceRecord,
+    bounded_label, bump, retain_other_connections, selection, DecorationRecord, LayerSurfaceRecord,
     LockRequestDecision, PikesClientData, SessionState, XdgRoleKind, XdgSurfaceRecord,
     MAX_APP_ID_BYTES, MAX_TITLE_BYTES,
 };
@@ -515,7 +515,7 @@ impl SessionState {
             // WM-consumed shortcut keys never leak to clients, including via
             // the physical keys-down array carried by wl_keyboard.enter.
             if self.config.wm_enabled
-                && !self.input.lock_active()
+                && !self.input.lock_active
                 && self.wm.consumed_keys().contains(key)
             {
                 continue;
@@ -569,7 +569,7 @@ impl SessionState {
         keyboard: &wl_keyboard::WlKeyboard,
         descriptor: &super::keymap::KeymapDescriptor,
     ) -> Result<(), String> {
-        let size = descriptor.size();
+        let size = descriptor.size;
         let file = descriptor
             .fresh_fd()
             .map_err(|e| format!("keymap descriptor open: {e}"))?;
@@ -611,7 +611,7 @@ impl SessionState {
     /// install re-applies this default; other modifier fields are preserved.
     pub(super) fn apply_default_numlock(&mut self) {
         let mask = self.keymap.num_lock_mask();
-        let mut modifiers = self.input.modifiers();
+        let mut modifiers = self.input.modifiers;
         if mask != 0 && modifiers.locked | mask != modifiers.locked {
             modifiers.locked |= mask;
             self.input.set_modifiers(modifiers);
@@ -636,7 +636,7 @@ impl SessionState {
     }
 
     fn send_keyboard_modifiers(&mut self, keyboard: &wl_keyboard::WlKeyboard) {
-        let modifiers = self.input.modifiers();
+        let modifiers = self.input.modifiers;
         let serial = self.input.next_serial();
         keyboard.modifiers(
             serial,
@@ -657,7 +657,7 @@ impl SessionState {
         if keyboard.version() >= 4 {
             keyboard.repeat_info(SEAT_REPEAT_RATE, SEAT_REPEAT_DELAY);
         }
-        let Some(focus) = self.input.keyboard_focus() else {
+        let Some(focus) = self.input.keyboard_focus else {
             return;
         };
         if focus.connection != connection {
@@ -679,7 +679,7 @@ impl SessionState {
         connection: ConnectionId,
         seat: ObjectId,
     ) {
-        let Some(focus) = self.input.pointer_focus() else {
+        let Some(focus) = self.input.pointer_focus else {
             return;
         };
         if focus.connection != connection {
@@ -800,7 +800,7 @@ impl SessionState {
             }
         }
         if delta.pointer_motion && !self.pointer_lock_active() {
-            if let Some(focus) = self.input.pointer_focus() {
+            if let Some(focus) = self.input.pointer_focus {
                 let time = self.now_ms();
                 let targets = self.pointer_targets(focus.connection);
                 if self.live_surface(focus).is_some() {
@@ -830,12 +830,12 @@ impl SessionState {
             }
             let keyboard_connection = self
                 .input
-                .keyboard_focus()
+                .keyboard_focus
                 .map(|key| key.connection.0)
                 .unwrap_or(0);
             let pointer_connection = self
                 .input
-                .pointer_focus()
+                .pointer_focus
                 .map(|key| key.connection.0)
                 .unwrap_or(0);
             self.record_journal(JournalEvent::InputFocusChanged {
@@ -927,7 +927,7 @@ impl SessionState {
     }
 
     fn deliver_synthetic_key(&mut self, keycode: u32, pressed: bool) {
-        if let Some(focus) = self.input.keyboard_focus() {
+        if let Some(focus) = self.input.keyboard_focus {
             let time = self.now_ms();
             let targets = self.keyboard_targets(focus.connection);
             for (_, seat, keyboard) in targets {
@@ -950,14 +950,14 @@ impl SessionState {
     ) -> Result<InputResult, String> {
         if pressed
             && keycode == 1
-            && !self.input.lock_active()
+            && !self.input.lock_active
             && self.hierarchy.topmost_grabbing_popup().is_some()
         {
             self.dismiss_grabbing_popups();
             self.bump_state_generation();
             return Ok(InputResult::Consumed);
         }
-        if self.config.wm_enabled && !self.input.lock_active() {
+        if self.config.wm_enabled && !self.input.lock_active {
             let result = if pressed {
                 self.input.press_key(keycode)
             } else {
@@ -972,8 +972,8 @@ impl SessionState {
                 if !self.input.keyboard_focus_is_layer() && !self.shortcuts_inhibited_for_focus() {
                     let depressed = self
                         .keymap
-                        .canonical_modifiers(self.input.modifiers().depressed);
-                    if self.adapter.bindings_active() {
+                        .canonical_modifiers(self.input.modifiers.depressed);
+                    if self.adapter.bindings.installed {
                         // A validated configured table REPLACES the defaults
                         // entirely: only configured chords are consumed and an
                         // unbound chord passes through to the focused client.
@@ -987,7 +987,9 @@ impl SessionState {
                     }
                 }
             } else {
-                self.adapter.stop_repeat(keycode);
+                self.adapter
+                    .repeat
+                    .retain_compact(|entry| entry.0 != keycode);
                 let global_release = self.release_global_shortcut_for_key(keycode);
                 if self.wm.release_consumed(keycode) || global_release {
                     return Ok(InputResult::Consumed);
@@ -1004,16 +1006,18 @@ impl SessionState {
         .map_err(|err| err.to_string())?;
         if matches!(result, InputResult::Applied | InputResult::NoFocus) {
             self.bump_state_generation();
-            if self.config.wm_enabled && self.input.lock_active() {
+            if self.config.wm_enabled && self.input.lock_active {
                 if pressed {
                     let depressed = self
                         .keymap
-                        .canonical_modifiers(self.input.modifiers().depressed);
+                        .canonical_modifiers(self.input.modifiers.depressed);
                     if self.adapter_match_and_dispatch_locked(keycode, depressed) {
                         return Ok(InputResult::Consumed);
                     }
                 } else {
-                    self.adapter.stop_repeat(keycode);
+                    self.adapter
+                        .repeat
+                        .retain_compact(|entry| entry.0 != keycode);
                     let global_release = self.release_global_shortcut_for_key(keycode);
                     if self.wm.release_consumed(keycode) || global_release {
                         return Ok(InputResult::Consumed);
@@ -1039,7 +1043,7 @@ impl SessionState {
             group,
         });
         self.bump_state_generation();
-        let Some(focus) = self.input.keyboard_focus() else {
+        let Some(focus) = self.input.keyboard_focus else {
             return InputResult::NoFocus;
         };
         let targets = self.keyboard_targets(focus.connection);
@@ -1049,7 +1053,7 @@ impl SessionState {
         InputResult::Applied
     }
 
-    fn pointer_move_internal(
+    pub(super) fn pointer_move_internal(
         &mut self,
         x: i32,
         y: i32,
@@ -1118,7 +1122,7 @@ impl SessionState {
     /// Ordinary WM window root under the pointer, if any (layers, layer
     /// popups, hidden workspace windows and non-WM surfaces yield `None`).
     fn pointer_wm_window(&self) -> Option<SurfaceKey> {
-        let target = self.input.pointer_focus()?;
+        let target = self.input.pointer_focus?;
         let root = self.hierarchy.root_of(target).unwrap_or(target);
         (self.wm.contains(root) && self.wm.is_visible(root)).then_some(root)
     }
@@ -1173,10 +1177,6 @@ impl SessionState {
     /// Compositor-initiated cursor warp. Unlike physical/synthetic pointer
     /// motion it is not relative pointer motion, so it never emits
     /// `zwp_relative_pointer_v1.relative_motion`.
-    pub(super) fn compositor_pointer_warp(&mut self, x: i32, y: i32) -> Result<(), String> {
-        self.pointer_move_internal(x, y, None, false).map(|_| ())
-    }
-
     /// Target-bound pointer move for the authorized input primitive. Returns
     /// the number of input protocol events enqueued to `connection`.
     pub(super) fn agent_pointer_move(
@@ -1208,7 +1208,7 @@ impl SessionState {
         if target.is_none() && !pressed {
             self.pointer_interaction_end_button(button);
         }
-        if pressed && !self.input.lock_active() {
+        if pressed && !self.input.lock_active {
             // An active Hyprland focus grab owns outside-whitelist clicks:
             // clear it, emit `cleared`, bundle the focus delta and consume the
             // press before xdg layer-popup dismissal/click-to-focus so the
@@ -1217,7 +1217,7 @@ impl SessionState {
             if self.input.focus_grab_active() {
                 let inside_whitelist = self
                     .input
-                    .pointer_focus()
+                    .pointer_focus
                     .is_some_and(|target| self.input.focus_grab_whitelist_contains(target));
                 if !inside_whitelist {
                     let (was_active, events) = self.clear_active_focus_grab_for(target);
@@ -1260,7 +1260,7 @@ impl SessionState {
         .map_err(|err| err.to_string())?;
         if matches!(result, InputResult::Applied | InputResult::NoFocus) {
             self.bump_state_generation();
-            if let Some(focus) = self.input.pointer_focus() {
+            if let Some(focus) = self.input.pointer_focus {
                 let time = self.now_ms();
                 let targets = self.pointer_targets(focus.connection);
                 for (_, seat, pointer) in targets {
@@ -1343,7 +1343,7 @@ impl SessionState {
                 return Ok((InputResult::Consumed, 0));
             }
         }
-        let Some(focus) = self.input.pointer_focus() else {
+        let Some(focus) = self.input.pointer_focus else {
             return Ok((InputResult::NoFocus, 0));
         };
         let mut count = 0u64;
@@ -1400,7 +1400,7 @@ impl SessionState {
     }
 
     fn temporary_modifiers(&self, depressed: u32) -> Modifiers {
-        let restore = self.input.modifiers();
+        let restore = self.input.modifiers;
         Modifiers {
             depressed,
             latched: restore.latched,
@@ -1470,7 +1470,7 @@ impl SessionState {
     ) -> Result<u64, String> {
         let targets = self.keyboard_targets(focus.connection);
         reject_if(targets.is_empty(), "no keyboard target")?;
-        let restore = self.input.modifiers();
+        let restore = self.input.modifiers;
         let temporary = self.temporary_modifiers(depressed);
         let mut count = self.send_modifiers_to_targets(&targets, temporary);
         let press = self.input.press_key(keycode);
@@ -1514,7 +1514,7 @@ impl SessionState {
         if !self.config.wm_enabled || self.input_or_session_locked() {
             return None;
         }
-        let focus = self.input.keyboard_focus()?;
+        let focus = self.input.keyboard_focus?;
         if self.live_surface(focus).is_none() || self.keyboard_targets(focus.connection).is_empty()
         {
             return None;
@@ -1593,7 +1593,7 @@ impl SessionState {
         now: Instant,
     ) {
         if self.apply_adapter_key_request(request, now).is_err() {
-            self.adapter.note_key_rejected();
+            bump(&mut self.adapter.key_rejected, 1);
         }
     }
 
@@ -1611,7 +1611,7 @@ impl SessionState {
             time,
             KeySerialGrant::ClipboardOnly,
         );
-        let restore = self.input.modifiers();
+        let restore = self.input.modifiers;
         self.send_modifiers_to_targets(&targets, restore);
         self.bump_state_generation();
     }
@@ -1663,7 +1663,7 @@ impl SessionState {
         focus: SurfaceKey,
         plan: &super::keymap::TextKeymapPlan,
     ) -> Result<u64, String> {
-        if plan.events().is_empty() || plan.descriptors().is_empty() {
+        if plan.events.is_empty() || plan.descriptors.is_empty() {
             return Err("empty text sequence".to_string());
         }
         if self.keymap.descriptor().is_none() {
@@ -1671,7 +1671,7 @@ impl SessionState {
         }
         let targets = self.keyboard_targets(focus.connection);
         reject_if(targets.is_empty(), "no keyboard target")?;
-        let restore = self.input.modifiers();
+        let restore = self.input.modifiers;
         let zero = Modifiers {
             depressed: 0,
             latched: 0,
@@ -1681,9 +1681,9 @@ impl SessionState {
         let mut count = 0u64;
         let mut failed: Option<String> = None;
         let mut current_phase: Option<u8> = None;
-        for &(phase, keycode) in plan.events() {
+        for &(phase, keycode) in &plan.events {
             if current_phase != Some(phase) {
-                let Some(descriptor) = plan.descriptors().get(usize::from(phase)) else {
+                let Some(descriptor) = plan.descriptors.get(usize::from(phase)) else {
                     failed = Some("text phase missing".to_string());
                     break;
                 };
@@ -2936,14 +2936,14 @@ dispatch_request_destroyed!(
                     );
                     return;
                 };
-                if state.lock_outputs_contains(slot) {
+                if state.lock_outputs.contains_key(&slot) {
                     lock.post_error(
                         ext_session_lock_v1::Error::DuplicateOutput,
                         "output already has a lock surface",
                     );
                     return;
                 }
-                if state.lock_surface_limit_reached() {
+                if state.lock_surface_records.len() >= super::MAX_LOCK_SURFACES {
                     lock.post_error(
                         ext_session_lock_v1::Error::InvalidUnlock,
                         "lock surface limit reached",
@@ -3081,7 +3081,7 @@ dispatch_request!(
                                 >= crate::session::surface::MAX_HIERARCHY_NODES
                     }
                     None => {
-                        state.hierarchy.nodes.len() + state.hierarchy.pending_len()
+                        state.hierarchy.nodes.len() + state.hierarchy.pending_subs.len()
                             >= crate::session::surface::MAX_HIERARCHY_NODES
                     }
                 };

@@ -93,14 +93,10 @@ impl SessionState {
             .unwrap_or_default()
     }
 
-    fn upsert_sent_layer(&mut self, meta: LayerMeta) {
+    pub(super) fn upsert_sent_layer(&mut self, meta: LayerMeta) {
         self.worker_sent_layers
             .retain(|old| old.surface != meta.surface);
         self.worker_sent_layers.push(meta);
-    }
-
-    pub(super) fn note_sent_present(&mut self, meta: LayerMeta) {
-        self.upsert_sent_layer(meta);
     }
 
     pub(super) fn note_sent_scene(&mut self, metas: &[LayerMeta]) {
@@ -108,11 +104,6 @@ impl SessionState {
         for meta in metas {
             self.upsert_sent_layer(*meta);
         }
-    }
-
-    pub(super) fn note_sent_remove(&mut self, surface: SurfaceKey) {
-        self.worker_sent_layers
-            .retain(|meta| meta.surface != surface);
     }
 
     pub(super) fn scene_metas_and_damage(
@@ -129,8 +120,8 @@ impl SessionState {
             &old,
             &metas,
             |meta| self.snapshot_damage_for(meta),
-            self.output_width(),
-            self.output_height(),
+            self.config.output_width,
+            self.config.output_height,
         );
         (metas, damage)
     }

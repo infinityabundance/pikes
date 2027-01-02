@@ -33,15 +33,16 @@
 //!   allowing a new tearing control object for that surface afterwards.
 //! - Manager `destroy` is a valid no-op for both protocols; existing per-surface
 //!   objects remain valid and rebinding works.
-//! - Destroying the associated `wl_surface` makes the per-surface objects
-//!   inert (they are untracked; neither interface has server events) and
-//!   releases the surface association and state, so surface object id reuse
-//!   cannot inherit stale hints. Client disconnect drops that connection's
-//!   records silently; other connections are unaffected.
-//! - Bounds: for each protocol at most `MAX_SURFACE_HINT_RECORDS` (32) surface
-//!   hint records session-wide and `MAX_SURFACE_HINT_RECORDS_PER_CONNECTION`
-//!   (8) per connection, covering live associations and pending-revert state.
-//!   A creation beyond capacity leaves the new object inert without
+//! - Destroying the associated `wl_surface` releases the committed hint state;
+//!   the per-surface objects are untracked tombstones (neither interface has
+//!   server events or further request semantics) and are dropped with client
+//!   disconnect or object destruction. Client disconnect drops that
+//!   connection's records silently; other connections are unaffected.
+//! - Bounds: for each protocol at most `MAX_SURFACE_OBJECT_RECORDS` (32) surface
+//!   hint records session-wide and `MAX_SURFACE_OBJECT_RECORDS_PER_CONNECTION`
+//!   (8) per connection, covering live associations, pending-revert state and
+//!   destroyed-surface tombstones (bounded by the live client objects that own
+//!   them). A creation beyond capacity leaves the new object inert without
 //!   accumulating state. Records holding only a pending revert to the default
 //!   are removed as soon as the commit applies the default or when `destroy`
 //!   would not change anything.
@@ -55,7 +56,6 @@
 //!   locked. Hint state is authority-owned and survives presentation-worker
 //!   replacement (it has no worker involvement at all).
 
-use crate::RetainCompact;
 use smithay::reexports::wayland_server::backend::ObjectId;
 use smithay::reexports::wayland_server::{
     Client, DataInit, Dispatch, DisplayHandle, GlobalDispatch, New, Resource, WEnum,
@@ -71,11 +71,9 @@ use wayland_protocols::wp::tearing_control::v1::server::wp_tearing_control_v1::{
     self, WpTearingControlV1,
 };
 
-use super::{connection_capacity_allowed, retain_other_connections, SessionState};
-use crate::core::{ConnectionId, SurfaceKey};
-
-const MAX_SURFACE_HINT_RECORDS: usize = 32;
-const MAX_SURFACE_HINT_RECORDS_PER_CONNECTION: usize = 8;
+use super::{
+    ConnectionId, SessionState, SurfaceAttach, SurfaceKey, SurfaceLookup, SurfaceObjectTable,
+};
 
 #[derive(Clone, Copy)]
 enum HintKind {
@@ -83,170 +81,57 @@ enum HintKind {
     Tearing = 1,
 }
 
-/// One protocol hint's double-buffered value. Default zero is `none` for
-/// content type and `vsync` for tearing control.
-#[derive(Clone, Copy, Default)]
-struct HintSlot {
-    committed: u32,
-    pending: u32,
-}
-
-#[derive(Clone)]
-struct HintEntry {
-    id: Option<ObjectId>,
-    slot: HintSlot,
-}
-
-struct HintRecord {
-    connection: ConnectionId,
-    surface: SurfaceKey,
-    entries: [Option<HintEntry>; 2],
-}
-
-connection_owned!(HintRecord);
-
-enum HintAttach {
-    Attached,
-    Duplicate,
-    Inert,
-}
-
 #[derive(Default)]
 pub(crate) struct SurfaceHintsState {
-    records: Vec<HintRecord>,
+    pub(super) tables: [SurfaceObjectTable<u32>; 2],
 }
 
 impl SurfaceHintsState {
-    #[inline(never)]
-    fn capacity_allowed(&self, kind: HintKind, connection: ConnectionId) -> bool {
-        connection_capacity_allowed(
-            self.records
-                .iter()
-                .filter(|record| record.entries[kind as usize].is_some()),
-            connection,
-            MAX_SURFACE_HINT_RECORDS,
-            MAX_SURFACE_HINT_RECORDS_PER_CONNECTION,
-        )
+    fn table(&mut self, kind: HintKind) -> &mut SurfaceObjectTable<u32> {
+        &mut self.tables[kind as usize]
     }
 
-    #[inline(never)]
     fn attach(
         &mut self,
         kind: HintKind,
         connection: ConnectionId,
         surface: SurfaceKey,
         id: ObjectId,
-    ) -> HintAttach {
-        if let Some(index) = self
-            .records
-            .iter()
-            .position(|record| record.surface == surface)
-        {
-            if self.records[index].entries[kind as usize].is_some() {
-                let entry = &mut self.records[index].entries[kind as usize];
-                if entry.as_ref().is_some_and(|entry| entry.id.is_some()) {
-                    return HintAttach::Duplicate;
-                }
-                if let Some(entry) = entry {
-                    entry.id = Some(id);
-                }
-                return HintAttach::Attached;
-            }
-            if !self.capacity_allowed(kind, connection) {
-                return HintAttach::Inert;
-            }
-            self.records[index].entries[kind as usize] = Some(HintEntry {
-                id: Some(id),
-                slot: HintSlot::default(),
-            });
-            return HintAttach::Attached;
-        }
-        if !self.capacity_allowed(kind, connection) {
-            return HintAttach::Inert;
-        }
-        let mut record = HintRecord {
-            connection,
-            surface,
-            entries: [None, None],
-        };
-        record.entries[kind as usize] = Some(HintEntry {
-            id: Some(id),
-            slot: HintSlot::default(),
-        });
-        self.records.push(record);
-        HintAttach::Attached
+    ) -> SurfaceAttach {
+        self.table(kind).attach(connection, surface, id)
     }
 
-    #[inline(never)]
     fn set(&mut self, kind: HintKind, id: &ObjectId, connection: ConnectionId, value: u32) {
-        let Some(record) = self.records.iter_mut().find(|record| {
-            record.connection == connection
-                && record.entries[kind as usize]
-                    .as_ref()
-                    .is_some_and(|entry| entry.id.as_ref() == Some(id))
-        }) else {
-            return;
-        };
-        if let Some(entry) = &mut record.entries[kind as usize] {
-            entry.slot.pending = value;
+        if let SurfaceLookup::Live(index) = self.table(kind).locate(connection, id) {
+            self.table(kind).entries[index].pending = value;
         }
     }
 
-    #[inline(never)]
     fn destroy(&mut self, kind: HintKind, id: &ObjectId, connection: ConnectionId) {
-        let Some(index) = self.records.iter().position(|record| {
-            record.connection == connection
-                && record.entries[kind as usize]
-                    .as_ref()
-                    .is_some_and(|entry| entry.id.as_ref() == Some(id))
-        }) else {
-            return;
-        };
-        let record = &mut self.records[index];
-        if let Some(entry) = &mut record.entries[kind as usize] {
-            entry.id = None;
-            entry.slot.pending = 0;
-            if entry.slot.committed == 0 && entry.slot.pending == 0 {
-                record.entries[kind as usize] = None;
-            }
-        }
-        if record.entries.iter().all(Option::is_none) {
-            self.records.remove(index);
+        if let SurfaceLookup::Live(index) = self.table(kind).locate(connection, id) {
+            self.table(kind).detach(index);
         }
     }
 
-    #[inline(never)]
     pub(super) fn apply_commit(&mut self, surface: SurfaceKey) {
-        let Some(index) = self
-            .records
-            .iter()
-            .position(|record| record.surface == surface)
-        else {
-            return;
-        };
-        let record = &mut self.records[index];
-        for kind in [HintKind::Content, HintKind::Tearing] {
-            if let Some(entry) = &mut record.entries[kind as usize] {
-                entry.slot.committed = entry.slot.pending;
-                if entry.id.is_none() && entry.slot.committed == 0 && entry.slot.pending == 0 {
-                    record.entries[kind as usize] = None;
-                }
+        for table in &mut self.tables {
+            if let Some(index) = table.live_index(surface) {
+                table.entries[index].committed = table.entries[index].pending;
+                table.trim(index);
             }
         }
-        if record.entries.iter().all(Option::is_none) {
-            self.records.remove(index);
+    }
+
+    pub(super) fn forget_surface(&mut self, surface: SurfaceKey) {
+        for table in &mut self.tables {
+            table.forget_surface(surface);
         }
     }
 
-    #[inline(never)]
-    pub(super) fn forget_surface(&mut self, surface: SurfaceKey) {
-        self.records
-            .retain_compact(|record| record.surface != surface);
-    }
-
-    #[inline(never)]
     pub(super) fn forget_connection(&mut self, connection: ConnectionId) {
-        retain_other_connections(&mut self.records, connection);
+        for table in &mut self.tables {
+            table.forget_connection(connection);
+        }
     }
 }
 
@@ -284,13 +169,12 @@ macro_rules! hint_manager_dispatch {
                 let Some(key) = state.client_surface_key(&surface, client, data.connection) else {
                     return;
                 };
-                let object_id = object.id();
-                match state
+                if state
                     .surface_hints
-                    .attach($kind, data.connection, key, object_id)
+                    .attach($kind, data.connection, key, object.id())
+                    == SurfaceAttach::Duplicate
                 {
-                    HintAttach::Duplicate => manager.post_error($error, $message),
-                    HintAttach::Attached | HintAttach::Inert => {}
+                    manager.post_error($error, $message);
                 }
             }
         );
@@ -365,6 +249,9 @@ hint_object_dispatch!(
 
 #[cfg(test)]
 mod tests {
+    use super::super::protocol::{
+        MAX_SURFACE_OBJECT_RECORDS, MAX_SURFACE_OBJECT_RECORDS_PER_CONNECTION,
+    };
     use super::*;
 
     const CONN: ConnectionId = ConnectionId(1);
@@ -377,60 +264,42 @@ mod tests {
     }
 
     #[test]
-    fn hint_slot_double_buffers() {
-        let mut slot = HintSlot::default();
-        slot.pending = 2;
-        assert_eq!((slot.committed, slot.pending), (0, 2));
-        slot.committed = slot.pending;
-        assert_eq!((slot.committed, slot.pending), (2, 2));
-        slot.pending = 3;
-        assert_eq!((slot.committed, slot.pending), (2, 3));
-        slot.committed = slot.pending;
-        assert_eq!((slot.committed, slot.pending), (3, 3));
-        slot.pending = 0;
-        assert_eq!((slot.committed, slot.pending), (3, 0));
-        slot.committed = slot.pending;
-        assert_eq!((slot.committed, slot.pending), (0, 0));
-        assert!(slot.committed == 0 && slot.pending == 0);
-    }
-
-    #[test]
     fn hint_state_double_buffering_destroy_and_duplicate() {
         let id = ObjectId::null();
         let surface = key(1);
         let mut state = SurfaceHintsState::default();
-        assert!(matches!(
+        assert_eq!(
             state.attach(HintKind::Content, CONN, surface, id.clone()),
-            HintAttach::Attached
-        ));
-        assert!(matches!(
+            SurfaceAttach::Attached
+        );
+        assert_eq!(
             state.attach(HintKind::Content, CONN, surface, id.clone()),
-            HintAttach::Duplicate
-        ));
+            SurfaceAttach::Duplicate
+        );
         // The other protocol on the same surface is an independent association.
-        assert!(matches!(
+        assert_eq!(
             state.attach(HintKind::Tearing, CONN, surface, id.clone()),
-            HintAttach::Attached
-        ));
+            SurfaceAttach::Attached
+        );
         state.set(HintKind::Content, &id, CONN, 2);
-        let entry = state.records[0].entries[0].as_ref().expect("content entry");
-        assert_eq!((entry.slot.committed, entry.slot.pending), (0, 2));
+        let entry = &state.tables[0].entries[0];
+        assert_eq!((entry.committed, entry.pending), (0, 2));
         state.apply_commit(surface);
-        let entry = state.records[0].entries[0].as_ref().expect("content entry");
-        assert_eq!((entry.slot.committed, entry.slot.pending), (2, 2));
+        let entry = &state.tables[0].entries[0];
+        assert_eq!((entry.committed, entry.pending), (2, 2));
         // Destroy removes association and schedules a default pending value.
         state.destroy(HintKind::Content, &id, CONN);
-        let entry = state.records[0].entries[0].as_ref().expect("revert entry");
-        assert!(entry.id.is_none());
-        assert_eq!((entry.slot.committed, entry.slot.pending), (2, 0));
+        let entry = &state.tables[0].entries[0];
+        assert!(entry.object.is_none());
+        assert_eq!((entry.committed, entry.pending), (2, 0));
         // A new object may be attached before that revert commits.
-        assert!(matches!(
+        assert_eq!(
             state.attach(HintKind::Content, CONN, surface, id.clone()),
-            HintAttach::Attached
-        ));
+            SurfaceAttach::Attached
+        );
         state.apply_commit(surface);
-        let entry = state.records[0].entries[0].as_ref().expect("content entry");
-        assert_eq!((entry.slot.committed, entry.slot.pending), (0, 0));
+        let entry = &state.tables[0].entries[0];
+        assert_eq!((entry.committed, entry.pending), (0, 0));
     }
 
     #[test]
@@ -438,13 +307,16 @@ mod tests {
         let id = ObjectId::null();
         let surface = key(2);
         let mut state = SurfaceHintsState::default();
-        state.attach(HintKind::Tearing, CONN, surface, id.clone());
+        assert_eq!(
+            state.attach(HintKind::Tearing, CONN, surface, id.clone()),
+            SurfaceAttach::Attached
+        );
         state.set(HintKind::Tearing, &id, CONN, 1);
         state.apply_commit(surface);
         state.destroy(HintKind::Tearing, &id, CONN);
-        assert_eq!(state.records.len(), 1);
+        assert_eq!(state.tables[1].entries.len(), 1);
         state.apply_commit(surface);
-        assert!(state.records.is_empty());
+        assert!(state.tables[1].entries.is_empty());
     }
 
     #[test]
@@ -452,48 +324,50 @@ mod tests {
         let id = ObjectId::null();
         let mut state = SurfaceHintsState::default();
         for conn in 1..=4u64 {
-            for surface in 1..=MAX_SURFACE_HINT_RECORDS_PER_CONNECTION as u64 {
+            for surface in 1..=MAX_SURFACE_OBJECT_RECORDS_PER_CONNECTION as u64 {
                 let key = SurfaceKey {
                     connection: ConnectionId(conn),
                     surface,
                 };
-                assert!(matches!(
+                assert_eq!(
                     state.attach(HintKind::Content, ConnectionId(conn), key, id.clone()),
-                    HintAttach::Attached
-                ));
+                    SurfaceAttach::Attached
+                );
             }
         }
-        assert_eq!(state.records.len(), MAX_SURFACE_HINT_RECORDS);
+        assert_eq!(state.tables[0].entries.len(), MAX_SURFACE_OBJECT_RECORDS);
         let extra = SurfaceKey {
             connection: ConnectionId(5),
             surface: 1,
         };
-        assert!(matches!(
+        assert_eq!(
             state.attach(HintKind::Content, ConnectionId(5), extra, id.clone()),
-            HintAttach::Inert
-        ));
+            SurfaceAttach::Inert
+        );
     }
 
     #[test]
     fn hint_state_bounds_and_surface_cleanup() {
         let id = ObjectId::null();
         let mut state = SurfaceHintsState::default();
-        for surface in 1..=MAX_SURFACE_HINT_RECORDS_PER_CONNECTION as u64 {
-            assert!(matches!(
+        for surface in 1..=MAX_SURFACE_OBJECT_RECORDS_PER_CONNECTION as u64 {
+            assert_eq!(
                 state.attach(HintKind::Content, CONN, key(surface), id.clone()),
-                HintAttach::Attached
-            ));
+                SurfaceAttach::Attached
+            );
         }
-        assert!(matches!(
+        assert_eq!(
             state.attach(HintKind::Content, CONN, key(99), id.clone()),
-            HintAttach::Inert
-        ));
+            SurfaceAttach::Inert
+        );
         state.forget_surface(key(1));
-        assert!(matches!(
-            state.attach(HintKind::Content, CONN, key(99), id.clone()),
-            HintAttach::Attached
-        ));
+        assert_eq!(
+            state.attach(HintKind::Content, CONN, key(100), id.clone()),
+            SurfaceAttach::Inert,
+            "destroyed-surface tombstones stay bounded by live objects"
+        );
         state.forget_connection(CONN);
-        assert!(state.records.is_empty());
+        assert!(state.tables[0].entries.is_empty());
+        assert!(state.tables[1].entries.is_empty());
     }
 }

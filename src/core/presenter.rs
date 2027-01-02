@@ -117,23 +117,23 @@ pub enum PresenterOutcome {
 /// Pure one-way presenter selection state.
 #[derive(Clone, Debug)]
 pub struct PresenterFallback {
-    preferred: PresenterMode,
-    current: PresenterMode,
-    max_consecutive_failures: u32,
-    max_failures_in_window: u32,
-    failure_window_ms: u64,
+    pub preferred: PresenterMode,
+    pub current: PresenterMode,
+    pub max_consecutive_failures: u32,
+    pub max_failures_in_window: u32,
+    pub failure_window_ms: u64,
     /// Fixed ring of recent preferred-presenter failure event timestamps
     /// (monotonic ms). Oldest entry is at `failure_ring_next` when full.
     failure_ring: [u64; FALLBACK_FAILURE_RING_CAPACITY],
     failure_ring_len: usize,
     failure_ring_next: usize,
-    startup_healthy: bool,
-    consecutive_failures: u32,
-    preferred_failures: u64,
-    fallback_used: bool,
-    fallback_reason: Option<FallbackReason>,
-    fallback_epoch: Option<u64>,
-    transitions: u32,
+    pub startup_healthy: bool,
+    pub consecutive_failures: u32,
+    pub preferred_failures: u64,
+    pub fallback_used: bool,
+    pub fallback_reason: Option<FallbackReason>,
+    pub fallback_epoch: Option<u64>,
+    pub transitions: u32,
 }
 
 impl PresenterFallback {
@@ -176,14 +176,6 @@ impl PresenterFallback {
         policy
     }
 
-    pub fn max_failures_in_window(&self) -> u32 {
-        self.max_failures_in_window
-    }
-
-    pub fn failure_window_ms(&self) -> u64 {
-        self.failure_window_ms
-    }
-
     pub fn failure_ring_capacity(&self) -> usize {
         FALLBACK_FAILURE_RING_CAPACITY
     }
@@ -209,50 +201,10 @@ impl PresenterFallback {
         }
     }
 
-    pub fn preferred(&self) -> PresenterMode {
-        self.preferred
-    }
-
-    pub fn current(&self) -> PresenterMode {
-        self.current
-    }
-
     /// True when the active presenter uses the software presentation worker,
     /// which accepts compact incremental Present patch descriptors.
     pub fn software_worker(&self) -> bool {
         self.current == PresenterMode::Software || self.current == PresenterMode::Nested
-    }
-
-    pub fn max_consecutive_failures(&self) -> u32 {
-        self.max_consecutive_failures
-    }
-
-    pub fn startup_healthy(&self) -> bool {
-        self.startup_healthy
-    }
-
-    pub fn consecutive_failures(&self) -> u32 {
-        self.consecutive_failures
-    }
-
-    pub fn preferred_failures(&self) -> u64 {
-        self.preferred_failures
-    }
-
-    pub fn fallback_used(&self) -> bool {
-        self.fallback_used
-    }
-
-    pub fn fallback_reason(&self) -> Option<FallbackReason> {
-        self.fallback_reason
-    }
-
-    pub fn fallback_epoch(&self) -> Option<u64> {
-        self.fallback_epoch
-    }
-
-    pub fn transitions(&self) -> u32 {
-        self.transitions
     }
 
     /// Record a verified worker restoration reaching the Running phase under
@@ -331,8 +283,8 @@ mod tests {
     #[test]
     fn startup_failure_before_first_running_falls_back_immediately() {
         let mut policy = PresenterFallback::new(PresenterMode::Accelerated);
-        assert_eq!(policy.current(), PresenterMode::Accelerated);
-        assert!(!policy.startup_healthy());
+        assert_eq!(policy.current, PresenterMode::Accelerated);
+        assert!(!policy.startup_healthy);
         let outcome = policy.on_worker_failed(FailureReason::SpawnFailed, 2, 0);
         assert_eq!(
             outcome,
@@ -344,15 +296,12 @@ mod tests {
                 epoch: 2,
             }
         );
-        assert_eq!(policy.current(), PresenterMode::Software);
-        assert!(policy.fallback_used());
-        assert_eq!(
-            policy.fallback_reason(),
-            Some(FallbackReason::StartupFailure)
-        );
-        assert_eq!(policy.fallback_epoch(), Some(2));
-        assert_eq!(policy.transitions(), 1);
-        assert_eq!(policy.preferred_failures(), 1);
+        assert_eq!(policy.current, PresenterMode::Software);
+        assert!(policy.fallback_used);
+        assert_eq!(policy.fallback_reason, Some(FallbackReason::StartupFailure));
+        assert_eq!(policy.fallback_epoch, Some(2));
+        assert_eq!(policy.transitions, 1);
+        assert_eq!(policy.preferred_failures, 1);
     }
 
     #[test]
@@ -361,16 +310,16 @@ mod tests {
         policy.on_worker_running();
         // One crash, then the replacement restores and resets the streak.
         assert_eq!(fail(&mut policy, 2), PresenterOutcome::Stay);
-        assert_eq!(policy.consecutive_failures(), 1);
-        assert_eq!(policy.current(), PresenterMode::Accelerated);
-        assert!(!policy.fallback_used());
+        assert_eq!(policy.consecutive_failures, 1);
+        assert_eq!(policy.current, PresenterMode::Accelerated);
+        assert!(!policy.fallback_used);
         policy.on_worker_running();
-        assert_eq!(policy.consecutive_failures(), 0);
+        assert_eq!(policy.consecutive_failures, 0);
         // Another isolated crash still stays on the preferred presenter.
         assert_eq!(fail(&mut policy, 3), PresenterOutcome::Stay);
-        assert_eq!(policy.preferred_failures(), 2);
-        assert_eq!(policy.transitions(), 0);
-        assert!(!policy.fallback_used());
+        assert_eq!(policy.preferred_failures, 2);
+        assert_eq!(policy.transitions, 0);
+        assert!(!policy.fallback_used);
     }
 
     #[test]
@@ -379,7 +328,7 @@ mod tests {
         policy.on_worker_running();
         assert_eq!(fail(&mut policy, 2), PresenterOutcome::Stay);
         assert_eq!(fail(&mut policy, 3), PresenterOutcome::Stay);
-        assert_eq!(policy.consecutive_failures(), 2);
+        assert_eq!(policy.consecutive_failures, 2);
         let outcome = fail(&mut policy, 4);
         assert_eq!(
             outcome,
@@ -391,14 +340,14 @@ mod tests {
                 epoch: 4,
             }
         );
-        assert_eq!(policy.current(), PresenterMode::Software);
-        assert_eq!(policy.transitions(), 1);
+        assert_eq!(policy.current, PresenterMode::Software);
+        assert_eq!(policy.transitions, 1);
         assert_eq!(
-            policy.fallback_reason(),
+            policy.fallback_reason,
             Some(FallbackReason::ConsecutiveFailures)
         );
-        assert_eq!(policy.fallback_epoch(), Some(4));
-        assert_eq!(policy.preferred_failures(), 3);
+        assert_eq!(policy.fallback_epoch, Some(4));
+        assert_eq!(policy.preferred_failures, 3);
 
         // No flapping: once on software, further failures never switch modes
         // or count as preferred-presenter failures.
@@ -406,17 +355,17 @@ mod tests {
         for epoch in 5..12 {
             assert_eq!(fail(&mut policy, epoch), PresenterOutcome::Stay);
         }
-        assert_eq!(policy.current(), PresenterMode::Software);
-        assert_eq!(policy.transitions(), 1);
-        assert_eq!(policy.preferred_failures(), 3);
-        assert_eq!(policy.fallback_epoch(), Some(4));
+        assert_eq!(policy.current, PresenterMode::Software);
+        assert_eq!(policy.transitions, 1);
+        assert_eq!(policy.preferred_failures, 3);
+        assert_eq!(policy.fallback_epoch, Some(4));
     }
 
     #[test]
     fn threshold_is_inclusive_and_never_zero() {
         let mut policy =
             PresenterFallback::with_max_consecutive_failures(PresenterMode::Accelerated, 0);
-        assert_eq!(policy.max_consecutive_failures(), 1);
+        assert_eq!(policy.max_consecutive_failures, 1);
         policy.on_worker_running();
         let outcome = fail(&mut policy, 2);
         assert!(matches!(
@@ -450,12 +399,12 @@ mod tests {
             for epoch in 2..8 {
                 assert_eq!(fail(&mut policy, epoch), PresenterOutcome::Stay);
             }
-            assert_eq!(policy.current(), preferred);
-            assert_eq!(policy.preferred(), preferred);
-            assert!(!policy.fallback_used());
-            assert_eq!(policy.transitions(), 0);
-            assert_eq!(policy.fallback_reason(), None);
-            assert_eq!(policy.fallback_epoch(), None);
+            assert_eq!(policy.current, preferred);
+            assert_eq!(policy.preferred, preferred);
+            assert!(!policy.fallback_used);
+            assert_eq!(policy.transitions, 0);
+            assert_eq!(policy.fallback_reason, None);
+            assert_eq!(policy.fallback_epoch, None);
         }
     }
 
@@ -489,7 +438,7 @@ mod tests {
                 ..
             }
         ));
-        assert_eq!(policy.current(), PresenterMode::Software);
+        assert_eq!(policy.current, PresenterMode::Software);
     }
 
     #[test]
@@ -502,9 +451,9 @@ mod tests {
         for index in 0..4u64 {
             let now = 1_000 + index * 5_000;
             assert_eq!(fail_at(&mut policy, 2 + index, now), PresenterOutcome::Stay);
-            assert_eq!(policy.consecutive_failures(), 1);
+            assert_eq!(policy.consecutive_failures, 1);
             policy.on_worker_running();
-            assert_eq!(policy.consecutive_failures(), 0);
+            assert_eq!(policy.consecutive_failures, 0);
             assert_eq!(policy.failures_in_window(now), (index + 1) as u32);
         }
         let outcome = fail_at(&mut policy, 6, 21_000);
@@ -518,17 +467,17 @@ mod tests {
                 epoch: 6,
             }
         );
-        assert_eq!(policy.current(), PresenterMode::Software);
-        assert_eq!(policy.fallback_reason(), Some(FallbackReason::FailureRate));
-        assert_eq!(policy.fallback_epoch(), Some(6));
-        assert_eq!(policy.transitions(), 1);
-        assert_eq!(policy.preferred_failures(), 5);
+        assert_eq!(policy.current, PresenterMode::Software);
+        assert_eq!(policy.fallback_reason, Some(FallbackReason::FailureRate));
+        assert_eq!(policy.fallback_epoch, Some(6));
+        assert_eq!(policy.transitions, 1);
+        assert_eq!(policy.preferred_failures, 5);
         // One-way: further failures do not flap or grow the counter.
         policy.on_worker_running();
         assert_eq!(fail_at(&mut policy, 7, 22_000), PresenterOutcome::Stay);
-        assert_eq!(policy.current(), PresenterMode::Software);
-        assert_eq!(policy.preferred_failures(), 5);
-        assert_eq!(policy.transitions(), 1);
+        assert_eq!(policy.current, PresenterMode::Software);
+        assert_eq!(policy.preferred_failures, 5);
+        assert_eq!(policy.transitions, 1);
     }
 
     #[test]
@@ -541,11 +490,11 @@ mod tests {
             assert_eq!(fail_at(&mut policy, 2 + index, now), PresenterOutcome::Stay);
             policy.on_worker_running();
             assert_eq!(policy.failures_in_window(now), 1);
-            assert!(!policy.fallback_used());
+            assert!(!policy.fallback_used);
         }
-        assert_eq!(policy.current(), PresenterMode::Accelerated);
-        assert_eq!(policy.preferred_failures(), 12);
-        assert_eq!(policy.transitions(), 0);
+        assert_eq!(policy.current, PresenterMode::Accelerated);
+        assert_eq!(policy.preferred_failures, 12);
+        assert_eq!(policy.transitions, 0);
     }
 
     #[test]
@@ -583,7 +532,7 @@ mod tests {
             slow.on_worker_running();
         }
         assert_eq!(slow.failure_ring_capacity(), FALLBACK_FAILURE_RING_CAPACITY);
-        assert_eq!(slow.current(), PresenterMode::Accelerated);
-        assert!(!slow.fallback_used());
+        assert_eq!(slow.current, PresenterMode::Accelerated);
+        assert!(!slow.fallback_used);
     }
 }

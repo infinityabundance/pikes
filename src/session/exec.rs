@@ -157,7 +157,7 @@ struct GroupRecord {
     start_time: Option<u64>,
 }
 
-struct SessionChild {
+pub(super) struct SessionChild {
     child: Child,
     pgid: u32,
     start_time: Option<u64>,
@@ -213,28 +213,28 @@ fn signal_group(record: GroupRecord, signal: Signal) {
 }
 
 pub(super) struct SessionExec {
-    children: Vec<SessionChild>,
+    pub(super) children: Vec<SessionChild>,
     recent_groups: VecDeque<GroupRecord>,
     launch_runtime_dir: PathBuf,
     wayland_display: PathBuf,
     identity_signature: Option<String>,
-    session_bus_address: Option<String>,
+    pub(super) session_bus_address: Option<String>,
     /// Session base env (explicit session/control updates) plus the adapter's
     /// accepted config env overlay. The overlay always wins and its keys are
     /// replaced atomically only on accepted install/reload commit. Both maps
     /// together stay within the bounded protocol envelope.
     base_env: BTreeMap<String, String>,
     config_env: BTreeMap<String, String>,
-    startup_done: BTreeSet<u32>,
+    pub(super) startup_done: BTreeSet<u32>,
     /// One-shot grants created only when the authority itself dispatches an
     /// alias whose binding allows locked operation. Consumed by exactly one
     /// `session-exec` while locked; cleared on unlock/disconnect.
-    locked_grants: u32,
-    spawned_total: u64,
-    rejected_total: u64,
-    failed_total: u64,
-    reaped_total: u64,
-    startup_skipped: u64,
+    pub(super) locked_grants: u32,
+    pub(super) spawned_total: u64,
+    pub(super) rejected_total: u64,
+    pub(super) failed_total: u64,
+    pub(super) reaped_total: u64,
+    pub(super) startup_skipped: u64,
 }
 
 impl SessionExec {
@@ -290,12 +290,6 @@ impl SessionExec {
         }
     }
 
-    pub(super) fn live_count(&self) -> usize {
-        self.children.len()
-    }
-
-    /// True only when at least one child lacks a pidfd and needs the bounded
-    /// polling fallback; normal children wake the authority via their pidfd.
     pub(super) fn needs_reap_poll(&self) -> bool {
         self.children.iter().any(|child| child.pidfd.is_none())
     }
@@ -322,36 +316,8 @@ impl SessionExec {
         self.locker_launcher_group() == Some(pgid)
     }
 
-    pub(super) fn spawned_total(&self) -> u64 {
-        self.spawned_total
-    }
-
-    pub(super) fn rejected_total(&self) -> u64 {
-        self.rejected_total
-    }
-
-    pub(super) fn failed_total(&self) -> u64 {
-        self.failed_total
-    }
-
-    pub(super) fn reaped_total(&self) -> u64 {
-        self.reaped_total
-    }
-
-    pub(super) fn startup_count(&self) -> usize {
-        self.startup_done.len()
-    }
-
-    pub(super) fn startup_skipped(&self) -> u64 {
-        self.startup_skipped
-    }
-
     pub(super) fn identity_signature(&self) -> Option<&str> {
         self.identity_signature.as_deref()
-    }
-
-    pub(super) fn bus_configured(&self) -> bool {
-        self.session_bus_address.is_some()
     }
 
     /// Register the session's compatibility adapter identity once. Same
@@ -387,10 +353,6 @@ impl SessionExec {
         }
         self.locked_grants -= 1;
         true
-    }
-
-    pub(super) fn clear_locked_grants(&mut self) {
-        self.locked_grants = 0;
     }
 
     fn remember_group(&mut self, record: GroupRecord) {
@@ -750,8 +712,8 @@ mod tests {
         }
         assert!(readable, "pidfd must become readable when the child exits");
         exec.reap();
-        assert_eq!(exec.live_count(), 0);
-        assert_eq!(exec.reaped_total(), 1);
+        assert_eq!(exec.children.len(), 0);
+        assert_eq!(exec.reaped_total, 1);
     }
 
     #[test]

@@ -197,14 +197,14 @@ impl SessionState {
     fn control_build_presenter_fallback_fields(&self, b: &mut SchemaBuilder) {
         b.u64(
             "presenter_transitions",
-            u64::from(self.presenter.transitions()),
+            u64::from(self.presenter.transitions),
         );
-        b.u64("presenter_failures", self.presenter.preferred_failures());
-        b.bool("fallback_used", self.presenter.fallback_used());
+        b.u64("presenter_failures", self.presenter.preferred_failures);
+        b.bool("fallback_used", self.presenter.fallback_used);
         b.label(
             "fallback_reason",
             self.presenter
-                .fallback_reason()
+                .fallback_reason
                 .map(FallbackReason::label)
                 .unwrap_or("none"),
         );
@@ -227,10 +227,10 @@ impl SessionState {
                 u64::from(self.presenter.failures_in_window(now_ms)),
             );
         }
-        b.u64("fallback_window_ms", self.presenter.failure_window_ms());
+        b.u64("fallback_window_ms", self.presenter.failure_window_ms);
         b.u64(
             "fallback_budget",
-            u64::from(self.presenter.max_failures_in_window()),
+            u64::from(self.presenter.max_failures_in_window),
         );
     }
 
@@ -590,8 +590,8 @@ impl SessionState {
             "presentation_mode",
             presentation_mode_label(self.config.in_process_presenter),
         );
-        b.label("worker_presenter", self.presenter.current().label());
-        b.label("presenter_preferred", self.presenter.preferred().label());
+        b.label("worker_presenter", self.presenter.current.label());
+        b.label("presenter_preferred", self.presenter.preferred.label());
         b.label("worker_phase", worker_phase_label(self.core.phase));
         b.u64("worker_epoch", self.core.epoch.0);
         b.u64("output_epoch", self.output_epoch);
@@ -605,10 +605,7 @@ impl SessionState {
         b.u64("worker_retired", self.worker.retired.len() as u64);
         b.u64("worker_retired_cap", MAX_RETIRED_WORKERS as u64);
         self.control_build_presenter_fallback_fields(&mut b);
-        b.u64(
-            "fallback_epoch",
-            self.presenter.fallback_epoch().unwrap_or(0),
-        );
+        b.u64("fallback_epoch", self.presenter.fallback_epoch.unwrap_or(0));
         self.control_build_fallback_window_fields(&mut b, now_ms, true);
         b.bool("wm_enabled", self.config.wm_enabled);
         b.u64("scene_generation", self.core.scene_generation);
@@ -637,8 +634,8 @@ impl SessionState {
             snapshot_transport_label(self.config.snapshot_transport),
         );
         b.u64("in_flight", self.core.in_flight_len() as u64);
-        b.u64("pending_callbacks", self.core.pending_callbacks() as u64);
-        b.u64("pending_removes", self.core.pending_removes() as u64);
+        b.u64("pending_callbacks", self.core.uncompleted.len() as u64);
+        b.u64("pending_removes", self.core.pending_removes.len() as u64);
         b.u64(
             "pending_scene_callbacks",
             self.core.pending_scene_callbacks() as u64,
@@ -664,7 +661,7 @@ impl SessionState {
     fn control_render_inspect_policies(&self) -> Result<String, String> {
         let mut b = self.control_inspect_builder(&INSPECT_POLICIES_SCHEMA, "policies");
         b.bool("wm_enabled", self.config.wm_enabled);
-        let cfg = self.wm.config();
+        let cfg = self.wm.config;
         b.label("wm_layout_policy", self.wm.current_layout_label());
         b.u64("wm_gaps_in", u64::from(cfg.gaps_in));
         b.u64("wm_gaps_out", u64::from(cfg.gaps_out));
@@ -706,12 +703,12 @@ impl SessionState {
         );
         b.label("theme_source", self.theme_source_label());
         b.label("bindings_mode", self.adapter.bindings_mode_label());
-        b.u64("bindings_generation", self.adapter.bindings_generation());
-        b.u64("bindings_records", self.adapter.bindings_records() as u64);
-        b.bool(
-            "bindings_defaults_active",
-            self.adapter.bindings_defaults_active(),
+        b.u64("bindings_generation", self.adapter.bindings.generation);
+        b.u64(
+            "bindings_records",
+            self.adapter.bindings.records.len() as u64,
         );
+        b.bool("bindings_defaults_active", !self.adapter.bindings.installed);
         b.finish()
     }
 
@@ -737,9 +734,9 @@ impl SessionState {
         );
         self.control_build_presenter_fallback_fields(&mut b);
         b.u64("journal_capacity", self.journal.capacity() as u64);
-        b.u64("journal_total", self.journal.total_recorded());
+        b.u64("journal_total", self.journal.total);
         b.u64("journal_stored", self.journal.len() as u64);
-        b.u64("journal_dropped", self.journal.dropped());
+        b.u64("journal_dropped", self.journal.dropped);
         b.u64(
             "journal_last_seq",
             self.journal.newest_stored_seq().unwrap_or(0),
@@ -1204,7 +1201,7 @@ impl SessionState {
         b.u64("capacity", capacity);
         b.u64("oldest_sequence", oldest.unwrap_or(0));
         b.u64("newest_sequence", newest.unwrap_or(0));
-        b.u64("dropped_total", self.journal.dropped());
+        b.u64("dropped_total", self.journal.dropped);
         b.u64("missed", missed);
         b.bool("resync_required", resync_required);
         b.bool("has_more", has_more);
@@ -1308,11 +1305,11 @@ impl SessionState {
         let mut b = SchemaBuilder::new(&DELTA_SCHEMA);
         b.u64(
             "current_workspace_before",
-            simulation.before.current_workspace() as u64 + 1,
+            simulation.before.current as u64 + 1,
         );
         b.u64(
             "current_workspace_after",
-            simulation.after.current_workspace() as u64 + 1,
+            simulation.after.current as u64 + 1,
         );
         b.null_label("focus_before", before_focus.as_deref());
         b.null_label("focus_after", after_focus.as_deref());

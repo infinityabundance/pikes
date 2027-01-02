@@ -138,7 +138,7 @@ impl SessionState {
         );
         b.label("acceptance", "unconfirmed");
         if let InputAction::Text(input) = action {
-            b.u64("text_chars", input.char_count() as u64);
+            b.u64("text_chars", input.sequence.len() as u64);
         }
         match b.finish() {
             Ok(json) => json,
@@ -318,7 +318,7 @@ impl SessionState {
             }
             InputAction::Key { keycode, modifiers } => {
                 let (keycode, modifiers) = (*keycode, *modifiers);
-                let Some(focus) = self.input.keyboard_focus() else {
+                let Some(focus) = self.input.keyboard_focus else {
                     return reject(self, ControlErrorCode::NotFocused);
                 };
                 if focus.connection != root.connection
@@ -390,7 +390,7 @@ impl SessionState {
                         return reject_restore(self, previous, ControlErrorCode::StateRejected)
                     }
                 };
-                let focus_ok = self.input.pointer_focus().is_some_and(|focus| {
+                let focus_ok = self.input.pointer_focus.is_some_and(|focus| {
                     focus.connection == root.connection
                         && self.hierarchy.root_of(focus) == Some(root)
                 });

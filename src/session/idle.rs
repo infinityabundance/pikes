@@ -86,7 +86,7 @@ pub(super) const MAX_IDLE_INHIBIT_MANAGERS_PER_CONNECTION: usize = 4;
 
 #[derive(Default)]
 pub(crate) struct IdleAuthority {
-    state: IdleState,
+    pub(super) state: IdleState,
     managers: Vec<IdleManagerRecord>,
     inhibit_managers: Vec<IdleInhibitManagerRecord>,
     notifications: Vec<IdleNotificationRecord>,
@@ -322,7 +322,7 @@ impl SessionState {
     pub(super) fn sync_idle(&mut self, now: Instant) {
         let check_windows = self.config.wm_enabled
             && (self.adapter.rules_active()
-                || self.idle.state.window_inhibitor_count() > 0
+                || self.idle.state.window_inhibitors.len() > 0
                 || !self.idle.notifications.is_empty()
                 || !self.idle.inhibitors.is_empty());
         if self.idle.notifications.is_empty() && self.idle.inhibitors.is_empty() && !check_windows {
@@ -387,22 +387,6 @@ impl SessionState {
     pub(super) fn idle_next_deadline(&self) -> Option<Instant> {
         let deadline_ms = self.idle.state.next_deadline_ms()?;
         self.started.checked_add(Duration::from_millis(deadline_ms))
-    }
-
-    pub(super) fn idle_notification_count(&self) -> usize {
-        self.idle.state.notification_count()
-    }
-
-    pub(super) fn idle_inhibitor_count(&self) -> usize {
-        self.idle.state.inhibitor_count()
-    }
-
-    pub(super) fn idle_window_inhibitor_count(&self) -> usize {
-        self.idle.state.window_inhibitor_count()
-    }
-
-    pub(super) fn idle_inhibited(&self) -> bool {
-        self.idle.state.is_inhibited()
     }
 
     pub(super) fn forget_idle_surface(&mut self, surface: SurfaceKey) {

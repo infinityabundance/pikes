@@ -38,7 +38,7 @@ fn release_goes_to_pressed_window_after_dragging_over_another() {
         .map_toplevel(b, InputRect::new(100, 0, 100, 100), None)
         .unwrap();
     input.move_pointer(10, 10).unwrap();
-    assert_eq!(input.pointer_focus(), Some(a));
+    assert_eq!(input.pointer_focus, Some(a));
     assert_eq!(input.press_button(272), Ok(InputResult::Applied));
 
     // Motion over B stays on grabbed A and is reported as local motion.
@@ -46,17 +46,17 @@ fn release_goes_to_pressed_window_after_dragging_over_another() {
     assert_eq!(delta.pointer_leave, None);
     assert_eq!(delta.pointer_enter, None);
     assert!(delta.pointer_motion);
-    assert_eq!(input.pointer_focus(), Some(a));
+    assert_eq!(input.pointer_focus, Some(a));
     assert_eq!(input.pointer_local(a), Some((150, 20)));
 
     // The release target remains A; only after the release is reconciled does
     // pointer focus move to B with a leave/enter pair.
     assert_eq!(input.release_button(272), Ok(InputResult::Applied));
-    assert_eq!(input.pointer_focus(), Some(a));
+    assert_eq!(input.pointer_focus, Some(a));
     let delta = input.move_pointer(150, 20).unwrap();
     assert_eq!(delta.pointer_leave, Some(a));
     assert_eq!(delta.pointer_enter, Some(b));
-    assert_eq!(input.pointer_focus(), Some(b));
+    assert_eq!(input.pointer_focus, Some(b));
 }
 
 #[test]
@@ -78,15 +78,15 @@ fn layer_overlay_or_bar_mapped_mid_press_cannot_steal_the_grab() {
     );
     assert_eq!(delta.pointer_leave, None);
     assert_eq!(delta.pointer_enter, None);
-    assert_eq!(input.pointer_focus(), Some(a));
+    assert_eq!(input.pointer_focus, Some(a));
     let delta = input.move_pointer(20, 20).unwrap();
     assert_eq!(delta.pointer_leave, None);
     assert_eq!(delta.pointer_enter, None);
     assert!(delta.pointer_motion);
-    assert_eq!(input.pointer_focus(), Some(a));
+    assert_eq!(input.pointer_focus, Some(a));
 
     assert_eq!(input.release_button(272), Ok(InputResult::Applied));
-    assert_eq!(input.pointer_focus(), Some(a));
+    assert_eq!(input.pointer_focus, Some(a));
     let delta = input.move_pointer(20, 20).unwrap();
     assert_eq!(delta.pointer_leave, Some(a));
     assert_eq!(delta.pointer_enter, Some(menu));
@@ -108,10 +108,10 @@ fn held_buttons_keep_grab_until_the_last_release() {
     input.move_pointer(150, 10).unwrap();
     assert_eq!(input.press_button(273), Ok(InputResult::Applied));
     assert_eq!(input.release_button(272), Ok(InputResult::Applied));
-    assert_eq!(input.pointer_focus(), Some(a));
+    assert_eq!(input.pointer_focus, Some(a));
     assert_eq!(input.press_button(272), Ok(InputResult::Applied));
     assert_eq!(input.release_button(272), Ok(InputResult::Applied));
-    assert_eq!(input.pointer_focus(), Some(a));
+    assert_eq!(input.pointer_focus, Some(a));
     assert_eq!(input.release_button(273), Ok(InputResult::Applied));
     let delta = input.move_pointer(150, 10).unwrap();
     assert_eq!(delta.pointer_leave, Some(a));
@@ -133,7 +133,7 @@ fn removing_or_locking_the_pressed_surface_drops_the_grab() {
     assert_eq!(input.press_button(272), Ok(InputResult::Applied));
     let delta = input.remove_toplevel(a);
     assert_eq!(delta.pointer_leave, Some(a));
-    assert_eq!(input.pointer_focus(), Some(b));
+    assert_eq!(input.pointer_focus, Some(b));
     assert_eq!(input.release_button(272), Ok(InputResult::Applied));
 
     // Lock activation clears implicit grab and ordinary focus immediately.
@@ -141,7 +141,7 @@ fn removing_or_locking_the_pressed_surface_drops_the_grab() {
     assert_eq!(input.press_button(272), Ok(InputResult::Applied));
     let delta = input.set_lock_active(true);
     assert_eq!(delta.pointer_leave, Some(b));
-    assert_eq!(input.pointer_focus(), None);
+    assert_eq!(input.pointer_focus, None);
     assert_eq!(input.release_button(272), Ok(InputResult::NoFocus));
     let delta = input.set_lock_active(false);
     assert_eq!(delta.pointer_enter, Some(b));

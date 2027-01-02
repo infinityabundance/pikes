@@ -270,8 +270,8 @@ impl SessionState {
         let clamp = |current: i32, delta: f64, max: i32| {
             (i64::from(current) + i64::from(delta as i32)).clamp(0, i64::from(max)) as i32
         };
-        let target_x = clamp(x, dx, pointer_max_coordinate(self.output_width()));
-        let target_y = clamp(y, dy, pointer_max_coordinate(self.output_height()));
+        let target_x = clamp(x, dx, pointer_max_coordinate(self.config.output_width));
+        let target_y = clamp(y, dy, pointer_max_coordinate(self.config.output_height));
         let _ = self.synthetic_pointer_move(target_x, target_y);
     }
 
@@ -279,10 +279,12 @@ impl SessionState {
         if self.input_or_session_locked() {
             return;
         }
-        let Some(target_x) = pointer_absolute_coordinate(x, x_extent, self.output_width()) else {
+        let Some(target_x) = pointer_absolute_coordinate(x, x_extent, self.config.output_width)
+        else {
             return;
         };
-        let Some(target_y) = pointer_absolute_coordinate(y, y_extent, self.output_height()) else {
+        let Some(target_y) = pointer_absolute_coordinate(y, y_extent, self.config.output_height)
+        else {
             return;
         };
         let _ = self.synthetic_pointer_move(target_x, target_y);

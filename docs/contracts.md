@@ -16148,3 +16148,94 @@ IPC request coverage baseline (D224)
   vapoursynth/Python (no-Python rule); the isolated VNC virtual display is the
   implemented viewer scaffold. See `docs/evidence.md` D250 and
   `docs/decisions.md` D250.
+
+## 146. Bounded `wp_viewporter` and `wp_fractional_scale_manager_v1` authority contract (D299)
+
+- **Bounded subset.** The authority advertises `wp_viewporter` v1
+  (`src/session/viewporter.rs`) and `wp_fractional_scale_manager_v1` v1
+  (`src/session/fractional_scale.rs`) from pinned `wayland-protocols`
+  0.32.8. Preconditions follow the sibling per-surface protocols: the target
+  `wl_surface` must be live, owned by the requesting connection and tracked
+  by the authority (`client_surface_key`). A second live per-surface object
+  reports the protocol-defined manager error and leaves the existing object
+  attached while the new object is inert: `wp_viewporter.viewport_exists` (0)
+  and `wp_fractional_scale_manager_v1.fractional_scale_exists` (0). A dead,
+  foreign or untracked surface leaves the new object inert without a protocol
+  error (the protocols define none). Manager `destroy` is a valid no-op and
+  rebinding works. Bounds are shared with the other per-surface protocols:
+  at most 32 table entries session-wide and 8 per connection per protocol
+  (including pended revert values and destroyed-surface tombstones bounded by
+  the live client objects); an over-limit creation leaves the new object
+  inert. Table state is a shared bounded primitive
+  (`SurfaceObjectTable`, `src/session/protocol.rs`) also used by
+  `alpha_modifier` and `surface_hints`.
+- **Viewport request semantics.** `wp_viewport.set_source(x, y, w, h)` stores
+  the 24.8 fixed-point source rectangle; `(-1.0, -1.0, -1.0, -1.0)` unsets it
+  back to the full buffer. Any other combination with negative `x`/`y`,
+  non-positive `w`/`h`, or a value above the largest possible surface
+  dimension (`MAX_SURFACE_DIM` = 8192) posts `wp_viewport.bad_value` (0) on
+  the object immediately and leaves pending state unchanged.
+  `set_destination(w, h)` stores a positive destination size bounded by
+  `MAX_SURFACE_DIM`; `(-1, -1)` unsets it; any other non-positive or
+  over-limit value posts `bad_value` immediately with pending state
+  unchanged. Both requests are double-buffered and become committed state at
+  the surface's next `wl_surface.commit`, applied at the single authority
+  commit point next to the sibling per-surface commit hooks. At commit, a
+  pending source rectangle without a destination must be integral in 24.8
+  fixed point (`bad_size` (1) otherwise), and a pending source rectangle
+  extending outside the surface's non-NULL buffer posts `out_of_buffer` (2)
+  (a NULL buffer never raises `out_of_buffer`). Either commit-time error is
+  posted on the `wp_viewport` resource and reverts pending state to the last
+  committed value. `destroy` detaches the association and schedules the
+  default (unset source and destination) for the next commit, so a visible
+  surface keeps its committed crop/scale until that commit and a new
+  viewport may be created afterwards. Destroying the associated `wl_surface`
+  releases the live association and commits; later requests on the still
+  live object report `no_surface` (3), except `destroy`, which is silent
+  cleanup. Client disconnect and resource teardown silently drop records.
+  A NULL-buffer unmap preserves the association and committed state, so
+  re-map keeps it.
+- **Exact composition arithmetic.** At commit the authority resolves the
+  committed viewport state against the committed buffer size and places the
+  result in the ordinary layer metadata: `(src_x, src_y)` buffer source origin
+  in whole buffer pixels, `(src_width, src_height)` source span in buffer
+  pixels and the layer destination tile. Fixed-point values are floored to
+  whole pixels (`value / 256`); the resolved source span is clamped to
+  `1..=buffer` extent. When a destination is set it becomes the unmanaged
+  surface-local size; otherwise the destination defaults to the source span
+  (and to the full buffer when only a destination is set). The software
+  composer then maps each destination pixel `(d_x, d_y)` (relative to the
+  layer origin) to buffer pixel
+  `src_x + floor(d_x * src_width / tile_width)`,
+  `src_y + floor(d_y * src_height / tile_height)` using non-negative integer
+  division (floor nearest-neighbour sampling; no filtering or fractional
+  interpolation). Layers with `src_width == src_height == 0` keep the exact
+  legacy 1:1 crop path (`src_x + d_x`). The destination tile is clamped to
+  the viewport destination size and to the placed layer box, then clipped by
+  the normal layer clip/output bounds. Pixel-exact tests cover source-only
+  crop, destination-only downscale and state-only upscale, combined
+  crop+scale, fractional source quantisation, and layer-shell destination
+  scaling (`tests/viewporter.rs`).
+- **Fractional-scale semantics.** `get_fractional_scale(surface)` attaches
+  one live bounded object per live surface and sends `preferred_scale(120)`
+  on creation. Pikes has no output scale state: the fixed headless output
+  advertises `wl_output` scale `Integer(1)` and authority scaling is fixed at
+  120/120 = 1.0, so no later `preferred_scale` update exists and a client
+  receives exactly one `preferred_scale(120)` per created object.
+  `wp_fractional_scale_v1.destroy` removes the association and allows
+  recreation; surface destruction releases the association and makes the
+  remaining object's destroy a silent no-op; disconnect drops the
+  connection's records. State has no worker involvement, survives
+  presentation-worker replacement and needs no session-lock special case.
+- **Non-claims.** No DMA-BUF import or buffer fence support, no fractional
+  buffer scaling (the preferred scale is always 120; only declared viewport
+  destination scaling is rendered), no filtering/bilinear resampling, no
+  output scale changes or dynamic preferred-scale updates, no GL-worker
+  resampling (the software composer is the reference composition path),
+  and no WM layout/configure/hit-test integration with a viewport
+  destination (the destination clamps the drawn tile; layout uses the
+  surface size as before). No oracle differential claim is made for these
+  protocols: the behaviour is bounded authority state plus the documented
+  software composition mapping. Verification: `cargo test --test viewporter`
+  (18 tests), `cargo test --lib session` and `tests/architecture_budget.rs`
+  in the bounded lab.

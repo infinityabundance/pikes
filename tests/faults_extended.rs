@@ -8443,7 +8443,7 @@ fn fallback_policy_case(kind: u64, rng: &mut SplitMix64, hits: &mut IntegratedCo
                 let outcome = policy.on_worker_failed(FailureReason::Exit, epoch, base + i * 1_000);
                 if i < 4 {
                     assert_eq!(outcome, PresenterOutcome::Stay);
-                    assert!(!policy.fallback_used());
+                    assert!(!policy.fallback_used);
                     policy.on_worker_running();
                 } else {
                     match outcome {
@@ -8465,16 +8465,16 @@ fn fallback_policy_case(kind: u64, rng: &mut SplitMix64, hits: &mut IntegratedCo
                 }
                 epoch += 1;
             }
-            assert!(policy.fallback_used());
-            assert_eq!(policy.current(), PresenterMode::Software);
-            assert_eq!(policy.fallback_reason(), Some(FallbackReason::FailureRate));
-            assert_eq!(policy.transitions(), 1);
+            assert!(policy.fallback_used);
+            assert_eq!(policy.current, PresenterMode::Software);
+            assert_eq!(policy.fallback_reason, Some(FallbackReason::FailureRate));
+            assert_eq!(policy.transitions, 1);
             for _ in 0..3 {
                 let again = policy.on_worker_failed(FailureReason::Stall, epoch, base + 10_000);
                 assert_eq!(again, PresenterOutcome::Stay, "fallback flapped");
                 epoch += 1;
             }
-            assert_eq!(policy.transitions(), 1);
+            assert_eq!(policy.transitions, 1);
             hits.fallback_policy_triggers += 1;
             hits.fallback_policy_rate_triggers += 1;
             hits.fallback_policy_no_flap_checks += 1;
@@ -8489,7 +8489,7 @@ fn fallback_policy_case(kind: u64, rng: &mut SplitMix64, hits: &mut IntegratedCo
                 let outcome = policy.on_worker_failed(FailureReason::Stall, epoch, base + i * 10);
                 if i < 2 {
                     assert_eq!(outcome, PresenterOutcome::Stay);
-                    assert!(!policy.fallback_used());
+                    assert!(!policy.fallback_used);
                 } else {
                     match outcome {
                         PresenterOutcome::Fallback {
@@ -8503,8 +8503,8 @@ fn fallback_policy_case(kind: u64, rng: &mut SplitMix64, hits: &mut IntegratedCo
                 }
                 epoch += 1;
             }
-            assert_eq!(policy.current(), PresenterMode::Software);
-            assert_eq!(policy.transitions(), 1);
+            assert_eq!(policy.current, PresenterMode::Software);
+            assert_eq!(policy.transitions, 1);
             for _ in 0..3 {
                 assert_eq!(
                     policy.on_worker_failed(FailureReason::Exit, epoch, base + 10_000),
@@ -8538,7 +8538,7 @@ fn fallback_policy_case(kind: u64, rng: &mut SplitMix64, hits: &mut IntegratedCo
                 }
                 PresenterOutcome::Stay => panic!("startup failure did not fall back"),
             }
-            assert_eq!(policy.transitions(), 1);
+            assert_eq!(policy.transitions, 1);
             assert_eq!(
                 policy.on_worker_failed(FailureReason::Exit, 3, base + 1),
                 PresenterOutcome::Stay
@@ -8562,9 +8562,9 @@ fn fallback_policy_case(kind: u64, rng: &mut SplitMix64, hits: &mut IntegratedCo
                 );
                 policy.on_worker_running();
             }
-            assert_eq!(policy.current(), PresenterMode::Accelerated);
-            assert_eq!(policy.transitions(), 0);
-            assert!(!policy.fallback_used());
+            assert_eq!(policy.current, PresenterMode::Accelerated);
+            assert_eq!(policy.transitions, 0);
+            assert!(!policy.fallback_used);
             hits.fallback_policy_slow_checks += 1;
             hits.fallback_policy_no_flap_checks += 1;
         }
@@ -8593,9 +8593,9 @@ fn fallback_policy_case(kind: u64, rng: &mut SplitMix64, hits: &mut IntegratedCo
                     PresenterOutcome::Stay
                 );
             }
-            assert_eq!(policy.current(), preferred);
-            assert_eq!(policy.transitions(), 0);
-            assert!(!policy.fallback_used());
+            assert_eq!(policy.current, preferred);
+            assert_eq!(policy.transitions, 0);
+            assert!(!policy.fallback_used);
             hits.fallback_policy_no_flap_checks += 1;
         }
     }

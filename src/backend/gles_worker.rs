@@ -249,6 +249,8 @@ fn meta_content_eq(a: &LayerMeta, b: &LayerMeta) -> bool {
         && a.border == b.border
         && a.src_x == b.src_x
         && a.src_y == b.src_y
+        && a.src_width == b.src_width
+        && a.src_height == b.src_height
         && a.clip == b.clip
         && a.dim == b.dim
         && a.opacity == b.opacity
@@ -1680,6 +1682,8 @@ mod tests {
             border: crate::core::BorderStyle::default(),
             src_x: 0,
             src_y: 0,
+            src_width: 0,
+            src_height: 0,
             clip: crate::core::ClipRect::NONE,
             dim: 0,
             opacity: 1000,
@@ -1702,6 +1706,8 @@ mod tests {
             border: crate::core::BorderStyle::default(),
             src_x: 0,
             src_y: 0,
+            src_width: 0,
+            src_height: 0,
             clip: crate::core::ClipRect::NONE,
             dim: 0,
             opacity: 1000,
@@ -1789,6 +1795,8 @@ mod tests {
             border: crate::core::BorderStyle::default(),
             src_x: 0,
             src_y: 0,
+            src_width: 0,
+            src_height: 0,
             clip: crate::core::ClipRect::NONE,
             dim: 0,
             opacity: 1000,

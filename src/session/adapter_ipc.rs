@@ -26,7 +26,7 @@ use super::exec::{
 };
 use super::status::write_field_value;
 use super::wayland::{SEAT_REPEAT_DELAY, SEAT_REPEAT_RATE};
-use super::{reject_if, SessionLockPhase, SessionState, StateError};
+use super::{bump, reject_if, SessionLockPhase, SessionState, StateError};
 use crate::core::bindings::{
     is_pointer_pseudo_keycode, parse_action_token, supported_keycode, validate_alias,
     validate_global_target, BindingAction, BindingLabel, BindingRecord, BindingTable,
@@ -215,7 +215,7 @@ struct PendingInstall {
     error: Option<&'static str>,
 }
 
-struct ReadyInstall {
+pub(super) struct ReadyInstall {
     token: u64,
     records: Vec<BindingRecord>,
     labels: BTreeMap<(u32, u32), BindingLabel>,
@@ -582,7 +582,7 @@ fn parse_policy_reply_line(line: &str) -> Option<PolicyReply> {
     })
 }
 
-struct AdapterConnection {
+pub(super) struct AdapterConnection {
     stream: UnixStream,
     read_buf: [u8; MAX_ADAPTER_LINE_BYTES],
     read_len: usize,
@@ -617,44 +617,44 @@ impl AdapterConnection {
 pub(super) struct AdapterBridge {
     socket_path: PathBuf,
     listener: Option<UnixListener>,
-    connection: Option<AdapterConnection>,
-    bindings: BindingTable,
+    pub(super) connection: Option<AdapterConnection>,
+    pub(super) bindings: BindingTable,
     config: WmConfig,
     env: BTreeMap<String, String>,
     action: Option<String>,
-    ready: Option<ReadyInstall>,
+    pub(super) ready: Option<ReadyInstall>,
     staged: Option<ReadyInstall>,
     committed: Option<CommittedReload>,
-    activation_request: Option<u64>,
+    pub(super) activation_request: Option<u64>,
     local_deadline: Option<Instant>,
     accepted: u64,
     disconnects: u64,
-    installs_ok: u64,
-    installs_rejected: u64,
+    pub(super) installs_ok: u64,
+    pub(super) installs_rejected: u64,
     dispatch_queued: u64,
     dispatch_dropped: u64,
-    repeat: Vec<(u32, u32, Instant)>,
-    key_queue: VecDeque<AdapterKeyRequest>,
+    pub(super) repeat: Vec<(u32, u32, Instant)>,
+    pub(super) key_queue: VecDeque<AdapterKeyRequest>,
     key_queued: u64,
     key_dropped: u64,
-    key_rejected: u64,
+    pub(super) key_rejected: u64,
     rule_count: usize,
-    policy_requests: u64,
-    policy_ok: u64,
-    policy_eval_requests: u64,
-    policy_eval_ok: u64,
-    policy_coalesced: u64,
+    pub(super) policy_requests: u64,
+    pub(super) policy_ok: u64,
+    pub(super) policy_eval_requests: u64,
+    pub(super) policy_eval_ok: u64,
+    pub(super) policy_coalesced: u64,
     policy_malformed: u64,
-    policy_stale: u64,
-    policy_unsupported: u64,
+    pub(super) policy_stale: u64,
+    pub(super) policy_unsupported: u64,
     policy_replies_dropped: u64,
     policy_fallbacks: [u64; 9],
-    rules_changed: u64,
-    rules_props_changed: u64,
+    pub(super) rules_changed: u64,
+    pub(super) rules_props_changed: u64,
     policy_replies: VecDeque<PolicyReply>,
     malformed_policy_tokens: Vec<u64>,
     reload_pending: Option<PendingReload>,
-    reload_cancelled: Option<u64>,
+    pub(super) reload_cancelled: Option<u64>,
     reload_next_token: u64,
     reloads_requested: u64,
     reloads_ok: u64,
@@ -667,8 +667,8 @@ pub(super) struct AdapterBridge {
     reload_stale: u64,
     reload_malformed: u64,
     reload_partial_cause: Option<String>,
-    config_error: Option<String>,
-    reload_outcomes: VecDeque<ReloadOutcome>,
+    pub(super) config_error: Option<String>,
+    pub(super) reload_outcomes: VecDeque<ReloadOutcome>,
 }
 
 impl AdapterBridge {
@@ -691,55 +691,11 @@ impl AdapterBridge {
         self.connection.is_some() && self.rule_count > 0
     }
 
-    pub(super) fn note_policy_request(&mut self) {
-        self.policy_requests = self.policy_requests.saturating_add(1);
-    }
-
-    pub(super) fn note_policy_ok(&mut self) {
-        self.policy_ok = self.policy_ok.saturating_add(1);
-    }
-
-    pub(super) fn note_policy_eval_request(&mut self) {
-        self.policy_eval_requests = self.policy_eval_requests.saturating_add(1);
-    }
-
-    pub(super) fn note_policy_eval_ok(&mut self) {
-        self.policy_eval_ok = self.policy_eval_ok.saturating_add(1);
-    }
-
-    pub(super) fn note_policy_coalesced(&mut self) {
-        self.policy_coalesced = self.policy_coalesced.saturating_add(1);
-    }
-
-    pub(super) fn note_policy_unsupported(&mut self, count: u32) {
-        self.policy_unsupported = self.policy_unsupported.saturating_add(u64::from(count));
-    }
-
-    pub(super) fn note_policy_stale(&mut self) {
-        self.policy_stale = self.policy_stale.saturating_add(1);
-    }
-
     pub(super) fn note_policy_fallback(&mut self, kind: PolicyFallback) {
         let index = kind.index();
         if let Some(slot) = self.policy_fallbacks.get_mut(index) {
             *slot = slot.saturating_add(1);
         }
-    }
-
-    pub(super) fn take_policy_replies(&mut self) -> Vec<PolicyReply> {
-        self.policy_replies.drain(..).collect()
-    }
-
-    pub(super) fn take_malformed_policy_tokens(&mut self) -> Vec<u64> {
-        std::mem::take(&mut self.malformed_policy_tokens)
-    }
-
-    pub(super) fn take_rules_changed(&mut self) -> u64 {
-        std::mem::take(&mut self.rules_changed)
-    }
-
-    pub(super) fn take_rules_props_changed(&mut self) -> u64 {
-        std::mem::take(&mut self.rules_props_changed)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -882,10 +838,6 @@ impl AdapterBridge {
         }
     }
 
-    pub(super) fn connection_active(&self) -> bool {
-        self.connection.is_some()
-    }
-
     pub(super) fn disconnect_count(&self) -> u64 {
         self.disconnects
     }
@@ -894,14 +846,6 @@ impl AdapterBridge {
         let dropped = self.key_queue.len() as u64;
         self.key_queue.clear();
         self.key_dropped = self.key_dropped.saturating_add(dropped);
-    }
-
-    pub(super) fn take_key_requests(&mut self) -> Vec<AdapterKeyRequest> {
-        self.key_queue.drain(..).collect()
-    }
-
-    pub(super) fn note_key_rejected(&mut self) {
-        self.key_rejected = self.key_rejected.saturating_add(1);
     }
 
     fn handle_key_line(&mut self, parts: &[&str]) {
@@ -914,7 +858,7 @@ impl AdapterBridge {
                 self.key_queue.push_back(request);
                 self.key_queued = self.key_queued.saturating_add(1);
             }
-            Err(_) => self.note_key_rejected(),
+            Err(_) => bump(&mut self.key_rejected, 1),
         }
     }
 
@@ -961,15 +905,7 @@ impl AdapterBridge {
             .map(|record| (record.action.clone(), record.options))
     }
 
-    pub(super) fn stop_repeat(&mut self, keycode: u32) {
-        self.repeat.retain_compact(|entry| entry.0 != keycode);
-    }
-
-    pub(super) fn clear_repeat(&mut self) {
-        self.repeat.clear();
-    }
-
-    fn repeat_deadline(&self) -> Option<Instant> {
+    pub(super) fn repeat_deadline(&self) -> Option<Instant> {
         self.repeat.iter().map(|entry| entry.2).min()
     }
 
@@ -991,44 +927,12 @@ impl AdapterBridge {
         ));
     }
 
-    pub(super) fn bindings_active(&self) -> bool {
-        self.bindings.is_installed()
-    }
-
     pub(super) fn bindings_mode_label(&self) -> &'static str {
-        if self.bindings.is_installed() {
+        if self.bindings.installed {
             "configured"
         } else {
             "default"
         }
-    }
-
-    pub(super) fn bindings_generation(&self) -> u64 {
-        self.bindings.generation()
-    }
-
-    pub(super) fn bindings_records(&self) -> usize {
-        self.bindings.record_count()
-    }
-
-    pub(super) fn bindings_table(&self) -> &BindingTable {
-        &self.bindings
-    }
-
-    pub(super) fn active_env(&self) -> &BTreeMap<String, String> {
-        &self.env
-    }
-
-    pub(super) fn bindings_defaults_active(&self) -> bool {
-        !self.bindings.is_installed()
-    }
-
-    fn take_ready(&mut self) -> Option<ReadyInstall> {
-        self.ready.take()
-    }
-
-    fn reject_ready(&mut self, token: u64, reason: &str) {
-        self.finish_rejected(token, reason);
     }
 
     #[inline(never)]
@@ -1040,7 +944,7 @@ impl AdapterBridge {
             summary.records,
             summary.native,
             summary.aliases,
-            u8::from(self.bindings_defaults_active()),
+            u8::from(!self.bindings.installed),
             if self.action.is_some() {
                 " action=1"
             } else {
@@ -1172,22 +1076,6 @@ impl AdapterBridge {
         self.finish_rejected(token, reason);
     }
 
-    fn take_activation_request(&mut self) -> Option<u64> {
-        self.activation_request.take()
-    }
-
-    fn reload_cancelled(&self) -> bool {
-        self.reload_cancelled.is_some()
-    }
-
-    fn installs_ok(&self) -> u64 {
-        self.installs_ok
-    }
-
-    fn installs_rejected(&self) -> u64 {
-        self.installs_rejected
-    }
-
     pub(super) fn dispatch_alias(&mut self, alias: &str) -> bool {
         if validate_alias(alias).is_err() {
             self.dispatch_dropped = self.dispatch_dropped.saturating_add(1);
@@ -1238,14 +1126,6 @@ impl AdapterBridge {
         }
     }
 
-    pub(super) fn config_error(&self) -> Option<&str> {
-        self.config_error.as_deref()
-    }
-
-    pub(super) fn take_reload_outcomes(&mut self) -> Vec<ReloadOutcome> {
-        self.reload_outcomes.drain(..).collect()
-    }
-
     fn push_reload_outcome(&mut self, outcome: ReloadOutcome) {
         if self.reload_outcomes.len() >= MAX_RELOAD_OUTCOMES {
             let _ = self.reload_outcomes.pop_front();
@@ -1274,7 +1154,7 @@ impl AdapterBridge {
             self.note_reload_rejected("adapter_disconnected");
             return Err("adapter_disconnected");
         }
-        if !self.bindings.is_installed() {
+        if !self.bindings.installed {
             self.note_reload_rejected("adapter_unavailable");
             return Err("adapter_unavailable");
         }
@@ -1336,7 +1216,7 @@ impl AdapterBridge {
             token,
             ok: false,
             reason: Some(reason.to_string()),
-            generation: self.bindings.generation(),
+            generation: self.bindings.generation,
         });
     }
 
@@ -1666,7 +1546,7 @@ impl AdapterBridge {
             .is_some_and(|conn| conn.pending.is_some());
         let command = parts.first().copied();
         if pending_open && command == Some("key") {
-            self.note_key_rejected();
+            bump(&mut self.key_rejected, 1);
             return;
         }
         if pending_open
@@ -2157,18 +2037,18 @@ impl AdapterBridge {
         write_field_value(&mut out, "adapter_reload_malformed", &self.reload_malformed);
         let v = self.config_error.as_deref().unwrap_or("-");
         write_field_value(&mut out, "adapter_config_error", &v);
-        let v = u8::from(self.bindings.is_installed());
+        let v = u8::from(self.bindings.installed);
         write_field_value(&mut out, "bindings_installed", &v);
         write_field_value(&mut out, "bindings_mode", &self.bindings_mode_label());
-        let v = u8::from(self.bindings_defaults_active());
+        let v = u8::from(!self.bindings.installed);
         write_field_value(&mut out, "bindings_defaults_active", &v);
-        write_field_value(&mut out, "bindings_records", &self.bindings.record_count());
-        write_field_value(&mut out, "bindings_native", &self.bindings.native_count());
-        write_field_value(&mut out, "bindings_aliases", &self.bindings.alias_count());
-        write_field_value(&mut out, "bindings_globals", &self.bindings.global_count());
-        write_field_value(&mut out, "bindings_generation", &self.bindings.generation());
-        write_field!(out, "bindings_rejected", self.bindings.rejected_count());
-        let v = self.bindings.last_error().unwrap_or("-");
+        write_field_value(&mut out, "bindings_records", &self.bindings.records.len());
+        write_field_value(&mut out, "bindings_native", &self.bindings.native);
+        write_field_value(&mut out, "bindings_aliases", &self.bindings.aliases);
+        write_field_value(&mut out, "bindings_globals", &self.bindings.globals);
+        write_field_value(&mut out, "bindings_generation", &self.bindings.generation);
+        write_field!(out, "bindings_rejected", self.bindings.rejected);
+        let v = self.bindings.last_error.unwrap_or("-");
         write_field_value(&mut out, "bindings_last_error", &v);
         out
     }
@@ -2224,7 +2104,7 @@ impl SessionState {
     }
 
     pub(super) fn adapter_match_and_dispatch(&mut self, keycode: u32, depressed: u32) -> bool {
-        if !self.config.wm_enabled || self.core.lock_active() {
+        if !self.config.wm_enabled || self.core.lock_active {
             return false;
         }
         let Some((action, options)) = self.adapter.match_binding(keycode, depressed) else {
@@ -2238,15 +2118,15 @@ impl SessionState {
     /// impulses have no release, and locked sessions never match.
     pub(super) fn adapter_match_axis_and_dispatch(&mut self, keycode: u32) -> bool {
         if !self.config.wm_enabled
-            || self.core.lock_active()
-            || self.input.lock_active()
-            || !self.adapter.bindings_active()
+            || self.core.lock_active
+            || self.input.lock_active
+            || !self.adapter.bindings.installed
         {
             return false;
         }
         let depressed = self
             .keymap
-            .canonical_modifiers(self.input.modifiers().depressed);
+            .canonical_modifiers(self.input.modifiers.depressed);
         let Some((action, _options)) = self.adapter.match_axis_binding(keycode, depressed) else {
             return false;
         };
@@ -2259,7 +2139,7 @@ impl SessionState {
         keycode: u32,
         depressed: u32,
     ) -> bool {
-        if !self.config.wm_enabled || !self.input.lock_active() {
+        if !self.config.wm_enabled || !self.input.lock_active {
             return false;
         }
         let Some((action, options)) = self.adapter.match_binding(keycode, depressed) else {
@@ -2276,16 +2156,12 @@ impl SessionState {
         self.dispatch_matched_binding(keycode, depressed, action, options, true)
     }
 
-    pub(super) fn binding_repeat_next_deadline(&self) -> Option<Instant> {
-        self.adapter.repeat_deadline()
-    }
-
     pub(super) fn process_binding_repeat(&mut self, now: Instant) {
         if !self.config.wm_enabled || self.adapter.repeat.is_empty() {
             return;
         }
         let interval = Duration::from_millis(BINDING_REPEAT_INTERVAL_MS);
-        let locked = self.input.lock_active();
+        let locked = self.input.lock_active;
         let mut due: Vec<(u32, u32)> = Vec::new();
         for entry in &mut self.adapter.repeat {
             if now >= entry.2 {
@@ -2295,11 +2171,15 @@ impl SessionState {
         }
         for (keycode, depressed) in due {
             if !self.input.keys_down().contains(&keycode) {
-                self.adapter.stop_repeat(keycode);
+                self.adapter
+                    .repeat
+                    .retain_compact(|entry| entry.0 != keycode);
                 continue;
             }
             let Some((action, options)) = self.adapter.match_binding(keycode, depressed) else {
-                self.adapter.stop_repeat(keycode);
+                self.adapter
+                    .repeat
+                    .retain_compact(|entry| entry.0 != keycode);
                 continue;
             };
             if options & BINDING_OPTION_REPEATING == 0
@@ -2311,7 +2191,9 @@ impl SessionState {
                         | BindingAction::WindowResize
                 )
             {
-                self.adapter.stop_repeat(keycode);
+                self.adapter
+                    .repeat
+                    .retain_compact(|entry| entry.0 != keycode);
                 continue;
             }
             self.dispatch_adapter_action(keycode, action, locked);
@@ -2319,14 +2201,10 @@ impl SessionState {
     }
 
     pub(super) fn clear_binding_input_state(&mut self) {
-        self.adapter.clear_repeat();
-        self.wm.clear_consumed();
+        self.adapter.repeat.clear();
+        self.wm.consumed_keys.clear();
         self.input.end_pointer_interaction();
-        self.clear_global_shortcut_releases();
-    }
-
-    pub(super) fn adapter_accept(&mut self) {
-        self.adapter.accept();
+        self.global_shortcuts.releases.clear();
     }
 
     fn reload_precheck(
@@ -2338,8 +2216,8 @@ impl SessionState {
         if self.session_locked() {
             return Some("locked");
         }
-        if self.wm.config() != config
-            || self.wm.default_layout() != default_layout
+        if self.wm.config != config
+            || self.wm.default_layout != default_layout
             || &self.wm.workspace_layout_overrides() != layouts
         {
             if self.core.override_scene_pending() {
@@ -2356,15 +2234,16 @@ impl SessionState {
     /// its last-known-good binding table/config until the adapter requests
     /// activation and the authority commits in one atomic step.
     fn stage_adapter_reload(&mut self, ready: ReadyInstall) {
-        if self.adapter.reload_cancelled() {
-            self.adapter.reject_ready(ready.token, "reload_cancelled");
+        if self.adapter.reload_cancelled.is_some() {
+            self.adapter
+                .finish_rejected(ready.token, "reload_cancelled");
             return;
         }
         let config = ready.config;
         let default_layout = ready.default_layout;
         let layouts = ready.workspace_layouts.clone();
         if let Some(reason) = self.reload_precheck(config, default_layout, &layouts) {
-            self.adapter.reject_ready(ready.token, reason);
+            self.adapter.finish_rejected(ready.token, reason);
             return;
         }
         self.adapter.stage_ready(ready);
@@ -2372,7 +2251,7 @@ impl SessionState {
 
     fn activate_adapter_reload(&mut self, token: u64) {
         let Some(ready) = self.adapter.take_staged(token) else {
-            let reason = if self.adapter.reload_cancelled() {
+            let reason = if self.adapter.reload_cancelled.is_some() {
                 "reload_cancelled"
             } else {
                 "no_staged"
@@ -2391,8 +2270,8 @@ impl SessionState {
             self.adapter.reject_staged(token, reason);
             return;
         }
-        let old_config = self.wm.config();
-        let old_default = self.wm.default_layout();
+        let old_config = self.wm.config;
+        let old_default = self.wm.default_layout;
         let old_layouts = self.wm.workspace_layout_overrides();
         let changed =
             old_config != config || old_default != default_layout || old_layouts != layouts;
@@ -2404,8 +2283,7 @@ impl SessionState {
         }
         let committed = self.adapter.commit_staged(ready).is_ok();
         if committed {
-            self.session_exec
-                .apply_config_env(self.adapter.active_env());
+            self.session_exec.apply_config_env(&self.adapter.env);
         }
         if !committed && changed {
             // The validated binding table install is unreachable after the
@@ -2447,48 +2325,47 @@ impl SessionState {
 
     fn admit_adapter_install(&mut self, ready: ReadyInstall) {
         if !self.session_exec.can_apply_config_env(&ready.env) {
-            self.adapter.reject_ready(ready.token, "env_limit");
+            self.adapter.finish_rejected(ready.token, "env_limit");
             return;
         }
         let config = ready.config;
         let default_layout = ready.default_layout;
         let layouts = ready.workspace_layouts.clone();
         if self.adapter.reload_pending() && self.session_locked() {
-            self.adapter.reject_ready(ready.token, "locked");
+            self.adapter.finish_rejected(ready.token, "locked");
             return;
         }
-        if self.wm.config() != config
-            || self.wm.default_layout() != default_layout
+        if self.wm.config != config
+            || self.wm.default_layout != default_layout
             || self.wm.workspace_layout_overrides() != layouts
         {
-            if self.core.lock_active()
+            if self.core.lock_active
                 || self.lock_phase != SessionLockPhase::Unlocked
                 || self.core.override_scene_pending()
             {
-                self.adapter.reject_ready(ready.token, "locked");
+                self.adapter.finish_rejected(ready.token, "locked");
                 return;
             }
             if self.pending_target.is_some() {
-                self.adapter.reject_ready(ready.token, "deferred");
+                self.adapter.finish_rejected(ready.token, "deferred");
                 return;
             }
             if let Err(reason) = self.wm_try_config_candidate(config, default_layout, &layouts) {
                 // wm_try_apply created a pending target from a fresh WM clone
                 // (no commit/removal resources); the helper drops it so no
                 // config-only target survives without its bindings.
-                self.adapter.reject_ready(ready.token, reason);
+                self.adapter.finish_rejected(ready.token, reason);
                 return;
             }
         }
         self.adapter.commit_ready(ready);
-        self.session_exec
-            .apply_config_env(self.adapter.active_env());
+        self.session_exec.apply_config_env(&self.adapter.env);
     }
 
     /// Deliver finished reload outcomes to waiting private control clients.
     /// Missing/timed-out clients are ignored without disturbing the transaction.
     pub(super) fn deliver_reload_outcomes(&mut self) {
-        let outcomes = self.adapter.take_reload_outcomes();
+        let outcomes: Vec<ReloadOutcome> = self.adapter.reload_outcomes.drain(..).collect();
         for outcome in outcomes {
             let Some(conn) = self
                 .control_pending
@@ -2512,56 +2389,55 @@ impl SessionState {
     }
 
     pub(super) fn adapter_service(&mut self) {
-        let before_ok = self.adapter.installs_ok();
-        let before_rejected = self.adapter.installs_rejected();
-        let before_generation = self.adapter.bindings_generation();
+        let before_ok = self.adapter.installs_ok;
+        let before_rejected = self.adapter.installs_rejected;
+        let before_generation = self.adapter.bindings.generation;
         let before_disconnects = self.adapter.disconnect_count();
-        let was_connected = self.adapter.connection_active();
+        let was_connected = self.adapter.connection.is_some();
         self.adapter.service();
         if self.adapter.disconnect_count() > before_disconnects && was_connected {
-            self.session_exec.clear_locked_grants();
+            self.session_exec.locked_grants = 0;
             self.release_all_adapter_keys();
             self.fallback_all_pending_maps(PolicyFallback::Disconnected);
         }
         let now = Instant::now();
         self.adapter.expire_reload(now);
-        let requests = self.adapter.take_key_requests();
+        let requests: Vec<AdapterKeyRequest> = self.adapter.key_queue.drain(..).collect();
         for request in requests {
             self.handle_adapter_key_request(request, now);
         }
         self.process_adapter_keys(now);
-        if let Some(ready) = self.adapter.take_ready() {
+        if let Some(ready) = self.adapter.ready.take() {
             if ready.reload.is_some() {
                 self.stage_adapter_reload(ready);
             } else {
                 self.admit_adapter_install(ready);
             }
         }
-        if let Some(token) = self.adapter.take_activation_request() {
+        if let Some(token) = self.adapter.activation_request.take() {
             self.activate_adapter_reload(token);
         }
-        let ok_delta = self.adapter.installs_ok().saturating_sub(before_ok);
+        let ok_delta = self.adapter.installs_ok.saturating_sub(before_ok);
         if ok_delta > 0 {
-            self.session_exec
-                .apply_config_env(self.adapter.active_env());
+            self.session_exec.apply_config_env(&self.adapter.env);
             self.clear_binding_input_state();
             self.fallback_all_pending_maps(PolicyFallback::Reload);
         }
-        if self.adapter.take_rules_changed() > 0 {
+        if std::mem::take(&mut self.adapter.rules_changed) > 0 {
             self.request_window_policy_eval_all(false);
         }
-        if self.adapter.take_rules_props_changed() > 0 {
+        if std::mem::take(&mut self.adapter.rules_props_changed) > 0 {
             self.request_window_policy_eval_all(true);
         }
-        for token in self.adapter.take_malformed_policy_tokens() {
+        for token in std::mem::take(&mut self.adapter.malformed_policy_tokens) {
             self.fallback_pending_policy_token(token, PolicyFallback::Malformed);
         }
-        for reply in self.adapter.take_policy_replies() {
+        for reply in std::mem::take(&mut self.adapter.policy_replies) {
             self.apply_policy_reply(reply);
         }
         let rejected_delta = self
             .adapter
-            .installs_rejected()
+            .installs_rejected
             .saturating_sub(before_rejected);
         if ok_delta > 0 {
             self.record_journal(JournalEvent::BindingTable {
@@ -2570,17 +2446,17 @@ impl SessionState {
                 } else {
                     BindingTableOutcome::Replaced
                 },
-                generation: self.adapter.bindings_generation(),
-                records: self.adapter.bindings_records() as u64,
-                defaults_active: self.adapter.bindings_defaults_active(),
+                generation: self.adapter.bindings.generation,
+                records: self.adapter.bindings.records.len() as u64,
+                defaults_active: !self.adapter.bindings.installed,
             });
         }
         if rejected_delta > 0 {
             self.record_journal(JournalEvent::BindingTable {
                 outcome: BindingTableOutcome::Rejected,
-                generation: self.adapter.bindings_generation(),
-                records: self.adapter.bindings_records() as u64,
-                defaults_active: self.adapter.bindings_defaults_active(),
+                generation: self.adapter.bindings.generation,
+                records: self.adapter.bindings.records.len() as u64,
+                defaults_active: !self.adapter.bindings.installed,
             });
         }
         self.deliver_reload_outcomes();

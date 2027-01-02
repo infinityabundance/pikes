@@ -4,8 +4,8 @@
 #[macro_use]
 mod protocol;
 pub(super) use protocol::{
-    connection_capacity_allowed, resource_alive_for_client, retain_other_connections,
-    ConnectionData, ConnectionOwned,
+    bump, connection_capacity_allowed, resource_alive_for_client, retain_other_connections,
+    ConnectionData, ConnectionOwned, SurfaceAttach, SurfaceLookup, SurfaceObjectTable,
 };
 
 mod activation;
@@ -21,6 +21,7 @@ mod exec;
 mod ext_foreign_toplevel;
 mod focus_grab;
 mod foreign_toplevel;
+mod fractional_scale;
 mod global_shortcuts;
 #[cfg(feature = "lab-hooks")]
 mod hooks;
@@ -41,6 +42,7 @@ mod status;
 mod surface;
 mod surface_hints;
 mod trust;
+mod viewporter;
 mod virtual_pointer;
 mod wayland;
 mod window_identity;
@@ -286,10 +288,6 @@ impl ControlConnection {
 
     /// A pending reload is bounded by the authority transaction deadline; keep
     /// the waiting client connection alive until that outcome/timeout lands.
-    fn await_reload(&mut self, now: Instant) {
-        self.deadline = now + Duration::from_millis(adapter_ipc::RELOAD_DEADLINE_MS + 1000);
-    }
-
     fn await_watch(&mut self, now: Instant, known_generation: u64, timeout_ms: u64) {
         let deadline = now + Duration::from_millis(timeout_ms);
         self.watch = Some(ControlWatch {
@@ -472,6 +470,8 @@ fn layer_meta_of(layer: &Layer, stack: u32) -> LayerMeta {
         border: layer.border,
         src_x: layer.src_x,
         src_y: layer.src_y,
+        src_width: layer.src_width,
+        src_height: layer.src_height,
         clip: layer.clip,
         dim: layer.dim,
         opacity: layer.opacity,
@@ -777,8 +777,9 @@ impl ClientRegistry {
     }
 
     pub(crate) fn pid_for(&self, connection: ConnectionId) -> u32 {
-        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        inner
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
             .pids
             .iter()
             .find(|(id, _)| *id == connection)
@@ -800,8 +801,11 @@ impl ClientRegistry {
     }
 
     fn is_disconnect_pending(&self, connection: ConnectionId) -> bool {
-        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        inner.pending_disconnect.contains(&connection)
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pending_disconnect
+            .contains(&connection)
     }
 }
 
@@ -977,11 +981,6 @@ impl WorkerSceneShadow {
         self.pending.push_back(WorkerOp { seq, kind });
     }
 
-    fn push_capture(&mut self, capture_id: u64, offsets: Vec<u64>) {
-        self.capture_offsets.retain(|(id, _)| *id != capture_id);
-        self.capture_offsets.push((capture_id, offsets));
-    }
-
     fn remove_capture(&mut self, capture_id: u64) {
         self.capture_offsets.retain(|(id, _)| *id != capture_id);
     }
@@ -993,8 +992,7 @@ impl WorkerSceneShadow {
             if front.seq > seq {
                 break;
             }
-            let op = self.pending.pop_front().expect("front exists");
-            match op.kind {
+            match self.pending.pop_front().expect("front exists").kind {
                 WorkerOpKind::Hello(layers) | WorkerOpKind::Scene(layers) => {
                     self.scene.clear();
                     for (surface, offset) in layers {
@@ -1189,6 +1187,8 @@ pub struct SessionState {
     presentation: presentation::PresentationState,
     pub(crate) surface_hints: surface_hints::SurfaceHintsState,
     pub(crate) alpha_modifier: alpha_modifier::AlphaModifierState,
+    pub(crate) viewporter: viewporter::ViewporterState,
+    pub(crate) fractional_scale: fractional_scale::FractionalScaleState,
     pub(crate) xdg_dialog: xdg_dialog::XdgDialogState,
     pub(crate) toplevel_tags: xdg_toplevel_tag::ToplevelTagState,
     pub(crate) idle: idle::IdleAuthority,
@@ -1385,8 +1385,7 @@ impl SessionState {
     /// Monotonic event timestamp in milliseconds, sampled only on transitions
     /// (failure/status/control events), never on the frame hot path.
     fn monotonic_ms(&self) -> u64 {
-        let ms = self.started.elapsed().as_millis();
-        u64::try_from(ms).unwrap_or(u64::MAX)
+        u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX)
     }
 
     /// Live same-connection authority surface key for a protocol surface.
@@ -1436,12 +1435,12 @@ impl SessionState {
 
     /// Core or lock-phase session lock state (ordinary input routing).
     pub(super) fn session_locked(&self) -> bool {
-        self.core.lock_active() || self.lock_phase != SessionLockPhase::Unlocked
+        self.core.lock_active || self.lock_phase != SessionLockPhase::Unlocked
     }
 
     /// Lock-input, core or lock-phase session lock state (fail-closed gate).
     pub(super) fn input_or_session_locked(&self) -> bool {
-        self.input.lock_active() || self.session_locked()
+        self.input.lock_active || self.session_locked()
     }
 
     #[inline(never)]
@@ -1537,7 +1536,7 @@ impl SessionState {
             self.generations.push((key, 1));
             1
         };
-        Layer {
+        let mut layer = Layer {
             surface: key,
             snapshot,
             generation,
@@ -1551,10 +1550,14 @@ impl SessionState {
             border: BorderStyle::default(),
             src_x: 0,
             src_y: 0,
+            src_width: 0,
+            src_height: 0,
             clip: ClipRect::NONE,
             dim: 0,
             opacity: self.alpha_layer_opacity(key, MAX_WINDOW_OPACITY_MILLI),
-        }
+        };
+        self.apply_viewport_layer(&mut layer);
+        layer
     }
 
     /// Stable order of lock content keys by output slot. The output set is
@@ -1835,8 +1838,8 @@ impl SessionState {
                             deferred.push((epoch, FailureReason::SpawnFailed));
                         }
                     } else {
-                        let deadline = Instant::now() + Duration::from_millis(backoff_ms);
-                        self.worker.pending_spawn = Some((epoch.0, deadline));
+                        self.worker.pending_spawn =
+                            Some((epoch.0, Instant::now() + Duration::from_millis(backoff_ms)));
                     }
                 }
                 Effect::InvalidateOutput { epoch } => {
@@ -1846,8 +1849,8 @@ impl SessionState {
                         invalidate_output(
                             &self.output_file,
                             epoch.0,
-                            self.output_width(),
-                            self.output_height(),
+                            self.config.output_width,
+                            self.config.output_height,
                         )
                         .map_err(|e| format!("output invalidate: {e}"))
                     };
@@ -2095,7 +2098,12 @@ impl SessionState {
                 }
                 self.worker
                     .shadow
-                    .push_capture(*capture_id, offsets.clone());
+                    .capture_offsets
+                    .retain(|(id, _)| *id != *capture_id);
+                self.worker
+                    .shadow
+                    .capture_offsets
+                    .push((*capture_id, offsets.clone()));
             }
         }
     }
@@ -2201,8 +2209,7 @@ impl SessionState {
         }
         // Pin arena references and shadow order when the message enters the
         // queue; only transmission counters wait for the actual socket send.
-        let epoch = message.epoch();
-        self.apply_worker_state_effect(epoch, &effect);
+        self.apply_worker_state_effect(message.epoch(), &effect);
         self.worker_outbound.push_back(QueuedSend { message, fds });
         self.outbound_peak = self.outbound_peak.max(self.worker_outbound.len());
         true
@@ -2242,8 +2249,7 @@ impl SessionState {
                 Err(e) => {
                     self.clear_worker_outbound();
                     self.set_last_error(format!("send queued worker message: {e}"));
-                    let epoch = self.core.epoch;
-                    self.handle_worker_failure(epoch, FailureReason::Protocol, 0);
+                    self.handle_worker_failure(self.core.epoch, FailureReason::Protocol, 0);
                     return;
                 }
             }
@@ -2274,8 +2280,8 @@ impl SessionState {
             old_meta.as_ref(),
             &meta,
             &surface_damage,
-            self.output_width(),
-            self.output_height(),
+            self.config.output_width,
+            self.config.output_height,
         );
         let arena_slice = self.snapshots.get(&layer.snapshot).and_then(|e| e.arena());
         if self.worker.ipc.is_none() {
@@ -2298,7 +2304,7 @@ impl SessionState {
                 offset: offset as u64,
             };
             return self.send_worker_message(message, effect, "present", |this| {
-                this.note_sent_present(meta)
+                this.upsert_sent_layer(meta)
             });
         }
         if self
@@ -2337,7 +2343,7 @@ impl SessionState {
             WorkerStateEffect::None,
             "present",
             |this| {
-                this.note_sent_present(meta);
+                this.upsert_sent_layer(meta);
                 this.present_reads.push((seq, layer.snapshot, compact));
             },
         )
@@ -2361,7 +2367,8 @@ impl SessionState {
             arena: self.config.snapshot_transport == SnapshotTransport::Arena,
         };
         self.send_worker_message(message, effect, "remove", |this| {
-            this.note_sent_remove(surface)
+            this.worker_sent_layers
+                .retain(|meta| meta.surface != surface)
         })
     }
 
@@ -2577,7 +2584,11 @@ impl SessionState {
                 format!("injected output create failure for epoch {epoch}"),
             );
         }
-        let file = match create_output_file(&new_path, self.output_width(), self.output_height()) {
+        let file = match create_output_file(
+            &new_path,
+            self.config.output_width,
+            self.config.output_height,
+        ) {
             Ok(file) => file,
             Err(e) => {
                 return self.output_establish_failed(
@@ -2597,7 +2608,12 @@ impl SessionState {
                 format!("injected output invalidate failure for epoch {epoch}"),
             );
         }
-        if let Err(e) = invalidate_output(&file, epoch, self.output_width(), self.output_height()) {
+        if let Err(e) = invalidate_output(
+            &file,
+            epoch,
+            self.config.output_width,
+            self.config.output_height,
+        ) {
             drop(file);
             return self.output_establish_failed(
                 epoch,
@@ -2606,18 +2622,20 @@ impl SessionState {
                 format!("invalidate epoch output: {e}"),
             );
         }
-        let writer = match FrameWriterState::new(&file, self.output_width(), self.output_height()) {
-            Ok(writer) => writer,
-            Err(e) => {
-                drop(file);
-                return self.output_establish_failed(
-                    epoch,
-                    OutputFailureStage::InvalidateIo,
-                    Some(&new_path),
-                    format!("output writer state: {e}"),
-                );
-            }
-        };
+        let writer =
+            match FrameWriterState::new(&file, self.config.output_width, self.config.output_height)
+            {
+                Ok(writer) => writer,
+                Err(e) => {
+                    drop(file);
+                    return self.output_establish_failed(
+                        epoch,
+                        OutputFailureStage::InvalidateIo,
+                        Some(&new_path),
+                        format!("output writer state: {e}"),
+                    );
+                }
+            };
         #[cfg(feature = "lab-hooks")]
         if self.take_output_fault(OutputFaultStage::Publish) {
             drop(file);
@@ -2686,7 +2704,7 @@ impl SessionState {
             self.note_quarantine_spawn_refused(epoch);
             return Ok(());
         }
-        let current_presenter = self.presenter.current();
+        let current_presenter = self.presenter.current;
         #[cfg(feature = "lab-hooks")]
         let mut forced_exit_start = false;
         #[cfg(feature = "lab-hooks")]
@@ -2797,7 +2815,10 @@ impl SessionState {
             .arg("--background")
             .arg(xrgb_bytes_to_hex(self.config.background))
             .arg("--output-size")
-            .arg(format!("{}x{}", self.output_width(), self.output_height()))
+            .arg(format!(
+                "{}x{}",
+                self.config.output_width, self.config.output_height
+            ))
             .env("PIKES_SESSION_ID", &self.authority_session_id);
         if let Some(raw) = child_arena_raw {
             cmd.arg("--arena-fd").arg(raw.to_string());
@@ -2826,7 +2847,7 @@ impl SessionState {
         let child = match cmd.spawn() {
             Ok(child) => child,
             Err(e) => {
-                self.clear_worker_input_token();
+                self.input_epoch_token = None;
                 return Err(format!("spawn worker: {e}"));
             }
         };
@@ -2847,7 +2868,7 @@ impl SessionState {
         self.worker.outstanding_since = None;
         self.worker.last_progress = now;
         self.workers_spawned = self.workers_spawned.saturating_add(1);
-        if self.presenter.fallback_used() && self.presenter.current() == PresenterMode::Software {
+        if self.presenter.fallback_used && self.presenter.current == PresenterMode::Software {
             self.fallback_spawns = self.fallback_spawns.saturating_add(1);
         }
         #[cfg(feature = "lab-hooks")]
@@ -3112,8 +3133,9 @@ impl SessionState {
             return;
         }
         let now = Instant::now();
-        let base = self.worker.outstanding_since.unwrap_or(now);
-        self.last_detect_us = now.saturating_duration_since(base).as_micros() as u64;
+        self.last_detect_us = now
+            .saturating_duration_since(self.worker.outstanding_since.unwrap_or(now))
+            .as_micros() as u64;
         self.record_journal_at(
             epoch.0,
             JournalEvent::WorkerFailed {
@@ -3433,12 +3455,15 @@ impl SessionState {
             retain_other_connections(&mut self.virtual_pointer.pointers, connection);
             retain_other_connections(&mut self.presentation.records, connection);
             self.surface_hints.forget_connection(connection);
-            retain_other_connections(&mut self.alpha_modifier.records, connection);
+            self.alpha_modifier.records.forget_connection(connection);
+            self.viewporter.records.forget_connection(connection);
+            self.fractional_scale.records.forget_connection(connection);
             retain_other_connections(&mut self.xdg_dialog.records, connection);
             retain_other_connections(&mut self.toplevel_tags.records, connection);
             self.forget_global_shortcuts_connection(connection);
             self.forget_idle_connection(connection);
-            self.forget_screencopy_connection(connection);
+            retain_other_connections(&mut self.screencopy.frames, connection);
+            self.screencopy_cancel_pending(|pending| pending.connection == connection);
             self.forget_client_input(connection);
             let keys: Vec<SurfaceKey> = self
                 .surfaces
@@ -3458,12 +3483,14 @@ impl SessionState {
             self.presentation_surface_gone(key.connection, &surface_id);
         }
         self.cancel_pending_map_for_key(key);
-        self.on_surface_forgotten(key);
+        self.hierarchy.forget_pending(key);
         self.forget_focus_grab_surface(key);
         self.forget_shortcuts_inhibit_surface(key);
         self.forget_pointer_constraints_surface(key);
         self.surface_hints.forget_surface(key);
-        self.alpha_modifier.forget_surface(key);
+        self.alpha_modifier.records.forget_surface(key);
+        self.viewporter.records.forget_surface(key);
+        self.fractional_scale.records.forget_surface(key);
         self.forget_idle_surface(key);
         let child_keys = self.retire_child_keys(key, !self.is_layer_key(key));
         self.remove_surface_key_inner(key);
@@ -3582,7 +3609,7 @@ impl SessionState {
     }
 
     fn remove_unmanaged_surface_scene(&mut self, key: SurfaceKey) {
-        if self.core.lock_active() && self.lock_phase != SessionLockPhase::Unlocked {
+        if self.core.lock_active && self.lock_phase != SessionLockPhase::Unlocked {
             self.input_remove_toplevel(key);
             if self.core.scene.contains_key(&key) {
                 if let Ok(effects) = self.core.reduce(Event::RemoveSurface { surface: key }) {
@@ -3635,21 +3662,13 @@ impl SessionState {
             )
     }
 
-    pub(super) fn lock_outputs_contains(&self, slot: u32) -> bool {
-        self.lock_outputs.contains_key(&slot)
-    }
-
-    pub(super) fn lock_surface_limit_reached(&self) -> bool {
-        self.lock_surface_records.len() >= MAX_LOCK_SURFACES
-    }
-
     fn ensure_secure_blank_layer(&mut self) -> Option<Layer> {
         if let Some(layer) = self.secure_blank_layer {
             return Some(layer);
         }
         match self.create_internal_solid_snapshot(
-            self.output_width(),
-            self.output_height(),
+            self.config.output_width,
+            self.config.output_height,
             SECURE_BLANK_COLOR,
         ) {
             Ok((snapshot, width, height)) => {
@@ -3661,12 +3680,14 @@ impl SessionState {
                     height,
                     x: 0,
                     y: 0,
-                    tile_width: self.output_width(),
-                    tile_height: self.output_height(),
+                    tile_width: self.config.output_width,
+                    tile_height: self.config.output_height,
                     format: PixelFormat::Xrgb8888,
                     border: BorderStyle::default(),
                     src_x: 0,
                     src_y: 0,
+                    src_width: 0,
+                    src_height: 0,
                     clip: ClipRect::NONE,
                     dim: 0,
                     opacity: MAX_WINDOW_OPACITY_MILLI,
@@ -3716,7 +3737,7 @@ impl SessionState {
             }
             surfaces.push(LockInputSurface {
                 surface: record.surface_key,
-                rect: InputRect::new(0, 0, self.output_width(), self.output_height()),
+                rect: InputRect::new(0, 0, self.config.output_width, self.config.output_height),
                 output: record.output,
                 order: record.surface_key.surface,
             });
@@ -3728,17 +3749,17 @@ impl SessionState {
     fn set_lock_input_active(&mut self, active: bool) {
         if active {
             if self.config.wm_enabled {
-                self.wm.clear_consumed();
+                self.wm.consumed_keys.clear();
             }
             self.selection_cancel_for_lock();
         }
         self.input.clear_serial_grants();
         let delta = self.input.set_lock_active(active);
         self.apply_input_delta(delta);
-        self.adapter.clear_repeat();
+        self.adapter.repeat.clear();
         if active {
             self.clear_active_focus_grab();
-            self.clear_global_shortcut_releases();
+            self.global_shortcuts.releases.clear();
         }
     }
 
@@ -3755,7 +3776,7 @@ impl SessionState {
             return false;
         }
         if self.core.restore_in_progress()
-            || self.core.pending_restore_commits() > 0
+            || self.core.restore_commits.len() > 0
             || self.core.scene_pending()
             || self.core.override_scene_pending()
         {
@@ -3764,11 +3785,11 @@ impl SessionState {
         match self.core.phase {
             WorkerPhase::Running => {
                 self.core.in_flight_len() > 0
-                    || self.core.pending_removes() > 0
+                    || self.core.pending_removes.len() > 0
                     || !self.worker_outbound.is_empty()
             }
             WorkerPhase::Recovering => {
-                self.core.pending_removes() > 0 || !self.worker_outbound.is_empty()
+                self.core.pending_removes.len() > 0 || !self.worker_outbound.is_empty()
             }
             WorkerPhase::Starting | WorkerPhase::Degraded => false,
         }
@@ -3890,7 +3911,7 @@ impl SessionState {
             return Err("lock surface is not registered".to_string());
         };
         let (handshake, serial) =
-            LockSurfaceHandshake::new(self.output_width(), self.output_height());
+            LockSurfaceHandshake::new(self.config.output_width, self.config.output_height);
         let surface_id = surface.id();
         self.lock_surface_records.insert(
             surface_id.clone(),
@@ -3911,7 +3932,7 @@ impl SessionState {
             },
         );
         self.sync_lock_input();
-        lock_surface.configure(serial, self.output_width(), self.output_height());
+        lock_surface.configure(serial, self.config.output_width, self.config.output_height);
         self.bump_state_generation();
         self.bump_layout_generation();
         self.record_lock_journal(
@@ -3960,7 +3981,7 @@ impl SessionState {
         );
     }
 
-    fn lock_buffer_size(buffer: &wl_buffer::WlBuffer) -> Option<(u32, u32)> {
+    fn shm_buffer_size(buffer: &wl_buffer::WlBuffer) -> Option<(u32, u32)> {
         with_buffer_contents(buffer, |_, _, data| {
             if data.width <= 0 || data.height <= 0 {
                 return None;
@@ -4001,7 +4022,7 @@ impl SessionState {
         }
         let new_buffer = matches!(buffer, Some(BufferAssignment::NewBuffer(_)));
         let buffer_size = match &buffer {
-            Some(BufferAssignment::NewBuffer(buffer)) => Self::lock_buffer_size(buffer),
+            Some(BufferAssignment::NewBuffer(buffer)) => Self::shm_buffer_size(buffer),
             _ => None,
         };
         let validation = if new_buffer && buffer_size.is_none() {
@@ -4080,7 +4101,7 @@ impl SessionState {
             width,
             height,
             format,
-            (0, 0, self.output_width(), self.output_height()),
+            (0, 0, self.config.output_width, self.config.output_height),
         );
         let visible = self.lock_visible_layers(Some(layer));
         let callback_pending = !callbacks.is_empty() || !pending.is_empty();
@@ -4258,7 +4279,7 @@ impl SessionState {
     }
 
     fn refresh_lock_scene_after_surface_removal(&mut self) {
-        if self.core.lock_active() && self.lock_phase != SessionLockPhase::Unlocked {
+        if self.core.lock_active && self.lock_phase != SessionLockPhase::Unlocked {
             let visible = self.lock_visible_layers(None);
             match self.core.reduce(Event::LockScene {
                 commit: None,
@@ -4338,8 +4359,10 @@ impl SessionState {
             return;
         }
         let disconnect = self.clients.is_disconnect_pending(connection);
-        let retain = disconnect || self.lock_phase == SessionLockPhase::Locked;
-        self.handle_lock_owner_lost(connection, retain);
+        self.handle_lock_owner_lost(
+            connection,
+            disconnect || self.lock_phase == SessionLockPhase::Locked,
+        );
     }
 
     /// Valid `unlock_and_destroy`: only the owning lock object's connection
@@ -4457,10 +4480,6 @@ impl SessionState {
         }
     }
 
-    fn ensure_initial_configure(&mut self, surface: &wl_surface::WlSurface) {
-        let _ = self.ensure_initial_configure_surface(surface);
-    }
-
     fn layer_protocol_error(err: LayerError) -> zwlr_layer_surface_v1::Error {
         match err {
             LayerError::InvalidSize => zwlr_layer_surface_v1::Error::InvalidSize,
@@ -4491,7 +4510,7 @@ impl SessionState {
         } else {
             Vec::new()
         };
-        if self.core.lock_active() && self.lock_phase != SessionLockPhase::Unlocked {
+        if self.core.lock_active && self.lock_phase != SessionLockPhase::Unlocked {
             self.sync_layer_state_change(key, state, mapped);
             self.bump_state_generation();
             if removal {
@@ -4541,7 +4560,7 @@ impl SessionState {
         callbacks: Vec<wl_callback::WlCallback>,
         pending: &mut Vec<presentation::FeedbackRecord>,
     ) {
-        if self.core.lock_active() && self.lock_phase != SessionLockPhase::Unlocked {
+        if self.core.lock_active && self.lock_phase != SessionLockPhase::Unlocked {
             match self.core.reduce(Event::RetainCommit { layer }) {
                 Ok(effects) => {
                     self.sync_layer_state_change(key, state, true);
@@ -4617,7 +4636,7 @@ impl SessionState {
         } else {
             vec![key]
         };
-        if self.core.lock_active() && self.lock_phase != SessionLockPhase::Unlocked {
+        if self.core.lock_active && self.lock_phase != SessionLockPhase::Unlocked {
             if self.layer_stack.remove(key).is_some() {
                 self.bump_layout_generation();
                 self.bump_state_generation();
@@ -4697,16 +4716,19 @@ impl SessionState {
             self.complete_callbacks_now(callbacks);
             return;
         };
-        let geometry =
-            match compute_geometry(&pending_state, self.output_width(), self.output_height()) {
-                Ok(geometry) => geometry,
-                Err(err) => {
-                    layer_surface.post_error(Self::layer_protocol_error(err), err.to_string());
-                    Self::release_buffer_assignment(buffer);
-                    self.complete_callbacks_now(callbacks);
-                    return;
-                }
-            };
+        let geometry = match compute_geometry(
+            &pending_state,
+            self.config.output_width,
+            self.config.output_height,
+        ) {
+            Ok(geometry) => geometry,
+            Err(err) => {
+                layer_surface.post_error(Self::layer_protocol_error(err), err.to_string());
+                Self::release_buffer_assignment(buffer);
+                self.complete_callbacks_now(callbacks);
+                return;
+            }
+        };
         // Normative initial-mapping/configure handshake: the initial commit
         // must be bufferless; a buffer may only be committed after the latest
         // configure has been acknowledged.
@@ -4788,11 +4810,14 @@ impl SessionState {
             return;
         }
         let state_changed = !old_initial || pending_state != applied_state;
-        let geometry_changed =
-            match compute_geometry(&applied_state, self.output_width(), self.output_height()) {
-                Ok(old) => old != geometry,
-                Err(_) => true,
-            };
+        let geometry_changed = match compute_geometry(
+            &applied_state,
+            self.config.output_width,
+            self.config.output_height,
+        ) {
+            Ok(old) => old != geometry,
+            Err(_) => true,
+        };
         let new_serial = if state_changed || !old_initial {
             let mut serial = old_serial.wrapping_add(1);
             if serial == 0 {
@@ -4871,6 +4896,18 @@ impl SessionState {
         let alpha_changed = self.alpha_modifier.apply_commit(key);
         self.committed_surfaces.insert(key);
         let (buffer, callbacks, damage) = damage::take_surface_commit_state(surface);
+        let viewport_buffer = match &buffer {
+            Some(BufferAssignment::NewBuffer(buffer)) => Self::shm_buffer_size(buffer),
+            Some(BufferAssignment::Removed) => None,
+            None => self
+                .core
+                .scene
+                .get(&key)
+                .map(|layer| (layer.width, layer.height)),
+        };
+        let viewport_changed =
+            self.viewporter
+                .apply_commit(key, viewport_buffer, &self.display_handle);
         let is_layer = self.layer_records.contains_key(&surface.id());
         let is_lock_surface = self.lock_surface_records.contains_key(&surface.id());
         if (is_layer || is_lock_surface) && !self.staged_commits.is_empty() {
@@ -4958,7 +4995,7 @@ impl SessionState {
                 return;
             }
         }
-        self.ensure_initial_configure(surface);
+        let _ = self.ensure_initial_configure_surface(surface);
         let connection = key.connection;
         // Only mapped xdg_toplevel surfaces enter the committed scene. Other
         // client-visible roles (cursor surfaces, subsurfaces, roleless
@@ -4984,7 +5021,7 @@ impl SessionState {
         }
         let Some(assignment) = buffer else {
             self.refresh_toplevel_input_region(key);
-            if alpha_changed {
+            if alpha_changed || viewport_changed {
                 self.alpha_state_present(key);
             }
             self.complete_callbacks_now(callbacks);
@@ -5004,17 +5041,17 @@ impl SessionState {
                 buffer.release();
                 match snapshot_result {
                     Ok((snapshot_id, width, height, format)) => {
+                        let (surface_w, surface_h) = self.surface_size(key, (width, height));
                         let layer = self.layer_for_snapshot(
                             key,
                             snapshot_id,
                             width,
                             height,
                             format,
-                            (0, 0, width, height),
+                            (0, 0, surface_w, surface_h),
                         );
                         let (layer_w, layer_h) = (layer.width, layer.height);
-                        if self.core.lock_active() && self.lock_phase != SessionLockPhase::Unlocked
-                        {
+                        if self.core.lock_active && self.lock_phase != SessionLockPhase::Unlocked {
                             // Ordinary client commits while locked retain state
                             // without presentation; callbacks complete now so
                             // invisible clients cannot drive repaint loops.
@@ -5100,8 +5137,7 @@ impl SessionState {
                         }
                         let was_new_window =
                             !self.window_ids.iter().any(|(entry, _)| *entry == key);
-                        let effects_result = self.core.reduce(Event::Commit { layer });
-                        match effects_result {
+                        match self.core.reduce(Event::Commit { layer }) {
                             Ok(effects) => {
                                 self.mark_hierarchy_node_mapped(key, layer_w, layer_h);
                                 if was_new_window {
@@ -5244,7 +5280,7 @@ impl SessionState {
         if self.adapter.has_pending_lines() {
             consider(now);
         }
-        if let Some(deadline) = self.binding_repeat_next_deadline() {
+        if let Some(deadline) = self.adapter.repeat_deadline() {
             consider(deadline);
         }
         if let Some(deadline) = self.adapter_key_next_deadline() {
@@ -5507,7 +5543,8 @@ impl SessionState {
                         }
                         control::ControlDispatch::ReloadPending(token) => {
                             conn.reload = Some(token);
-                            conn.await_reload(now);
+                            conn.deadline =
+                                now + Duration::from_millis(adapter_ipc::RELOAD_DEADLINE_MS + 1000);
                         }
                         control::ControlDispatch::WatchPending {
                             known_generation,
@@ -5802,6 +5839,8 @@ pub fn run_session(mut config: SessionConfig) -> Result<(), String> {
     presentation::create_global(&dh);
     surface_hints::create_globals(&dh);
     alpha_modifier::create_global(&dh);
+    viewporter::create_global(&dh);
+    fractional_scale::create_global(&dh);
     xdg_dialog::create_global(&dh);
     xdg_toplevel_tag::create_globals(&dh);
     idle::create_global(&dh);
@@ -5877,6 +5916,8 @@ pub fn run_session(mut config: SessionConfig) -> Result<(), String> {
         presentation: presentation::PresentationState::default(),
         surface_hints: surface_hints::SurfaceHintsState::default(),
         alpha_modifier: alpha_modifier::AlphaModifierState::default(),
+        viewporter: viewporter::ViewporterState::default(),
+        fractional_scale: fractional_scale::FractionalScaleState::default(),
         xdg_dialog: xdg_dialog::XdgDialogState::default(),
         toplevel_tags: xdg_toplevel_tag::ToplevelTagState::default(),
         idle: idle::IdleAuthority::default(),
@@ -6173,7 +6214,7 @@ pub fn run_session(mut config: SessionConfig) -> Result<(), String> {
                     PollTarget::Control => {
                         state.handle_control(Instant::now());
                     }
-                    PollTarget::AdapterAccept => state.adapter_accept(),
+                    PollTarget::AdapterAccept => state.adapter.accept(),
                     PollTarget::AdapterConn => {}
                     PollTarget::InputSourceAccept => {
                         state.handle_input_source_accept(Instant::now());
@@ -6428,6 +6469,8 @@ mod tests {
         presentation::create_global(&dh);
         surface_hints::create_globals(&dh);
         alpha_modifier::create_global(&dh);
+        viewporter::create_global(&dh);
+        fractional_scale::create_global(&dh);
         xdg_dialog::create_global(&dh);
         xdg_toplevel_tag::create_globals(&dh);
         let output_manager_state = OutputManagerState::new_with_xdg_output::<SessionState>(&dh);
@@ -6488,6 +6531,8 @@ mod tests {
             presentation: presentation::PresentationState::default(),
             surface_hints: surface_hints::SurfaceHintsState::default(),
             alpha_modifier: alpha_modifier::AlphaModifierState::default(),
+            viewporter: viewporter::ViewporterState::default(),
+            fractional_scale: fractional_scale::FractionalScaleState::default(),
             xdg_dialog: xdg_dialog::XdgDialogState::default(),
             toplevel_tags: xdg_toplevel_tag::ToplevelTagState::default(),
             idle: idle::IdleAuthority::default(),
@@ -6670,6 +6715,8 @@ mod tests {
             border: BorderStyle::default(),
             src_x: 0,
             src_y: 0,
+            src_width: 0,
+            src_height: 0,
             clip: ClipRect::NONE,
             dim: 0,
             opacity: MAX_WINDOW_OPACITY_MILLI,

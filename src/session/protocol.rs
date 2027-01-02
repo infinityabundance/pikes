@@ -1,7 +1,8 @@
 use crate::RetainCompact;
+use smithay::reexports::wayland_server::backend::ObjectId;
 use smithay::reexports::wayland_server::{Client, Resource};
 
-use crate::core::ConnectionId;
+use crate::core::{ConnectionId, SurfaceKey};
 
 macro_rules! write_field {
     ($out:expr, $name:literal, $value:expr) => {
@@ -270,6 +271,11 @@ macro_rules! connection_owned {
     };
 }
 
+/// Saturating increment of a bounded authority counter.
+pub(crate) fn bump(counter: &mut u64, by: u64) {
+    *counter = counter.saturating_add(by);
+}
+
 /// True when `records` is below both the session-wide and per-connection
 /// protocol object bounds.
 pub(crate) fn connection_capacity_allowed<'a, T: ConnectionOwned + 'a>(
@@ -295,4 +301,158 @@ pub(crate) fn retain_other_connections<T: ConnectionOwned>(
     connection: ConnectionId,
 ) {
     records.retain_compact(|record| record.connection() != connection);
+}
+
+/// Outcome of attaching a per-surface protocol object.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SurfaceAttach {
+    Attached,
+    Duplicate,
+    Inert,
+}
+
+/// Outcome of locating a per-surface protocol object by id.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SurfaceLookup {
+    Live(usize),
+    DeadSurface,
+    Missing,
+}
+
+/// One live per-surface protocol object with double-buffered state `T`.
+pub(crate) struct SurfaceObject<T: Copy + PartialEq> {
+    pub(crate) connection: ConnectionId,
+    pub(crate) surface: SurfaceKey,
+    pub(crate) object: Option<ObjectId>,
+    pub(crate) surface_live: bool,
+    pub(crate) pending: T,
+    pub(crate) committed: T,
+}
+
+impl<T: Copy + PartialEq> ConnectionOwned for SurfaceObject<T> {
+    fn connection(&self) -> ConnectionId {
+        self.connection
+    }
+}
+
+/// Session-wide and per-connection bound for one per-surface protocol table.
+pub(crate) const MAX_SURFACE_OBJECT_RECORDS: usize = 32;
+pub(crate) const MAX_SURFACE_OBJECT_RECORDS_PER_CONNECTION: usize = 8;
+
+/// Bounded table of at most one live object per live surface (plus
+/// destroyed-surface tombstones until the owning object is destroyed).
+pub(crate) struct SurfaceObjectTable<T: Copy + PartialEq> {
+    pub(crate) entries: Vec<SurfaceObject<T>>,
+    default: T,
+}
+
+impl<T: Copy + PartialEq + Default> Default for SurfaceObjectTable<T> {
+    fn default() -> Self {
+        Self::new(T::default())
+    }
+}
+
+impl<T: Copy + PartialEq> SurfaceObjectTable<T> {
+    pub(crate) fn new(default: T) -> Self {
+        Self {
+            entries: Vec::new(),
+            default,
+        }
+    }
+
+    pub(crate) fn live_index(&self, surface: SurfaceKey) -> Option<usize> {
+        self.entries
+            .iter()
+            .position(|entry| entry.surface_live && entry.surface == surface)
+    }
+
+    pub(crate) fn attach(
+        &mut self,
+        connection: ConnectionId,
+        surface: SurfaceKey,
+        object: ObjectId,
+    ) -> SurfaceAttach {
+        let live = self.live_index(surface);
+        if live.is_some_and(|index| self.entries[index].object.is_some()) {
+            return SurfaceAttach::Duplicate;
+        }
+        if !connection_capacity_allowed(
+            self.entries.iter(),
+            connection,
+            MAX_SURFACE_OBJECT_RECORDS,
+            MAX_SURFACE_OBJECT_RECORDS_PER_CONNECTION,
+        ) {
+            return SurfaceAttach::Inert;
+        }
+        match live {
+            Some(index) => self.entries[index].object = Some(object),
+            None => self.entries.push(SurfaceObject {
+                connection,
+                surface,
+                object: Some(object),
+                surface_live: true,
+                pending: self.default,
+                committed: self.default,
+            }),
+        }
+        SurfaceAttach::Attached
+    }
+
+    pub(crate) fn locate(&mut self, connection: ConnectionId, object: &ObjectId) -> SurfaceLookup {
+        let Some(index) = self.entries.iter().position(|entry| {
+            entry.connection == connection && entry.object.as_ref() == Some(object)
+        }) else {
+            return SurfaceLookup::Missing;
+        };
+        if !self.entries[index].surface_live {
+            return SurfaceLookup::DeadSurface;
+        }
+        SurfaceLookup::Live(index)
+    }
+
+    /// Remove the object association from index, restoring the default pending
+    /// value (applied on the next commit), and drop an empty default record.
+    pub(crate) fn detach(&mut self, index: usize) {
+        let default = self.default;
+        let entry = &mut self.entries[index];
+        entry.object = None;
+        entry.pending = default;
+        self.trim(index);
+    }
+
+    /// Drop an object-less record whose committed state is the default.
+    pub(crate) fn trim(&mut self, index: usize) {
+        let entry = &self.entries[index];
+        if entry.object.is_none() && entry.committed == self.default {
+            self.entries.remove(index);
+        }
+    }
+
+    pub(crate) fn committed(&self, surface: SurfaceKey) -> T {
+        self.live_index(surface)
+            .map_or(self.default, |index| self.entries[index].committed)
+    }
+
+    pub(crate) fn forget_surface(&mut self, surface: SurfaceKey) {
+        let default = self.default;
+        for entry in &mut self.entries {
+            if entry.surface_live && entry.surface == surface {
+                entry.surface_live = false;
+                entry.pending = default;
+                entry.committed = default;
+            }
+        }
+        self.entries
+            .retain_compact(|entry| entry.surface_live || entry.object.is_some());
+    }
+
+    pub(crate) fn forget_object(&mut self, connection: ConnectionId, object: &ObjectId) {
+        self.entries.retain_compact(|entry| {
+            !(entry.connection == connection && entry.object.as_ref() == Some(object))
+        });
+    }
+
+    pub(crate) fn forget_connection(&mut self, connection: ConnectionId) {
+        retain_other_connections(&mut self.entries, connection);
+    }
 }

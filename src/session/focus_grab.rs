@@ -65,7 +65,7 @@ const MAX_HYPRLAND_FOCUS_GRAB_SURFACES: usize = MAX_LAYERS;
 #[derive(Default)]
 pub(crate) struct FocusGrabState {
     managers: Vec<FocusGrabManagerRecord>,
-    grabs: Vec<FocusGrabRecord>,
+    pub(super) grabs: Vec<FocusGrabRecord>,
     active: Option<ObjectId>,
 }
 
@@ -74,7 +74,7 @@ struct FocusGrabManagerRecord {
     connection: ConnectionId,
 }
 
-struct FocusGrabRecord {
+pub(super) struct FocusGrabRecord {
     id: ObjectId,
     resource: HyprlandFocusGrabV1,
     connection: ConnectionId,
@@ -86,10 +86,6 @@ struct FocusGrabRecord {
 connection_owned!(FocusGrabManagerRecord, FocusGrabRecord);
 
 impl FocusGrabState {
-    pub(super) fn grab_count(&self) -> usize {
-        self.grabs.len()
-    }
-
     pub(super) fn is_active(&self) -> bool {
         self.active.is_some()
     }
@@ -226,7 +222,7 @@ impl SessionState {
         let new_empty = new_committed.is_empty();
         let is_active = self.focus_grab.active.as_ref() == Some(grab_id);
         if old_empty && !new_empty {
-            if self.input.lock_active() || self.lock_phase != SessionLockPhase::Unlocked {
+            if self.input.lock_active || self.lock_phase != SessionLockPhase::Unlocked {
                 if old_committed != new_committed {
                     self.bump_state_generation();
                 }

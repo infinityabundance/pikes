@@ -159,7 +159,7 @@ impl SessionState {
         if (dx == 0 && dy == 0) || self.relative_pointer.records.is_empty() {
             return;
         }
-        let Some(focus) = self.input.pointer_focus() else {
+        let Some(focus) = self.input.pointer_focus else {
             return;
         };
         if target.is_some_and(|target| target != focus.connection) {

@@ -821,7 +821,7 @@ fn alpha_modifier_surface_destroy_raises_no_surface_and_teardown_cleanup() {
     drop(dead);
     wait_active_connections_below(&sess, baseline + 1, "dead client cleanup");
 
-    // destroy after surface death also errors without panicking the authority.
+    // destroy after surface death is the protocol's silent cleanup path.
     let mut dead2 = AClient::connect(&sess.socket_path).expect("connect dead2 client");
     let manager2 = dead2.bind_alpha_manager().expect("bind manager2");
     let surface2 = dead2.create_surface();
@@ -837,7 +837,13 @@ fn alpha_modifier_surface_destroy_raises_no_surface_and_teardown_cleanup() {
         .expect("pump surface2 destroy");
     object2.destroy();
     dead2.flush().expect("flush object2 destroy");
-    let _ = assert_error(&mut dead2, SURFACE_OBJECT, "destroy after surface death");
+    dead2
+        .pump(Duration::from_millis(40))
+        .expect("pump object2 destroy");
+    assert!(
+        dead2.protocol_error_full().is_none(),
+        "destroy after surface death is silent cleanup"
+    );
     drop(dead2);
 
     // Disconnect cleanup drops records silently and leaves others healthy.

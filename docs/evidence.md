@@ -21499,3 +21499,48 @@ no host devices, no Python). Artifacts are fresh under `lab/artifacts/`.
   truncation matches the authority bound; no new dispatcher semantics; no
   live/differential parity claim; `requirements-v3.tsv`, `lab/budgets.env`
   and ceilings untouched.
+
+## D299 — Bounded `wp_viewporter` and `wp_fractional_scale_manager_v1` (v1)
+
+- **Commands run (orchestrator, bounded lab).** `./lab/run fmt`
+  (`fmt-1798866647`, exit 0); focused `cargo test --locked --offline --features
+  lab-hooks` per target (`shell-1798866559`, exit 0): `--test viewporter` 18
+  passed / 0 failed, `--test alpha_modifier` 12/0, `--lib session` 58/0; full
+  `./lab/run test` (`test-1798866654`, exit 0, 1,237 passed / 0 failed / 61
+  ignored); budget (`budget-1798866801`, `budget_verdict=PASS`); consumer audit
+  (`shell-1798866903`, `verdict=PASS`, `rows=107 citations=188
+  content_matches=107 citation_matches=188 evidence_symbols=49
+  uncovered_dynamic=0 uncovered_companion=0`). Diagnostic experiment without
+  `panic = "abort"`: `budget-1798866910` (`budget_verdict=FAIL`,
+  `budget_binary_stripped_bytes=no value=4730896 limit=4700000`); the release
+  profile was restored and re-verified by `budget-1798866801`. No live
+  desktop/oracle/comparison run in this increment.
+- **Budget evidence (`budget-1798866801`).** Authority SLOC 52,397/52,400 (3
+  headroom after ~520 lines of genuine consolidation plus the protocol and
+  metadata code); renderer SLOC 2,399/2,400; adapter Rust SLOC 13,449/13,450
+  unchanged; Lua shim 2,236/2,250; deployment SLOC 72,758/72,800; authority
+  stripped 4,194,648/4,700,000 B; deployment stripped 5,921,848/6,650,000 B;
+  authority ready RSS 5,536/6,656 KiB; idle CPU 0 ns / 0 context switches.
+- **Behaviour-preservation evidence.** Consolidation is accessor/visibility
+  inlining and bounded-table sharing; every moved method body was verified
+  identical (e.g. `IdleState::is_inhibited` → `inhibited`, `PresenterFallback`
+  getters → fields, `BindingTable` getters → fields, `SessionCore` counters →
+  `uncompleted.len()`/`pending_removes.len()`/`restore_commits.len()`), with
+  the existing unit/integration suites passing unchanged. Legacy layers carry
+  `src_width == src_height == 0` and take the exact previous 1:1 crop and
+  opaque-rect paths; `meta_content_eq`/`placement_eq` add the two span fields
+  so placement/style changes still reuse pixels only when the span matches.
+  IPC version 14 layout changes are symmetric (encode/decode both use
+  `encode_layer_body`/`decode_layer_body`; record constants 112/128 and
+  payload constants 92/104 matched to field sizes).
+- **Protocol semantics evidence.** Viewport commit errors post once and
+  revert pending to committed; `no_surface` persists across later non-destroy
+  requests until object destruction (tombstone retained; `destroy` silent);
+  alpha-modifier destroy on a dead surface is silent cleanup while
+  `set_multiplier` raises `no_surface`; duplicate live objects post the
+  manager error and leave the existing object attached; dead/foreign/untracked
+  surfaces create inert objects; disconnect/surface teardown drop records.
+- **Non-claims.** No DMA-BUF, fractional buffer scaling, filtering,
+  output-scale changes, GL resampling, WM layout/viewport integration, live
+  desktop rebuild or differential oracle claim; `requirements-v3.tsv`,
+  `lab/budgets.env` and ceilings untouched.

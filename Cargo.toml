@@ -86,3 +86,8 @@ debug = 1
 # across codegen units. It keeps the release deployment binaries measurable
 # inside the architecture budget without moving code out of the authority.
 lto = "thin"
+# The authority has no unwind-recovery sites (`catch_unwind`); unwinding tables
+# only inflate the stripped deployment binary. Abort remains the honest failure
+# mode for a presentation worker/authority fault, while development tests keep
+# the default unwind strategy.
+panic = "abort"

@@ -290,7 +290,7 @@ fn constraint_region_from_wl(region: &WlRegion, client: &Client) -> Option<Surfa
             };
             InputRegionRect::new(op, rect.loc.x, rect.loc.y, rect.size.w, rect.size.h)
         }));
-    (!region.is_overflow()).then_some(region)
+    (!region.overflow).then_some(region)
 }
 
 fn send_constraint_event(resource: &ConstraintResource, kind: ConstraintKind, active: bool) {
@@ -625,7 +625,7 @@ impl SessionState {
         let focus = if locked {
             None
         } else {
-            self.input.pointer_focus()
+            self.input.pointer_focus
         };
         let pointer_pos = self.input.pointer_position();
         for index in 0..self.pointer_constraints.records.len() {

@@ -23198,3 +23198,91 @@ Omarchy edit, no diagnose schema change (`field_count=76`), no minification.
   no new dispatcher semantics; no live desktop rebuild or differential
   parity run; no Verified parity claim; `requirements-v3.tsv`,
   `lab/budgets.env` and ceilings untouched.
+
+## D299 — Bounded `wp_viewporter` and `wp_fractional_scale_manager_v1` (v1)
+
+- **Decision.** Advertise `wp_viewporter` v1 (`src/session/viewporter.rs`) and
+  `wp_fractional_scale_manager_v1` v1 (`src/session/fractional_scale.rs`) from
+  pinned `wayland-protocols` 0.32.8 (no new dependency), matching the pinned
+  oracle's global set (73 interfaces) and closing the first two missing
+  composition/scaling protocols from the differential comparison. Viewport
+  state is authority-owned, double-buffered per `wl_surface` and applied at the
+  existing commit point; the resolved source origin/span and destination size
+  become ordinary layer metadata (`Layer.src_width/src_height` and the
+  destination tile), and the replaceable software composer samples
+  nearest-neighbour `src_x + floor(d_x * src_width / tile_width)`. Legacy
+  layers keep `src_width == 0` and the exact previous 1:1 crop path, so all
+  existing output bytes are unchanged. `wp_fractional_scale_v1` sends the
+  truthful `preferred_scale(120)` once on creation (Pikes output scale is
+  fixed 1.0, `wl_output` scale Integer(1)); no output scale state exists.
+- **Protocol semantics.** `set_source`: 24.8 fixed point, only all `-1.0`
+  unsets; other negatives, non-positive spans or values above `MAX_SURFACE_DIM`
+  post `bad_value` immediately (pending unchanged). `set_destination`: `(-1,-1)`
+  unsets; other non-positive/over-limit values post `bad_value`. Commit:
+  pending source without destination must be integral (`bad_size`), source
+  outside a non-NULL buffer posts `out_of_buffer`; errors post on the
+  `wp_viewport` and revert pending to committed; NULL buffer never raises
+  `out_of_buffer`. `destroy` detaches and applies defaults at the next commit.
+  Surface destruction clears committed state; later non-destroy requests on the
+  still-live object keep reporting `no_surface` while its tombstone stays until
+  the object is destroyed, and `destroy` is silent cleanup (orchestrator
+  correction; alpha-modifier behaviour aligned to the same rule). Duplicate
+  live per-surface objects post `viewport_exists`/`fractional_scale_exists` on
+  the manager; dead/foreign/untracked surfaces create inert objects. Bounds:
+  32 session-wide / 8 per connection per protocol via the shared
+  `SurfaceObjectTable` (also used by `alpha_modifier` and `surface_hints`).
+- **Composition and resource ownership.** The viewport destination is the
+  unmanaged surface size; the source span is scaled onto the placed tile
+  (clamped to the destination) and clipped by the ordinary layer clip. Scaled
+  layers conservatively report the full layer rect as damage (no inverse
+  mapping of surface damage), so no stale pixels or incremental under-damage
+  occur. Layer metadata carries the new span across the authority/worker IPC
+  (version 14, 112/128-byte layer records, 92/104-byte Present payloads) with
+  validation in `Layer::validate` and `ipc::validate_layer_meta`. State is
+  authority-owned and survives presentation-worker replacement; no worker
+  code changes beyond metadata equality/validation.
+- **Release profile (`panic = "abort"`).** With the full D299 code and genuine
+  authority consolidation, the stripped release authority binary measured
+  4,730,896 B without `panic = "abort"` (diagnostic `budget-1798866910`, FAIL
+  over the unchanged 4,700,000 B ceiling) and 4,194,648 B with it
+  (`budget-1798866801`, PASS). `src/**` contains no `catch_unwind`,
+  `resume_unwind` or panic hook; the authority has no unwind-recovery
+  semantics, so abort is the honest release failure mode (a panicking worker
+  is already replaced by the renderer recovery path). Development/test
+  profiles keep the default unwind strategy. This is a release profile
+  decision, not a measurement exclusion: no source is moved out of any
+  measured set and no ceiling changed.
+- **Consolidation required for budget.** Authority SLOC headroom was 8 lines
+  and renderer headroom 22 lines. Genuine same-behaviour consolidation freed
+  ~520 production lines across `src/session/**` and `src/core/**` (removed
+  trivial getters/forwarding wrappers and single-use counters, inlined
+  pass-through accessors, unified counter increments via `bump`, shared
+  `SurfaceObjectTable`, trimmed duplicated encode/decode fields in `ipc.rs`),
+  then the new protocols and metadata added ~525 lines: authority ends at
+  52,397/52,400 (3 headroom), renderer at 2,399/2,400 (1 headroom, via
+  `blend_pixel` sharing and row sampler consolidation), adapter Rust
+  13,449/13,450 unchanged, deployment 72,758/72,800, stripped authority
+  4,194,648/4,700,000 B, deployment stripped 5,921,848/6,650,000 B.
+- **Acceptance.** `tests/viewporter.rs` 18 real `wayland-client` tests
+  (bind/manager destroy/rebind, source-only crop, destination-only downscale,
+  state-only upscale, combined crop+scale, fractional source floor, double-
+  buffered destroy revert/recreate, immediate `bad_value`, commit `bad_size`,
+  `out_of_buffer`, duplicate `viewport_exists`, `no_surface` + disconnect
+  cleanup, unmap/remap state survival, layer-shell destination scaling,
+  per-connection bounds, fractional `preferred_scale(120)`/duplicate/destroy,
+  fractional+viewport combination, default attach/commit/callback ordering)
+  plus module unit tests for exact arithmetic, validation, revert and bounds;
+  `tests/alpha_modifier.rs` 12/0 (dead-surface destroy updated to the
+  protocol's silent cleanup rule; `no_surface` still raised for
+  `set_multiplier`); `cargo test --lib session` 58/0; full `./lab/run test`
+  1,237 passed / 0 failed / 61 ignored (`test-1798866654`).
+- **Non-claims.** No DMA-BUF import/fences, no fractional buffer scaling
+  (preferred scale always 120, only declared destination scaling is rendered),
+  no filtering/bilinear resampling, no output scale changes or dynamic
+  preferred-scale updates, no GL-worker resampling, no WM layout/configure/
+  hit-test integration with viewport destination (destination clamps the drawn
+  tile; layout uses the surface size as before), no live desktop rebuild or
+  live `wayland-info` differential run for D299 (D290 live measured 29
+  interfaces at D289; current code advertises 34 by construction: 32 + these
+  two), no Verified parity claim; `requirements-v3.tsv`, `lab/budgets.env` and
+  ceilings untouched.
