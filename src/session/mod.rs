@@ -4,8 +4,10 @@
 #[macro_use]
 mod protocol;
 pub(super) use protocol::{
-    bump, connection_capacity_allowed, resource_alive_for_client, retain_other_connections,
-    ConnectionData, ConnectionOwned, SurfaceAttach, SurfaceLookup, SurfaceObjectTable,
+    bounded_label, bump, connection_capacity_allowed, layer_invalid_size, layer_invalid_state,
+    resource_alive_for_client, retain_other_connections, xdg_invalid_popup_parent,
+    xdg_invalid_size, xdg_not_constructed, xdg_unconfigured, ConnectionData, ConnectionOwned,
+    SurfaceAttach, SurfaceLookup, SurfaceObjectTable,
 };
 
 mod activation;
@@ -31,6 +33,7 @@ mod in_process;
 mod input_source;
 mod keymap;
 mod lock_auth;
+mod lock_notify;
 mod output_power;
 mod pointer_constraints;
 mod presentation;
@@ -107,7 +110,7 @@ use wayland_protocols::ext::session_lock::v1::server::ext_session_lock_v1::{
 };
 use wayland_protocols::xdg::decoration::zv1::server::zxdg_toplevel_decoration_v1::ZxdgToplevelDecorationV1;
 use wayland_protocols::xdg::shell::server::xdg_popup::XdgPopup;
-use wayland_protocols::xdg::shell::server::xdg_surface::{self, XdgSurface};
+use wayland_protocols::xdg::shell::server::xdg_surface::XdgSurface;
 use wayland_protocols::xdg::shell::server::xdg_toplevel::XdgToplevel;
 use wayland_protocols::xdg::shell::server::xdg_wm_base::XdgWmBase;
 
@@ -523,24 +526,6 @@ pub(crate) struct XdgSurfaceRecord {
     pub title: String,
     /// Bounded, control-free xdg_toplevel app_id (M1.5 adapter display).
     pub app_id: String,
-}
-
-/// Bound a client-supplied label for authority storage: drop control
-/// characters (no terminal/log injection) and truncate on a UTF-8 boundary to
-/// at most `max_bytes`.
-#[inline(never)]
-pub(super) fn bounded_label(input: &str, max_bytes: usize) -> String {
-    let mut out = String::new();
-    for ch in input.chars() {
-        if out.len() + ch.len_utf8() > max_bytes {
-            break;
-        }
-        if ch.is_control() {
-            continue;
-        }
-        out.push(ch);
-    }
-    out
 }
 
 /// Authority-owned layer-shell protocol surface state (minimal
@@ -1182,6 +1167,7 @@ pub struct SessionState {
     pub(crate) ext_foreign_toplevel: ext_foreign_toplevel::ExtForeignToplevelState,
     pub(crate) ext_foreign_toplevel_list: ForeignToplevelListState,
     pub(crate) global_shortcuts: global_shortcuts::GlobalShortcutState,
+    pub(crate) lock_notify: lock_notify::LockNotifyState,
     pub(crate) hyprland_mapping: hyprland_mapping::HyprlandMappingState,
     pub(crate) activation: XdgActivationState,
     pub(crate) hierarchy: surface::SurfaceHierarchy,
@@ -3422,6 +3408,7 @@ impl SessionState {
             self.viewporter.records.forget_connection(connection);
             self.fractional_scale.records.forget_connection(connection);
             retain_other_connections(&mut self.output_power.records, connection);
+            retain_other_connections(&mut self.lock_notify.records, connection);
             retain_other_connections(&mut self.xdg_dialog.records, connection);
             retain_other_connections(&mut self.toplevel_tags.records, connection);
             self.forget_global_shortcuts_connection(connection);
@@ -4187,6 +4174,7 @@ impl SessionState {
         }
         lock.locked();
         self.lock_phase = SessionLockPhase::Locked;
+        self.broadcast_lock_notify(true);
         self.input.clear_serial_grants();
         self.bump_state_generation();
         self.bump_layout_generation();
@@ -4242,6 +4230,7 @@ impl SessionState {
             return;
         }
         self.lock_phase = SessionLockPhase::Lost;
+        self.broadcast_lock_notify(true);
         self.input.clear_serial_grants();
         self.selection_cancel_for_lock();
         self.capture_fail_on_lock();
@@ -4381,6 +4370,7 @@ impl SessionState {
                 match self.core.reduce(Event::UnlockScene { visible }) {
                     Ok(effects) => {
                         self.lock_phase = SessionLockPhase::Unlocked;
+                        self.broadcast_lock_notify(false);
                         self.lock_owner = None;
                         self.lock_owner_object = None;
                         self.lock_owner_connection = None;
@@ -4720,8 +4710,8 @@ impl SessionState {
         match &buffer {
             Some(BufferAssignment::NewBuffer(_)) => {
                 if !old_initial {
-                    layer_surface.post_error(
-                        zwlr_layer_surface_v1::Error::InvalidSurfaceState,
+                    layer_invalid_state(
+                        &layer_surface,
                         "buffer committed before initial configure",
                     );
                     Self::release_buffer_assignment(buffer);
@@ -4729,10 +4719,7 @@ impl SessionState {
                     return;
                 }
                 if old_serial == 0 || old_acked != Some(old_serial) {
-                    layer_surface.post_error(
-                        zwlr_layer_surface_v1::Error::InvalidSurfaceState,
-                        "buffer committed before configure ack",
-                    );
+                    layer_invalid_state(&layer_surface, "buffer committed before configure ack");
                     Self::release_buffer_assignment(buffer);
                     self.complete_callbacks_now(callbacks);
                     return;
@@ -4964,19 +4951,13 @@ impl SessionState {
             if has_buffer && !initial_configure_sent {
                 // The initial commit must carry no buffer; a buffer attached
                 // before the initial configure is an unconfigured surface.
-                xdg_surface.post_error(
-                    xdg_surface::Error::UnconfiguredBuffer,
-                    "buffer committed before initial configure",
-                );
+                xdg_unconfigured(&xdg_surface, "buffer committed before initial configure");
                 return;
             }
             if has_buffer && !configured {
                 // A buffer may not be committed until the initial configure has
                 // been acknowledged (xdg_surface.ack_configure).
-                xdg_surface.post_error(
-                    xdg_surface::Error::UnconfiguredBuffer,
-                    "buffer committed before configure ack",
-                );
+                xdg_unconfigured(&xdg_surface, "buffer committed before configure ack");
                 return;
             }
         }
@@ -5845,6 +5826,7 @@ pub fn run_session(mut config: SessionConfig) -> Result<(), String> {
     hyprland_mapping::create_global(&dh);
     focus_grab::create_global(&dh);
     global_shortcuts::create_global(&dh);
+    lock_notify::create_global(&dh);
     shortcuts_inhibit::create_global(&dh);
     relative_pointer::create_global(&dh);
     pointer_constraints::create_global(&dh);
@@ -5942,6 +5924,7 @@ pub fn run_session(mut config: SessionConfig) -> Result<(), String> {
         ext_foreign_toplevel: ext_foreign_toplevel::ExtForeignToplevelState::default(),
         ext_foreign_toplevel_list,
         global_shortcuts: global_shortcuts::GlobalShortcutState::default(),
+        lock_notify: lock_notify::LockNotifyState::default(),
         hyprland_mapping: hyprland_mapping::HyprlandMappingState::default(),
         activation,
         hierarchy: surface::SurfaceHierarchy::default(),
@@ -6490,6 +6473,7 @@ mod tests {
         viewporter::create_global(&dh);
         fractional_scale::create_global(&dh);
         output_power::create_global(&dh);
+        lock_notify::create_global(&dh);
         xdg_dialog::create_global(&dh);
         xdg_toplevel_tag::create_globals(&dh);
         let output_manager_state = OutputManagerState::new_with_xdg_output::<SessionState>(&dh);
@@ -6561,6 +6545,7 @@ mod tests {
             ext_foreign_toplevel: ext_foreign_toplevel::ExtForeignToplevelState::default(),
             ext_foreign_toplevel_list,
             global_shortcuts: global_shortcuts::GlobalShortcutState::default(),
+            lock_notify: lock_notify::LockNotifyState::default(),
             hyprland_mapping: hyprland_mapping::HyprlandMappingState::default(),
             activation,
             hierarchy: surface::SurfaceHierarchy::default(),

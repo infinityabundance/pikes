@@ -2006,8 +2006,7 @@ impl AdapterBridge {
         write_field_value(&mut out, "adapter_reload_malformed", &self.reload_malformed);
         let v = self.config_error.as_deref().unwrap_or("-");
         write_field_value(&mut out, "adapter_config_error", &v);
-        let v = u8::from(self.bindings.installed);
-        write_field_value(&mut out, "bindings_installed", &v);
+        write_field!(out, "bindings_installed", u8::from(self.bindings.installed));
         write_field_value(&mut out, "bindings_mode", &self.bindings_mode_label());
         let v = u8::from(!self.bindings.installed);
         write_field_value(&mut out, "bindings_defaults_active", &v);

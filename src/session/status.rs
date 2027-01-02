@@ -525,8 +525,10 @@ impl SessionState {
         b.numeric("config_snapshot_budget_bytes", v);
         let v = u64::from(self.config.input_source_enabled);
         b.numeric("config_input_source_enabled", v);
-        let v = self.input_source_policy_label();
-        b.label("config_input_source_policy", v);
+        b.label(
+            "config_input_source_policy",
+            self.input_source_policy_label(),
+        );
         let v = self.config.trusted_input_sources.len() as u64;
         b.numeric("config_input_source_trusted_sources", v);
         let v = self.trusted_locker_policy_label();
@@ -673,8 +675,7 @@ impl SessionState {
             .map(FallbackReason::label)
             .unwrap_or("-");
         write_field!(out, "fallback_reason", fallback_reason);
-        let v = presenter.fallback_epoch.unwrap_or(0);
-        write_field!(out, "fallback_epoch", v);
+        write_field!(out, "fallback_epoch", presenter.fallback_epoch.unwrap_or(0));
         write_field!(out, "fallback_spawns", self.fallback_spawns);
         #[cfg(feature = "lab-hooks")]
         {
@@ -794,8 +795,7 @@ impl SessionState {
         write_field!(out, "restoring", u8::from(self.core.restore_in_progress()));
         let v = core.restore_watermark().unwrap_or(0);
         write_field!(out, "restore_watermark", v);
-        let v = core.restore_commits.len();
-        write_field!(out, "pending_restore_commits", v);
+        write_field!(out, "pending_restore_commits", core.restore_commits.len());
         write_field!(out, "pending_removes", self.core.pending_removes.len());
         #[cfg(feature = "lab-hooks")]
         {

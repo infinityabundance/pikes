@@ -1,8 +1,56 @@
 use crate::RetainCompact;
+use smithay::reexports::wayland_protocols_wlr::layer_shell::v1::server::zwlr_layer_surface_v1::{
+    self, ZwlrLayerSurfaceV1,
+};
 use smithay::reexports::wayland_server::backend::ObjectId;
 use smithay::reexports::wayland_server::{Client, Resource};
+use wayland_protocols::xdg::shell::server::xdg_surface::{self, XdgSurface};
+use wayland_protocols::xdg::shell::server::xdg_wm_base::{self, XdgWmBase};
 
 use crate::core::{ConnectionId, SurfaceKey};
+
+/// Bound a client-supplied label for authority storage: drop control
+/// characters (no terminal/log injection) and truncate on a UTF-8 boundary to
+/// at most `max_bytes`.
+#[inline(never)]
+pub(crate) fn bounded_label(input: &str, max_bytes: usize) -> String {
+    let mut out = String::new();
+    for ch in input.chars() {
+        if out.len() + ch.len_utf8() > max_bytes {
+            break;
+        }
+        if ch.is_control() {
+            continue;
+        }
+        out.push(ch);
+    }
+    out
+}
+
+/// Post the protocol-defined `InvalidSurfaceState` error on a layer surface.
+pub(crate) fn layer_invalid_state(layer_surface: &ZwlrLayerSurfaceV1, message: &str) {
+    layer_surface.post_error(zwlr_layer_surface_v1::Error::InvalidSurfaceState, message);
+}
+
+pub(crate) fn layer_invalid_size(layer_surface: &ZwlrLayerSurfaceV1, message: &str) {
+    layer_surface.post_error(zwlr_layer_surface_v1::Error::InvalidSize, message);
+}
+
+pub(crate) fn xdg_unconfigured(surface: &XdgSurface, message: &str) {
+    surface.post_error(xdg_surface::Error::UnconfiguredBuffer, message);
+}
+
+pub(crate) fn xdg_not_constructed(surface: &XdgSurface, message: &str) {
+    surface.post_error(xdg_surface::Error::NotConstructed, message);
+}
+
+pub(crate) fn xdg_invalid_size(surface: &XdgSurface, message: &str) {
+    surface.post_error(xdg_surface::Error::InvalidSize, message);
+}
+
+pub(crate) fn xdg_invalid_popup_parent(wm_base: &XdgWmBase, message: &str) {
+    wm_base.post_error(xdg_wm_base::Error::InvalidPopupParent, message);
+}
 
 macro_rules! write_field {
     ($out:expr, $name:literal, $value:expr) => {

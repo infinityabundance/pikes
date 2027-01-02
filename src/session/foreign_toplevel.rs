@@ -46,6 +46,13 @@ const FOREIGN_TOPLEVEL_STATE_ACTIVATED: u32 = 2;
 const FOREIGN_TOPLEVEL_STATE_FULLSCREEN: u32 = 3;
 const FULLSCREEN_STATE_SINCE: u32 = 2;
 
+fn handle_invalid_rectangle(handle: &ZwlrForeignToplevelHandleV1, message: &str) {
+    handle.post_error(
+        zwlr_foreign_toplevel_handle_v1::Error::InvalidRectangle,
+        message,
+    );
+}
+
 #[derive(Default)]
 pub(crate) struct ForeignToplevelState {
     managers: Vec<ManagerRecord>,
@@ -510,20 +517,14 @@ dispatch_request_destroyed!(
                     return;
                 }
                 let Some(key) = state.surface_keys.get(&surface.id()).copied() else {
-                    handle.post_error(
-                        zwlr_foreign_toplevel_handle_v1::Error::InvalidRectangle,
-                        "unknown wl_surface",
-                    );
+                    handle_invalid_rectangle(&handle, "unknown wl_surface");
                     return;
                 };
                 if key.connection != data.connection
                     || !surface.is_alive()
                     || !state.surfaces.contains_key(&key)
                 {
-                    handle.post_error(
-                        zwlr_foreign_toplevel_handle_v1::Error::InvalidRectangle,
-                        "foreign or dead wl_surface",
-                    );
+                    handle_invalid_rectangle(&handle, "foreign or dead wl_surface");
                     return;
                 }
                 let max = MAX_SURFACE_DIM.min(i32::MAX as u32) as i32;
@@ -533,10 +534,7 @@ dispatch_request_destroyed!(
                     && height <= max
                     && ((width == 0) == (height == 0));
                 if !valid {
-                    handle.post_error(
-                        zwlr_foreign_toplevel_handle_v1::Error::InvalidRectangle,
-                        "invalid rectangle dimensions",
-                    );
+                    handle_invalid_rectangle(&handle, "invalid rectangle dimensions");
                     return;
                 }
                 // Valid rectangle (including the 0x0 remove form): the

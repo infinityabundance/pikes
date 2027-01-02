@@ -23553,3 +23553,41 @@ Omarchy edit, no diagnose schema change (`field_count=76`), no minification.
   creation, no multi-output monitor-relative distinction, no live greeter-flow
   exit run (harness-verified quit), no differential oracle claim;
   `requirements-v3.tsv`, `lab/budgets.env` and ceilings untouched.
+
+## D305 — Bounded `hyprland_lock_notify_v1` over the authority lock state
+
+- **Decision.** Add the pinned upstream Hyprland protocol XML
+  `protocols/hyprland/hyprland-lock-notify-v1.xml` (hyprwm/hyprland-protocols
+  commit `5c2317e086324053d97f5e0aa8a5132dfef5e013`, file SHA-256
+  `360589bc…04fc`, copied verbatim) and bounded authority support in
+  `src/session/lock_notify.rs` using the existing `scanned_protocol_module!`
+  pattern. Manager `hyprland_lock_notifier_v1` v1 + per-connection
+  `hyprland_lock_notification_v1` objects: 32 session-wide / 8 per connection
+  bounds, over-limit creations inert, manager destroy no-op, object destroy and
+  disconnect cleanup. Truthful events come only from the existing
+  `SessionLockPhase` state machine (one lock implementation): creation in
+  `Locked`/`Lost` sends `locked` immediately; `maybe_confirm_lock` broadcasts
+  `locked` after every output is verified secure; `Lost` notifies only objects
+  not yet locked; `unlock_session_lock` broadcasts `unlocked`; per-object
+  `locked_sent` enforces strict alternation (no duplicate `locked`/`unlocked`,
+  no initial `unlocked`). `Engaging` sends nothing.
+- **Consolidation.** ~101 authority lines freed via shared protocol-error
+  helpers in `protocol.rs`/`wayland.rs`/`surface.rs`/`foreign_toplevel.rs`
+  (identical error codes/messages), relocated `bounded_label`, and minor
+  adapter/status helper collapse; new module + integration ~91 lines. Final
+  authority 52,369/52,400; renderer 2,399/2,400; adapter 13,448/13,450.
+- **Acceptance.** `tests/lock_notify.rs` 9 tests (6 new real
+  `wayland-client`/`ext_session_lock` tests: unlocked silent/locked once/
+  alternation, engaging/immediate/lost rules, lost-from-engaging once,
+  manager/object destroy + disconnect, bounds/inert, worker SIGKILL no
+  duplicate `locked`) plus module unit test; `docs/contracts.md` §151.
+  Fresh orchestrator gates: fmt PASS (`fmt-1798874695`); focused
+  (`shell-1798874700`): lock_notify 9/0, hyprland_focus_grab 11/0,
+  hyprland_global_shortcuts 6/0, session 60/0; full `./lab/run test` 1,275/0/61
+  (`test-1798874704`); budget PASS (`budget-1798874780`): authority 52,369,
+  deployment 72,729, stripped authority 4,232,432 B, deployment stripped
+  5,961,488 B, RSS 5,456, idle 0/0; audit PASS (`shell-1798874789`,
+  evidence_symbols=50).
+- **Non-claims.** No new lock mechanism, no PAM/physical/live desktop run, no
+  differential oracle run in this increment; `requirements-v3.tsv`,
+  `lab/budgets.env` and ceilings untouched.

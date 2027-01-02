@@ -16479,3 +16479,78 @@ IPC request coverage baseline (D224)
   `tests/hypr_ipc_adapter.rs`
   (`hypr_ipc_relative_workspace_selectors_focus_and_move`,
   `hypr_ipc_dispatch_exit_quits_real_authority`).
+
+## 151. Bounded `hyprland_lock_notify_v1` (v1) authority support (D305)
+
+- **Provenance and interfaces.** The pinned Hyprland 0.57.2 oracle advertises
+  the Hyprland-private `hyprland_lock_notifier_v1` manager global at version
+  **1**. The exact upstream XML is copied verbatim (full BSD copyright header,
+  no semantic edits) into
+  `protocols/hyprland/hyprland-lock-notify-v1.xml` from the pinned
+  `hyprwm/hyprland-protocols` commit
+  `5c2317e086324053d97f5e0aa8a5132dfef5e013` (file
+  `protocols/hyprland-lock-notify-v1.xml`, SHA-256
+  `360589bc58a0a82768b477564f429dc4a8c016ae8311efad12e03f249ac704fc`).
+  The actual XML interfaces are `hyprland_lock_notifier_v1` (manager version 1:
+  `destroy` destructor, `get_lock_notification(new_id
+  hyprland_lock_notification_v1)`) and `hyprland_lock_notification_v1`
+  (version 1: `destroy`, events `locked` and `unlocked`), generated server-side
+  with the pinned `wayland-scanner =0.31.11` (no new crate). The manager global
+  is advertised at version 1 in both authority display constructors alongside
+  the other authority globals; binding or creating a notification requires no
+  `wl_surface`.
+- **Creation, bounds and inert handling.** The manager object holds no
+  authority state: manager `destroy` is a valid no-op leaving every existing
+  notification object valid and able to receive events, and rebinding works.
+  `get_lock_notification` creates a notification record; at most 32 live
+  notification objects are tracked session-wide and 8 per connection
+  (`connection_capacity_allowed`). An over-limit creation is accepted by the
+  protocol but leaves the new object inert (no events, `destroy` still works)
+  without accumulating state. Notification `destroy` and resource destruction
+  remove only that object; client disconnect removes that connection's records;
+  stale/dead resources are skipped during broadcasts and never panic.
+- **Truthful state and immediate-send rule.** The authority's existing
+  `ext_session_lock` state machine (`SessionLockPhase`) is the only lock source
+  of truth; there is no second lock model and no worker involvement. A
+  notification object records `locked_sent: bool`. On successful creation,
+  if the lock phase is `Locked` or `Lost` the authority sends `locked`
+  immediately and stores `locked_sent = true`; creation during `Unlocked` or
+  `Engaging` sends nothing and stores `locked_sent = false` (it never treats
+  merely `core.lock_active` or `Engaging` as locked).
+- **Exact transition points.** `locked` is broadcast on entering `Locked` in
+  `maybe_confirm_lock`, immediately after the lock client's `locked` event is
+  sent and only once the worker has acknowledged a lock scene whose every
+  output is secure-verified (the same presentation evidence the XML describes:
+  after the session-lock client has presented a lock screen frame on every
+  output). Entering `Lost` from `Engaging` (fail-closed secure blank/lock-only
+  retention) or from `Locked` (`handle_lock_owner_lost`) broadcasts `locked`
+  only to objects whose `locked_sent` is false, so a `Locked`→`Lost` loss never
+  duplicates `locked`. `unlocked` is broadcast on the valid
+  `Locked`→`Unlocked` transition in `unlock_session_lock` (after `Unlocked` is
+  set) to objects whose `locked_sent` is true. Pikes unlocks only from
+  `Locked`; a `Lost` owner requires trusted takeover back through `Engaging`
+  and presentation before unlock, so no unlock-from-`Lost` transition exists.
+- **Alternation and no duplicates.** Every broadcast consults `locked_sent`:
+  `locked` is sent only when desired state is locked and `locked_sent` is
+  false, `unlocked` only when desired state is unlocked and `locked_sent` is
+  true, and the flag updates only after a successful event to a live resource.
+  This guarantees strict `locked`/`unlocked` alternation per object, no initial
+  `unlocked`, and no duplicate `locked` from lock-surface updates, takeover, or
+  worker SIGKILL/replacement (the lock state and notification records are
+  authority-owned and survive presentation-worker replacement). Destroy,
+  disconnect and dead-resource paths remove or skip records without panicking.
+- **Non-claims and verification.** No new lock mechanism, no PAM/physical
+  security claim, no differential oracle run against the pinned Hyprland binary
+  for this increment, and no stock-shell consumer is claimed (the audit's
+  historical `hyprland_lock_notifier_v1` exclusion note remains a historical
+  record; this section records the bounded authority protocol support).
+  Verification: `tests/lock_notify.rs`
+  (`lock_notify_unlocked_silent_locked_once_and_alternation`,
+  `lock_notify_engaging_silent_immediate_locked_and_lost_rules`,
+  `lock_notify_lost_from_engaging_broadcasts_locked_once`,
+  `lock_notify_manager_destroy_object_destroy_and_disconnect`,
+  `lock_notify_per_connection_and_session_bounds_inert_and_destroy`,
+  `lock_notify_worker_sigkill_keeps_lock_without_duplicate_locked`) with real
+  `wayland-client` generated from the pinned XML and the real `ext_session_lock`
+  lock fixture, plus the `src/session/lock_notify.rs` pure state-helper unit
+  test (`lock_notification_state_helpers_follow_phase_and_alternation`).

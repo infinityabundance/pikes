@@ -21718,3 +21718,28 @@ no host devices, no Python). Artifacts are fresh under `lab/artifacts/`.
 - **Non-claims.** No named/empty workspaces, >10 workspace creation,
   multi-output monitor selectors, live greeter exit run or differential oracle
   claim; `requirements-v3.tsv`, `lab/budgets.env` and ceilings untouched.
+
+## D305 — Bounded `hyprland_lock_notify_v1` over the authority lock state
+
+- **Commands run (orchestrator, bounded lab).** `./lab/run fmt`
+  (`fmt-1798874695`, exit 0); focused (`shell-1798874700`, exit 0):
+  `--test lock_notify` 9/0, `--test hyprland_focus_grab` 11/0, `--test
+  hyprland_global_shortcuts` 6/0, `--lib session` 60/0; full `./lab/run test`
+  (`test-1798874704`, exit 0, 1,275 passed / 0 failed / 61 ignored); budget
+  (`budget-1798874780`, `budget_verdict=PASS`); consumer audit
+  (`shell-1798874789`, `verdict=PASS`, rows=107 citations=188
+  content_matches=107 citation_matches=188 evidence_symbols=50).
+- **Budget evidence (`budget-1798874780`).** Authority SLOC 52,369/52,400;
+  renderer 2,399/2,400; adapter Rust 13,448/13,450; Lua shim 2,244/2,250;
+  deployment 72,729/72,800; authority stripped 4,232,432/4,700,000 B;
+  deployment stripped 5,961,488/6,650,000 B; ready RSS 5,456/6,656 KiB; idle
+  CPU 0 ns / 0 context switches.
+- **Provenance and behaviour-preservation.** XML SHA-256 matches the pinned
+  upstream hyprland-protocols commit `5c2317e0…` exactly. Error-helper
+  consolidation preserves the exact protocol error enums and message strings
+  at every replaced site; existing protocol/lock suites pass unchanged. Lock
+  notification broadcasts are attached to the existing `maybe_confirm_lock`,
+  `handle_lock_owner_lost` and `unlock_session_lock` transitions only.
+- **Non-claims.** No new lock path, PAM/physical claim, live desktop or
+  differential oracle run; `requirements-v3.tsv`, `lab/budgets.env` and
+  ceilings untouched.

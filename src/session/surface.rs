@@ -19,7 +19,7 @@ use crate::RetainCompact;
 use smithay::wayland::compositor::{
     with_states, RectangleKind, SubsurfaceCachedState, SurfaceAttributes,
 };
-use wayland_protocols::xdg::shell::server::{xdg_popup, xdg_surface, xdg_wm_base};
+use wayland_protocols::xdg::shell::server::{xdg_popup, xdg_wm_base};
 
 pub(crate) const MAX_HIERARCHY_NODES: usize = 64;
 pub(crate) const MAX_HIERARCHY_DEPTH: usize = 4;
@@ -2485,10 +2485,7 @@ impl SessionState {
         }
         if matches!(root_node.role, NodeRole::Popup(_)) && root_node.parent.is_none() {
             if let Some(record) = self.xdg_records.get(&root_sid) {
-                record.xdg_surface.post_error(
-                    xdg_surface::Error::NotConstructed,
-                    "xdg_popup has no parent",
-                );
+                xdg_not_constructed(&record.xdg_surface, "xdg_popup has no parent");
             }
             self.fail_hierarchy_items(root_buffer, root_callbacks, staged);
             self.hierarchy.remove_node(root_key);
@@ -2515,18 +2512,12 @@ impl SessionState {
         let root_has_buffer = matches!(&root_buffer, Some(BufferAssignment::NewBuffer(_)));
         if let Some((role_kind, initial, configured, xdg_surface, wm_base)) = &xdg_info {
             if root_has_buffer && !initial {
-                xdg_surface.post_error(
-                    xdg_surface::Error::UnconfiguredBuffer,
-                    "buffer committed before initial configure",
-                );
+                xdg_unconfigured(xdg_surface, "buffer committed before initial configure");
                 self.fail_hierarchy_items(root_buffer, root_callbacks, staged);
                 return;
             }
             if root_has_buffer && !configured {
-                xdg_surface.post_error(
-                    xdg_surface::Error::UnconfiguredBuffer,
-                    "buffer committed before configure ack",
-                );
+                xdg_unconfigured(xdg_surface, "buffer committed before configure ack");
                 self.fail_hierarchy_items(root_buffer, root_callbacks, staged);
                 return;
             }
@@ -2541,18 +2532,12 @@ impl SessionState {
                     .is_some_and(|node| node.mapped);
                 let applied = matches!(&root_node.role, NodeRole::Popup(popup) if popup.applied.is_some() && !popup.dismissed);
                 if !parent_mapped {
-                    wm_base.post_error(
-                        xdg_wm_base::Error::InvalidPopupParent,
-                        "popup parent is not mapped",
-                    );
+                    xdg_invalid_popup_parent(wm_base, "popup parent is not mapped");
                     self.fail_hierarchy_items(root_buffer, root_callbacks, staged);
                     return;
                 }
                 if !applied {
-                    xdg_surface.post_error(
-                        xdg_surface::Error::UnconfiguredBuffer,
-                        "popup buffer committed before configure ack",
-                    );
+                    xdg_unconfigured(xdg_surface, "popup buffer committed before configure ack");
                     self.fail_hierarchy_items(root_buffer, root_callbacks, staged);
                     return;
                 }
@@ -2721,10 +2706,7 @@ impl SessionState {
                             committed_geometry = None;
                         } else {
                             if let Some((_, _, _, xdg_surface, _)) = &xdg_info {
-                                xdg_surface.post_error(
-                                    xdg_surface::Error::InvalidSize,
-                                    "effective window geometry is empty",
-                                );
+                                xdg_invalid_size(xdg_surface, "effective window geometry is empty");
                             }
                             self.release_snapshot(layer.snapshot);
                             item_failed = true;
@@ -2814,10 +2796,7 @@ impl SessionState {
                         geometry_changed = true;
                     } else {
                         if let Some((_, _, _, xdg_surface, _)) = &xdg_info {
-                            xdg_surface.post_error(
-                                xdg_surface::Error::InvalidSize,
-                                "effective window geometry is empty",
-                            );
+                            xdg_invalid_size(xdg_surface, "effective window geometry is empty");
                         }
                         self.complete_callbacks_now(complete_now);
                         return;

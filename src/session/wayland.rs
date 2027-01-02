@@ -54,9 +54,10 @@ use wayland_protocols::xdg::shell::server::xdg_toplevel::XdgToplevel;
 use wayland_protocols::xdg::shell::server::xdg_wm_base::{self, XdgWmBase};
 
 use super::{
-    bounded_label, bump, retain_other_connections, selection, DecorationRecord, LayerSurfaceRecord,
-    LockRequestDecision, PikesClientData, SessionLockPhase, SessionState, XdgRoleKind,
-    XdgSurfaceRecord, MAX_APP_ID_BYTES, MAX_TITLE_BYTES,
+    bounded_label, bump, layer_invalid_size, layer_invalid_state, retain_other_connections,
+    selection, xdg_invalid_popup_parent, xdg_invalid_size, xdg_not_constructed, DecorationRecord,
+    LayerSurfaceRecord, LockRequestDecision, PikesClientData, SessionLockPhase, SessionState,
+    XdgRoleKind, XdgSurfaceRecord, MAX_APP_ID_BYTES, MAX_TITLE_BYTES,
 };
 use crate::core::input::{
     InputDelta, InputResult, InputState, Modifiers, SerialProvenance, MAX_INPUT_REGION_RECTS,
@@ -296,10 +297,7 @@ dispatch_request_destroyed!(
                         SeatEventKind::LimitRejected,
                         count.min(u32::MAX as usize) as u32,
                     );
-                    seat.post_error(
-                        wl_seat::Error::MissingCapability,
-                        "seat pointer object limit reached",
-                    );
+                    seat_missing_capability(&seat, "seat pointer object limit reached");
                     return;
                 }
                 let id = pointer.id();
@@ -325,10 +323,7 @@ dispatch_request_destroyed!(
                         SeatEventKind::LimitRejected,
                         count.min(u32::MAX as usize) as u32,
                     );
-                    seat.post_error(
-                        wl_seat::Error::MissingCapability,
-                        "seat keyboard object limit reached",
-                    );
+                    seat_missing_capability(&seat, "seat keyboard object limit reached");
                     return;
                 }
                 let id = keyboard.id();
@@ -347,8 +342,8 @@ dispatch_request_destroyed!(
                 // the protocol error terminates the offending connection.
                 let _touch = data_init.init(id, ());
                 state.record_seat_journal(SeatEventKind::TouchRejected, state.seat_objects);
-                seat.post_error(
-                    wl_seat::Error::MissingCapability,
+                seat_missing_capability(
+                    &seat,
                     "wl_touch is not supported by the synthetic headless seat",
                 );
             }
@@ -1806,10 +1801,7 @@ dispatch_request_destroyed!(
         match request {
             xdg_positioner::Request::SetSize { width, height } => {
                 if width <= 0 || height <= 0 {
-                    positioner.post_error(
-                        xdg_positioner::Error::InvalidInput,
-                        "positioner size must be positive",
-                    );
+                    positioner_invalid(&positioner, "positioner size must be positive");
                     return;
                 }
                 record.width = width;
@@ -1822,10 +1814,7 @@ dispatch_request_destroyed!(
                 height,
             } => {
                 if width < 0 || height < 0 {
-                    positioner.post_error(
-                        xdg_positioner::Error::InvalidInput,
-                        "anchor rect size must be nonnegative",
-                    );
+                    positioner_invalid(&positioner, "anchor rect size must be nonnegative");
                     return;
                 }
                 record.anchor_x = x;
@@ -1836,14 +1825,14 @@ dispatch_request_destroyed!(
             xdg_positioner::Request::SetAnchor { anchor } => match anchor {
                 WEnum::Value(value) if valid_anchor(value as u32) => record.anchor = value as u32,
                 _ => {
-                    positioner.post_error(xdg_positioner::Error::InvalidInput, "invalid anchor");
+                    positioner_invalid(&positioner, "invalid anchor");
                     record.anchor = ANCHOR_NONE;
                 }
             },
             xdg_positioner::Request::SetGravity { gravity } => match gravity {
                 WEnum::Value(value) if valid_gravity(value as u32) => record.gravity = value as u32,
                 _ => {
-                    positioner.post_error(xdg_positioner::Error::InvalidInput, "invalid gravity");
+                    positioner_invalid(&positioner, "invalid gravity");
                     record.gravity = GRAVITY_NONE;
                 }
             },
@@ -1854,10 +1843,7 @@ dispatch_request_destroyed!(
                     record.adjustment = value.bits()
                 }
                 _ => {
-                    positioner.post_error(
-                        xdg_positioner::Error::InvalidInput,
-                        "invalid constraint adjustment",
-                    );
+                    positioner_invalid(&positioner, "invalid constraint adjustment");
                     record.adjustment = ADJUST_NONE;
                 }
             },
@@ -1948,18 +1934,15 @@ dispatch_request_destroyed!(
                         let Some(parent_surface_id) =
                             state.xdg_surface_map.get(&parent.id()).cloned()
                         else {
-                            data.wm_base.post_error(
-                                xdg_wm_base::Error::InvalidPopupParent,
+                            xdg_invalid_popup_parent(
+                                &data.wm_base,
                                 "popup parent is not a live xdg_surface",
                             );
                             return;
                         };
                         let Some(parent_key) = state.surface_keys.get(&parent_surface_id).copied()
                         else {
-                            data.wm_base.post_error(
-                                xdg_wm_base::Error::InvalidPopupParent,
-                                "popup parent has no surface",
-                            );
+                            xdg_invalid_popup_parent(&data.wm_base, "popup parent has no surface");
                             return;
                         };
                         Some(parent_key)
@@ -1973,10 +1956,7 @@ dispatch_request_destroyed!(
                     return;
                 };
                 if !positioner_state.complete() {
-                    data.wm_base.post_error(
-                        xdg_wm_base::Error::InvalidPositioner,
-                        "incomplete positioner",
-                    );
+                    wm_invalid_positioner(&data.wm_base, "incomplete positioner");
                     return;
                 }
                 let Some(key) = state.surface_keys.get(&surface_id).copied() else {
@@ -2023,8 +2003,8 @@ dispatch_request_destroyed!(
             } => {
                 if let Some(record) = state.xdg_records.get_mut(&surface_id) {
                     if width <= 0 || height <= 0 {
-                        xdg_surface.post_error(
-                            xdg_surface::Error::InvalidSize,
+                        xdg_invalid_size(
+                            &xdg_surface,
                             "window geometry width/height must be positive",
                         );
                         return;
@@ -2036,18 +2016,12 @@ dispatch_request_destroyed!(
                         height: height as u32,
                     });
                 } else {
-                    xdg_surface.post_error(
-                        xdg_surface::Error::NotConstructed,
-                        "xdg_surface must have a role",
-                    );
+                    xdg_not_constructed(&xdg_surface, "xdg_surface must have a role");
                 }
             }
             xdg_surface::Request::AckConfigure { serial } => {
                 let Some(record) = state.xdg_records.get_mut(&surface_id) else {
-                    xdg_surface.post_error(
-                        xdg_surface::Error::NotConstructed,
-                        "xdg_surface must have a role",
-                    );
+                    xdg_not_constructed(&xdg_surface, "xdg_surface must have a role");
                     return;
                 };
                 let valid = serial != 0
@@ -2202,14 +2176,11 @@ dispatch_request_destroyed!(
                 }
                 let Some(positioner_state) = state.positioners.get(&positioner.id()).cloned()
                 else {
-                    wm_base.post_error(xdg_wm_base::Error::InvalidPositioner, "invalid positioner");
+                    wm_invalid_positioner(&wm_base, "invalid positioner");
                     return;
                 };
                 if !positioner_state.complete() {
-                    wm_base.post_error(
-                        xdg_wm_base::Error::InvalidPositioner,
-                        "incomplete positioner",
-                    );
+                    wm_invalid_positioner(&wm_base, "incomplete positioner");
                     return;
                 }
                 if let Err((error, message)) =
@@ -2439,6 +2410,26 @@ fn layer_from_wenum(value: WEnum<zwlr_layer_shell_v1::Layer>) -> Option<LayerKin
     }
 }
 
+fn positioner_invalid(positioner: &XdgPositioner, message: &str) {
+    positioner.post_error(xdg_positioner::Error::InvalidInput, message);
+}
+
+fn seat_missing_capability(seat: &wl_seat::WlSeat, message: &str) {
+    seat.post_error(wl_seat::Error::MissingCapability, message);
+}
+
+fn wm_invalid_positioner(wm_base: &XdgWmBase, message: &str) {
+    wm_base.post_error(xdg_wm_base::Error::InvalidPositioner, message);
+}
+
+fn subcompositor_bad_parent(subcompositor: &wl_subcompositor::WlSubcompositor, message: &str) {
+    subcompositor.post_error(wl_subcompositor::Error::BadParent, message);
+}
+
+fn lock_protocol_error(lock: &ExtSessionLockV1, error: ext_session_lock_v1::Error, message: &str) {
+    lock.post_error(error, message);
+}
+
 dispatch_request!(
     ZwlrLayerShellV1,
     zwlr_layer_shell_v1::Request,
@@ -2478,17 +2469,11 @@ dispatch_request!(
                     },
                 );
                 if namespace.len() > MAX_NAMESPACE_LEN {
-                    layer_surface.post_error(
-                        zwlr_layer_surface_v1::Error::InvalidSurfaceState,
-                        "layer surface namespace too long",
-                    );
+                    layer_invalid_state(&layer_surface, "layer surface namespace too long");
                     return;
                 }
                 if state.layer_records.len() >= MAX_LAYER_SURFACES {
-                    layer_surface.post_error(
-                        zwlr_layer_surface_v1::Error::InvalidSurfaceState,
-                        "layer surface limit reached",
-                    );
+                    layer_invalid_state(&layer_surface, "layer surface limit reached");
                     return;
                 }
                 let Some(key) = state.surface_keys.get(&surface.id()).copied() else {
@@ -2499,10 +2484,7 @@ dispatch_request!(
                     ..LayerState::default()
                 };
                 if state.layer_stack.insert(key, &namespace, initial).is_err() {
-                    layer_surface.post_error(
-                        zwlr_layer_surface_v1::Error::InvalidSurfaceState,
-                        "layer surface limit reached",
-                    );
+                    layer_invalid_state(&layer_surface, "layer surface limit reached");
                     return;
                 }
                 state.layer_records.insert(
@@ -2537,10 +2519,7 @@ dispatch_request_destroyed!(
         match request {
             zwlr_layer_surface_v1::Request::SetSize { width, height } => {
                 if width > MAX_SURFACE_DIM || height > MAX_SURFACE_DIM {
-                    layer_surface.post_error(
-                        zwlr_layer_surface_v1::Error::InvalidSize,
-                        "requested size over limit",
-                    );
+                    layer_invalid_size(&layer_surface, "requested size over limit");
                     return;
                 }
                 if let Some(record) = state.layer_records.get_mut(&surface_id) {
@@ -2569,10 +2548,7 @@ dispatch_request_destroyed!(
             }
             zwlr_layer_surface_v1::Request::SetExclusiveZone { zone } => {
                 if !(-1..=MAX_EXCLUSIVE_ZONE).contains(&zone) {
-                    layer_surface.post_error(
-                        zwlr_layer_surface_v1::Error::InvalidSize,
-                        "exclusive zone out of range",
-                    );
+                    layer_invalid_size(&layer_surface, "exclusive zone out of range");
                     return;
                 }
                 if let Some(record) = state.layer_records.get_mut(&surface_id) {
@@ -2587,10 +2563,7 @@ dispatch_request_destroyed!(
             } => {
                 for margin in [top, right, bottom, left] {
                     if !(-MAX_MARGIN..=MAX_MARGIN).contains(&margin) {
-                        layer_surface.post_error(
-                            zwlr_layer_surface_v1::Error::InvalidSize,
-                            "margin out of range",
-                        );
+                        layer_invalid_size(&layer_surface, "margin out of range");
                         return;
                     }
                 }
@@ -2646,105 +2619,67 @@ dispatch_request_destroyed!(
             }
             zwlr_layer_surface_v1::Request::GetPopup { popup } => {
                 let Some(layer_key) = state.surface_keys.get(&surface_id).copied() else {
-                    layer_surface.post_error(
-                        zwlr_layer_surface_v1::Error::InvalidSurfaceState,
-                        "layer surface is not registered",
-                    );
+                    layer_invalid_state(&layer_surface, "layer surface is not registered");
                     return;
                 };
                 if !state.layer_records.contains_key(&surface_id) {
-                    layer_surface.post_error(
-                        zwlr_layer_surface_v1::Error::InvalidSurfaceState,
-                        "layer surface is not live",
-                    );
+                    layer_invalid_state(&layer_surface, "layer surface is not live");
                     return;
                 }
                 let Some(popup_surface_id) = popup
                     .data::<XdgPopupData>()
                     .map(|data| data.wl_surface.id())
                 else {
-                    layer_surface.post_error(
-                        zwlr_layer_surface_v1::Error::InvalidSurfaceState,
-                        "popup resource is not live",
-                    );
+                    layer_invalid_state(&layer_surface, "popup resource is not live");
                     return;
                 };
                 let Some(popup_key) = state.surface_keys.get(&popup_surface_id).copied() else {
-                    layer_surface.post_error(
-                        zwlr_layer_surface_v1::Error::InvalidSurfaceState,
-                        "popup surface is not registered",
-                    );
+                    layer_invalid_state(&layer_surface, "popup surface is not registered");
                     return;
                 };
                 let Some(popup_record) = state.xdg_records.get(&popup_surface_id) else {
-                    layer_surface.post_error(
-                        zwlr_layer_surface_v1::Error::InvalidSurfaceState,
-                        "popup xdg_surface is not live",
-                    );
+                    layer_invalid_state(&layer_surface, "popup xdg_surface is not live");
                     return;
                 };
                 if popup_record.role_kind != XdgRoleKind::Popup
                     || popup_record.popup.as_ref().map(|p| p.id()) != Some(popup.id())
                 {
-                    layer_surface.post_error(
-                        zwlr_layer_surface_v1::Error::InvalidSurfaceState,
-                        "not a live xdg_popup for this surface",
-                    );
+                    layer_invalid_state(&layer_surface, "not a live xdg_popup for this surface");
                     return;
                 }
                 if popup_key.connection != layer_key.connection || popup_key == layer_key {
-                    layer_surface.post_error(
-                        zwlr_layer_surface_v1::Error::InvalidSurfaceState,
-                        "popup belongs to another client",
-                    );
+                    layer_invalid_state(&layer_surface, "popup belongs to another client");
                     return;
                 }
                 if popup_record.initial_configure_sent
                     || popup_record.configured
                     || state.committed_surfaces.contains(&popup_key)
                 {
-                    layer_surface.post_error(
-                        zwlr_layer_surface_v1::Error::InvalidSurfaceState,
-                        "popup was already committed",
-                    );
+                    layer_invalid_state(&layer_surface, "popup was already committed");
                     return;
                 }
                 let Some(node) = state.hierarchy.nodes.get(&popup_key) else {
-                    layer_surface.post_error(
-                        zwlr_layer_surface_v1::Error::InvalidSurfaceState,
-                        "popup hierarchy node is not live",
-                    );
+                    layer_invalid_state(&layer_surface, "popup hierarchy node is not live");
                     return;
                 };
                 let super::surface::NodeRole::Popup(popup_state) = &node.role else {
-                    layer_surface.post_error(
-                        zwlr_layer_surface_v1::Error::InvalidSurfaceState,
-                        "surface is not an xdg_popup",
-                    );
+                    layer_invalid_state(&layer_surface, "surface is not an xdg_popup");
                     return;
                 };
                 if node.parent.is_some() {
-                    layer_surface.post_error(
-                        zwlr_layer_surface_v1::Error::InvalidSurfaceState,
-                        "popup already has a parent",
-                    );
+                    layer_invalid_state(&layer_surface, "popup already has a parent");
                     return;
                 }
                 if popup_state.dismissed || node.mapped {
-                    layer_surface.post_error(
-                        zwlr_layer_surface_v1::Error::InvalidSurfaceState,
-                        "popup cannot be attached",
-                    );
+                    layer_invalid_state(&layer_surface, "popup cannot be attached");
                     return;
                 }
                 if let Err(reason) = state.ensure_layer_hierarchy_root(layer_key) {
-                    layer_surface
-                        .post_error(zwlr_layer_surface_v1::Error::InvalidSurfaceState, reason);
+                    layer_invalid_state(&layer_surface, reason);
                     return;
                 }
                 if let Err(reason) = state.hierarchy.attach_popup_parent(popup_key, layer_key) {
-                    layer_surface
-                        .post_error(zwlr_layer_surface_v1::Error::InvalidSurfaceState, reason);
+                    layer_invalid_state(&layer_surface, reason);
                     return;
                 }
                 state.bump_state_generation();
@@ -2762,10 +2697,7 @@ dispatch_request_destroyed!(
                     record.configured = true;
                 } else {
                     if let Some(record) = state.layer_records.get(&surface_id) {
-                        record.layer_surface.post_error(
-                            zwlr_layer_surface_v1::Error::InvalidSurfaceState,
-                            "invalid configure serial",
-                        );
+                        layer_invalid_state(&record.layer_surface, "invalid configure serial");
                     }
                 }
             }
@@ -2901,52 +2833,31 @@ dispatch_request_destroyed!(
                         SessionLockPhase::Engaging | SessionLockPhase::Locked
                     );
                 if data.rejected || !owner_matches {
-                    lock.post_error(
-                        ext_session_lock_v1::Error::InvalidUnlock,
-                        "session lock is not active",
-                    );
+                    lock_protocol_error(&lock, ext_session_lock_v1::Error::InvalidUnlock, "session lock is not active");
                     return;
                 }
                 if !output.is_alive() {
-                    lock.post_error(
-                        ext_session_lock_v1::Error::InvalidDestroy,
-                        "unknown or dead wl_output",
-                    );
+                    lock_protocol_error(&lock, ext_session_lock_v1::Error::InvalidDestroy, "unknown or dead wl_output");
                     return;
                 }
                 if state.surface_has_buffer_or_commit(&surface) {
-                    lock.post_error(
-                        ext_session_lock_v1::Error::AlreadyConstructed,
-                        "wl_surface already has a buffer attached or committed",
-                    );
+                    lock_protocol_error(&lock, ext_session_lock_v1::Error::AlreadyConstructed, "wl_surface already has a buffer attached or committed");
                     return;
                 }
                 if !surface_role_available(&surface, "ext_session_lock_surface_v1") {
-                    lock.post_error(
-                        ext_session_lock_v1::Error::Role,
-                        "wl_surface already has a role",
-                    );
+                    lock_protocol_error(&lock, ext_session_lock_v1::Error::Role, "wl_surface already has a role");
                     return;
                 }
                 let Some(slot) = crate::core::lock::output_slot_for_index(0) else {
-                    lock.post_error(
-                        ext_session_lock_v1::Error::InvalidDestroy,
-                        "no output slot",
-                    );
+                    lock_protocol_error(&lock, ext_session_lock_v1::Error::InvalidDestroy, "no output slot");
                     return;
                 };
                 if state.lock_outputs.contains_key(&slot) {
-                    lock.post_error(
-                        ext_session_lock_v1::Error::DuplicateOutput,
-                        "output already has a lock surface",
-                    );
+                    lock_protocol_error(&lock, ext_session_lock_v1::Error::DuplicateOutput, "output already has a lock surface");
                     return;
                 }
                 if state.lock_surface_records.len() >= super::MAX_LOCK_SURFACES {
-                    lock.post_error(
-                        ext_session_lock_v1::Error::InvalidUnlock,
-                        "lock surface limit reached",
-                    );
+                    lock_protocol_error(&lock, ext_session_lock_v1::Error::InvalidUnlock, "lock surface limit reached");
                     return;
                 }
                 let lock_surface = data_init.init(
@@ -3055,19 +2966,13 @@ dispatch_request!(
         } = &request
         {
             if surface.id() == parent.id() {
-                subcompositor.post_error(
-                    wl_subcompositor::Error::BadParent,
-                    "subsurface parent equals child",
-                );
+                subcompositor_bad_parent(&subcompositor, "subsurface parent equals child");
                 return;
             }
             let mut ancestor = Some(parent.clone());
             while let Some(current) = ancestor {
                 if current.id() == surface.id() {
-                    subcompositor.post_error(
-                        wl_subcompositor::Error::BadParent,
-                        "subsurface parent is a descendant",
-                    );
+                    subcompositor_bad_parent(&subcompositor, "subsurface parent is a descendant");
                     return;
                 }
                 ancestor = get_parent(&current);
