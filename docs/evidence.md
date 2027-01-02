@@ -22087,3 +22087,64 @@ no host devices, no Python). Artifacts are fresh under `lab/artifacts/`.
   count 242 vs reference 252; no live deployment/comparison/oracle refresh;
   heavy court binaries beyond lua-adapter-court updated/compiled but not run;
   clippy still has pre-existing unrelated diagnostics.
+
+## D315 — Bounded `wp_single_pixel_buffer_manager_v1` and `wp_cursor_shape_manager_v1` authority support
+
+- **Pinned provenance.** wayland-protocols 0.32.8 staging
+  `single-pixel-buffer-v1.xml` (1x1 buffer, premultiplied RGBA, clients use
+  viewporter to scale) and `cursor-shape-v1.xml` (manager v2, get_pointer,
+  get_tablet_tool_v2, `set_shape` serial must match latest enter or is ignored,
+  invalid enum raises `invalid_shape`); pinned Hyprland 0.57.2
+  `src/protocols/SinglePixel.cpp` (`size = {1,1}`, opaque when alpha >= 1,
+  texture DRM_FORMAT_ARGB8888), `src/protocols/CursorShape.cpp` (manager v2,
+  error when shape == 0 or >= 37), `src/managers/input/InputManager.cpp`
+  (shape event focus client check) and `src/managers/ProtocolManager.cpp`
+  (global versions single-pixel 1, cursor-shape 2). Smithay 0.7.1 provides
+  `SinglePixelBufferState`/`SinglePixelBufferUserData` and `rgba8888()`.
+- **Implemented.** `src/session/mod.rs` registers Smithay's single-pixel manager
+  global v1 in both session constructors, retains its state only for dispatch,
+  adds `cursor_shape` state and global (v2) in both constructors, and dispatches
+  both delegates; `src/session/wayland.rs` adds
+  `smithay::delegate_single_pixel_buffer!(SessionState)`. `snapshot::buffer_size`
+  (relocated from `mod.rs`; `mod.rs` 7,001 -> 6,983 lines for the
+  `authority_boundary` 7,000-line ceiling) returns `(1,1)` for single-pixel
+  buffers and SHM dimensions for SHM buffers. `create_snapshot` builds a 4-byte
+  `[b,g,r,a]` snapshot (Xrgb8888 when opaque, Argb8888 otherwise) through the
+  shared `solid_storage` helper after limit/budget checks; `commit_client_snapshot`
+  skips the mutable incremental SHM path for single-pixel buffers so a switch
+  from SHM drops the old mutable master and copies only 4 bytes. Existing
+  `wp_viewporter` nearest-neighbour destination scaling fills the layer tile.
+  `src/session/cursor_shape.rs` implements bounded `wp_cursor_shape_manager_v1`
+  v2: pointer/device association validation, inert dead/foreign/untracked
+  pointer and tablet-tool devices, 32 session-wide / 8 per-connection device
+  bounds, manager destroy no-op and device cleanup, shape validation 1..=36 with
+  `invalid_shape` error for invalid/0/>=37 values, and valid-shape acceptance
+  gated on the associated live pointer's nonzero enter serial matching the
+  request serial. Cursor image rendering is not implemented (same honest
+  limitation as `wl_pointer.set_cursor`).
+- **Tests added.** `tests/single_pixel_buffer.rs`
+  (`single_pixel_buffer_scales_via_viewport_and_copies_only_one_pixel`,
+  `single_pixel_buffer_toplevel_without_viewport_is_one_pixel_and_replaces_shm_snapshot`)
+  and `tests/cursor_shape.rs`
+  (`cursor_shape_global_v2_validates_serial_and_lifecycle`,
+  `cursor_shape_invalid_shape_raises_protocol_error`), plus the shared
+  `common::perf` tests compiled into each integration binary.
+- **Verification (bounded lab).** `./lab/run fmt` PASS (`fmt-1798885838`);
+  focused tests PASS (`shell-1798885845`): `authority_boundary` 15 passed/0
+  failed, `cursor_shape` 5/0, `single_pixel_buffer` 5/0; earlier focused run
+  also PASS `viewporter` 18/0, `alpha_modifier` 12/0, `relative_pointer` 9/0;
+  full `./lab/run test` (`test-1798885856`) 1,326 passed / 0 failed / 61 ignored;
+  `./lab/run budget` (`budget-1798886006`) `budget_verdict=PASS`: authority
+  53,006/53,300, renderer 2,399/2,400, adapter Rust 13,754/13,800, Lua shim
+  2,343/2,345, deployment 73,672/74,050, client presentation 3,174/3,300,
+  authority stripped 4,320,448/4,700,000 B, Lua adapter 1,081,160/1,220,000 B,
+  Hypr adapter 674,080/695,800 B, deployment stripped 6,075,688/6,650,000 B,
+  ready RSS 5,616/6,656 KiB, idle 0/0; consumer audit (`shell-1798886113`) PASS:
+  rows=107 citations=188 content_matches=107 citation_matches=188
+  evidence_symbols=55 uncovered_dynamic=0 uncovered_companion=0.
+- **Non-claims.** No cursor pixels or visual cursor rendering are claimed; no
+  accelerated renderer, DMA-BUF or physical presentation claim; no fresh
+  oracle/comparison/deployment run, so historical 18/71 `wayland-info` counts
+  and protocol interface hash remain stale; single-pixel lock surfaces still
+  require SHM dimensions and screencopy destinations remain SHM-only; heavy
+  courts not rerun; clippy pre-existing diagnostics unchanged.

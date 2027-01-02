@@ -16840,3 +16840,38 @@ IPC request coverage baseline (D224)
 - **Evidence.** See `docs/evidence.md` D314 and `docs/decisions.md` D314
   (unit, protocol/shim, real synthetic-input integration, full default suite
   1,316/0/61, real-Lua court 7/0, budget PASS, audit PASS).
+
+## 157. Bounded `wp_single_pixel_buffer_manager_v1` and `wp_cursor_shape_manager_v1` (D315)
+
+- **Single-pixel buffers.** `wp_single_pixel_buffer_manager_v1` is advertised
+  at version 1 (Smithay `SinglePixelBufferState` + delegate).
+  `create_u32_rgba_buffer` yields a 1x1 premultiplied buffer; authority
+  snapshots are exactly 4 bytes `[b,g,r,a]` (Xrgb8888 when opaque, Argb8888
+  otherwise), budget/limit checked before allocation and counted as one copy of
+  4 bytes. The existing viewporter destination scaling stretches the 1x1
+  snapshot through nearest-neighbour sampling to the placed destination tile; a
+  single-pixel buffer without a viewport destination keeps its true 1x1 surface
+  size. Single-pixel buffers are immutable per protocol: the incremental
+  mutable-SHM patch path is skipped and a surface switching from SHM replaces
+  its retained mutable master with a fresh 4-byte snapshot. Lock surfaces still
+  require committed buffer dimensions matching the output; screencopy
+  destinations remain writable SHM buffers only.
+- **Cursor shapes.** `wp_cursor_shape_manager_v1` is advertised at version 2.
+  `get_pointer` binds a `wp_cursor_shape_device_v1` only when the supplied
+  `wl_pointer` is live, same-connection and authority-tracked (otherwise the
+  device is inert with no protocol error); `get_tablet_tool_v2` creates an
+  inert device because no tablet protocol is advertised. Manager `destroy` is
+  a no-op and devices survive it. Bounds are 32 tracked devices session-wide
+  and 8 per connection; destroy, resource destruction and disconnect remove
+  tracks. `set_shape` accepts shapes 1..=36 (including v2 shapes 35/36) and
+  posts `invalid_shape` (code 1) on the device for unknown, 0 or >=37 values,
+  matching pinned Hyprland 0.57.2 `src/protocols/CursorShape.cpp`. A valid
+  shape is accepted only while the associated pointer record matches the
+  connection/pointer id and its latest `wl_pointer.enter` serial is nonzero and
+  equals the request serial (same gate as `wl_pointer.set_cursor`); stale or
+  unsolicited serials and dead pointers are ignored silently. Cursor image
+  rendering is not implemented (same honest limitation as
+  `wl_pointer.set_cursor`); no cursor pixels are claimed.
+- **Evidence.** See `docs/evidence.md` D315 and `docs/decisions.md` D315
+  (`tests/single_pixel_buffer.rs`, `tests/cursor_shape.rs`, full suite
+  1,326/0/61, budget PASS, audit PASS).

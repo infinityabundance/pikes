@@ -5,6 +5,8 @@
 use super::*;
 use crate::core::MAX_AGGREGATE_OUTPUT_SNAPSHOT_BYTES;
 use crate::RetainCompact;
+use smithay::wayland::shm::with_buffer_contents;
+use smithay::wayland::single_pixel_buffer::get_single_pixel_buffer;
 
 pub enum SnapshotStorage {
     Sealed(File),
@@ -261,8 +263,28 @@ pub(super) fn snapshot_reject_reason(reason: &str) -> SnapshotRejectReason {
         | "snapshot truncate failed"
         | "snapshot seal failed" => SnapshotRejectReason::OutputIo,
         other if other.starts_with("shm access:") => SnapshotRejectReason::ShmAccess,
+        "solid snapshot over limit" => SnapshotRejectReason::OverLimit,
+        other if other.starts_with("solid snapshot ") => SnapshotRejectReason::OutputIo,
         _ => SnapshotRejectReason::Other,
     }
+}
+
+/// Committed buffer dimensions for SHM and `wp_single_pixel_buffer_manager_v1`
+/// (always 1x1) buffers. Other buffer types return `None`.
+pub(super) fn buffer_size(buffer: &wl_buffer::WlBuffer) -> Option<(u32, u32)> {
+    if get_single_pixel_buffer(buffer).is_ok() {
+        return Some((1, 1));
+    }
+    with_buffer_contents(buffer, |_, _, data| {
+        if data.width <= 0 || data.height <= 0 {
+            return None;
+        }
+        u32::try_from(data.width)
+            .ok()
+            .zip(u32::try_from(data.height).ok())
+    })
+    .ok()
+    .flatten()
 }
 
 impl SessionState {
@@ -284,6 +306,36 @@ impl SessionState {
             },
         }
         self.flush_arena_retire();
+        if let Some([r, g, b, a]) = get_single_pixel_buffer(buffer)
+            .ok()
+            .map(|pixel| pixel.rgba8888())
+        {
+            let Some(len) = class.limit_for(1, 1) else {
+                return Err("solid snapshot over limit".to_string());
+            };
+            if live_bytes.saturating_add(len as u64) > budget_bytes {
+                return Err("aggregate snapshot budget exceeded".to_string());
+            }
+            let format = if a == u8::MAX {
+                PixelFormat::Xrgb8888
+            } else {
+                PixelFormat::Argb8888
+            };
+            let storage = self.solid_storage(1, 1, len, [b, g, r, a])?;
+            self.snapshot_bytes_copied = self.snapshot_bytes_copied.saturating_add(len as u64);
+            self.snapshots_created = self.snapshots_created.saturating_add(1);
+            self.snapshot_full_copies = self.snapshot_full_copies.saturating_add(1);
+            return Ok(SnapshotEntry {
+                storage,
+                class,
+                width: 1,
+                height: 1,
+                format,
+                damage: Vec::new(),
+                present_patch: None,
+                sent_epochs: BTreeSet::new(),
+            });
+        }
         let snapshots_in_memory = self.config.in_process_presenter;
         let transport = self.config.snapshot_transport;
         let copied = with_buffer_contents(
@@ -467,28 +519,34 @@ impl SessionState {
         live_bytes: u64,
         budget_bytes: u64,
     ) -> Result<(SnapshotId, u32, u32, PixelFormat), String> {
-        let target = self
-            .mutable_snapshots
-            .iter()
-            .find(|(surface, _)| *surface == key)
-            .and_then(|&(_, id)| {
-                if !self.snapshot_rewrite_allowed(key, id) {
-                    return None;
-                }
-                let entry = self.snapshots.get(&id)?;
-                if self
-                    .snapshot_patches
-                    .iter()
-                    .any(|(patched, _)| *patched == id)
-                    || self.core.scene.get(&key).map(|layer| layer.snapshot) != Some(id)
-                    || (self.config.wm_enabled && !self.wm.contains(key))
-                    || entry.class != crate::core::SnapshotClass::Client
-                    || !matches!(&entry.storage, SnapshotStorage::Mutable(_))
-                {
-                    return None;
-                }
-                Some((id, entry.width, entry.height, entry.format))
-            });
+        let target = if get_single_pixel_buffer(buffer).is_err() {
+            // A single-pixel buffer is immutable per protocol and carries no
+            // SHM mapping; skip the incremental master path and create a fresh
+            // 4-byte snapshot (dropping any retained SHM mutable master).
+            self.mutable_snapshots
+                .iter()
+                .find(|(surface, _)| *surface == key)
+                .and_then(|&(_, id)| {
+                    if !self.snapshot_rewrite_allowed(key, id) {
+                        return None;
+                    }
+                    let entry = self.snapshots.get(&id)?;
+                    if self
+                        .snapshot_patches
+                        .iter()
+                        .any(|(patched, _)| *patched == id)
+                        || self.core.scene.get(&key).map(|layer| layer.snapshot) != Some(id)
+                        || (self.config.wm_enabled && !self.wm.contains(key))
+                        || entry.class != crate::core::SnapshotClass::Client
+                        || !matches!(&entry.storage, SnapshotStorage::Mutable(_))
+                    {
+                        return None;
+                    }
+                    Some((id, entry.width, entry.height, entry.format))
+                })
+        } else {
+            None
+        };
         if let Some((id, width, height, format)) = target {
             let copied = with_buffer_contents(
                 buffer,
@@ -619,15 +677,47 @@ impl SessionState {
         if live_output_bytes.saturating_add(len as u64) > MAX_AGGREGATE_OUTPUT_SNAPSHOT_BYTES {
             return Err("internal snapshot budget exceeded".to_string());
         }
+        let storage = self.solid_storage(width, height, len, color)?;
+        let snapshot_id = SnapshotId(self.next_snapshot_id);
+        self.next_snapshot_id = self.next_snapshot_id.saturating_add(1);
+        self.snapshots.insert(
+            snapshot_id,
+            SnapshotEntry {
+                storage,
+                class: SnapshotClass::Output,
+                width,
+                height,
+                format: PixelFormat::Xrgb8888,
+                damage: Vec::new(),
+                present_patch: None,
+                sent_epochs: BTreeSet::new(),
+            },
+        );
+        self.snapshot_bytes_copied = self.snapshot_bytes_copied.saturating_add(len as u64);
+        self.snapshots_created = self.snapshots_created.saturating_add(1);
+        self.snapshot_full_copies = self.snapshot_full_copies.saturating_add(1);
+        Ok((snapshot_id, width, height))
+    }
+
+    /// Build authority storage for a solid-color snapshot (`width * height`
+    /// pixels, `len = width * height * 4`). Streaming transports write bounded
+    /// chunks instead of materializing a full-size temporary.
+    fn solid_storage(
+        &mut self,
+        width: u32,
+        height: u32,
+        len: usize,
+        color: [u8; 4],
+    ) -> Result<SnapshotStorage, String> {
         let row = (width as usize)
             .checked_mul(4)
             .ok_or_else(|| "internal row overflow".to_string())?;
-        let storage = if self.config.in_process_presenter {
+        if self.config.in_process_presenter {
             let mut pixels = vec![0u8; len];
             for chunk in pixels.as_chunks_mut::<4>().0 {
                 chunk.copy_from_slice(&color);
             }
-            SnapshotStorage::Memory(pixels)
+            Ok(SnapshotStorage::Memory(pixels))
         } else if self.config.snapshot_transport == SnapshotTransport::Arena {
             let mut row_pixels = vec![0u8; row];
             for chunk in row_pixels.as_chunks_mut::<4>().0 {
@@ -649,11 +739,11 @@ impl SessionState {
                 arena.free_slot(offset, alloc_len);
                 return Err(reason.to_string());
             }
-            SnapshotStorage::Arena {
+            Ok(SnapshotStorage::Arena {
                 offset,
                 alloc_len,
                 len,
-            }
+            })
         } else {
             // Stream a bounded chunk (<= ~1 MiB) instead of materializing the
             // full output frame in an authority temporary Vec.
@@ -667,11 +757,11 @@ impl SessionState {
                 pixel.copy_from_slice(&color);
             }
             let fd = memfd_create(
-                "pikes-lock-blank",
+                "pikes-solid-snapshot",
                 MemfdFlags::CLOEXEC | MemfdFlags::ALLOW_SEALING,
             )
-            .map_err(|e| format!("internal snapshot memfd: {e}"))?;
-            ftruncate(&fd, len as u64).map_err(|e| format!("internal snapshot truncate: {e}"))?;
+            .map_err(|e| format!("solid snapshot memfd: {e}"))?;
+            ftruncate(&fd, len as u64).map_err(|e| format!("solid snapshot truncate: {e}"))?;
             let file = File::from(fd);
             let mut y = 0usize;
             while y < height as usize {
@@ -679,34 +769,15 @@ impl SessionState {
                 let bytes = rows * row;
                 let offset = y * row;
                 file.write_all_at(&chunk[..bytes], offset as u64)
-                    .map_err(|e| format!("internal snapshot write: {e}"))?;
+                    .map_err(|e| format!("solid snapshot write: {e}"))?;
                 y += rows;
             }
             fcntl_add_seals(
                 &file,
                 SealFlags::SHRINK | SealFlags::GROW | SealFlags::WRITE | SealFlags::SEAL,
             )
-            .map_err(|e| format!("internal snapshot seal: {e}"))?;
-            SnapshotStorage::Sealed(file)
-        };
-        let snapshot_id = SnapshotId(self.next_snapshot_id);
-        self.next_snapshot_id = self.next_snapshot_id.saturating_add(1);
-        self.snapshots.insert(
-            snapshot_id,
-            SnapshotEntry {
-                storage,
-                class: SnapshotClass::Output,
-                width,
-                height,
-                format: PixelFormat::Xrgb8888,
-                damage: Vec::new(),
-                present_patch: None,
-                sent_epochs: BTreeSet::new(),
-            },
-        );
-        self.snapshot_bytes_copied = self.snapshot_bytes_copied.saturating_add(len as u64);
-        self.snapshots_created = self.snapshots_created.saturating_add(1);
-        self.snapshot_full_copies = self.snapshot_full_copies.saturating_add(1);
-        Ok((snapshot_id, width, height))
+            .map_err(|e| format!("solid snapshot seal: {e}"))?;
+            Ok(SnapshotStorage::Sealed(file))
+        }
     }
 }

@@ -24107,3 +24107,79 @@ Omarchy edit, no diagnose schema change (`field_count=76`), no minification.
   performance claim; heavy `omarchy_court`/`working-day_court`/`usability_court`/
   `perf_baseline` runs were not executed here (expectations updated and
   compiled; the default suite passes).
+
+## D315 — Bounded `wp_single_pixel_buffer_manager_v1` and `wp_cursor_shape_manager_v1` authority support
+
+- **Decision.** Advertise and implement the two remaining required_app_interop
+  Wayland globals that the existing bounded authority can support truthfully:
+  `wp_single_pixel_buffer_manager_v1` v1 (staging single-pixel-buffer) and
+  `wp_cursor_shape_manager_v1` v2 (staging cursor-shape). Both are standard
+  ecosystem protocols used by real toolkits and shell surfaces; neither adds
+  Hyprland syntax to the authority and no new dependency or crate is added
+  (`wayland-protocols 0.32.8` and Smithay 0.7.1 already expose both).
+- **Single-pixel buffer.** `SessionState` registers Smithay
+  `SinglePixelBufferState` (global v1) beside the shm/compositor globals in both
+  session constructors and `smithay::delegate_single_pixel_buffer!` in
+  `wayland.rs`; `BufferHandler` already exists. `snapshot::buffer_size` (moved
+  from `mod.rs` so the orchestration file stays below the 7,000-line
+  `authority_boundary` ceiling: 7,001 -> 6,983 lines) recognises SHM and
+  single-pixel buffers (`1x1`) and returns `None` for unsupported buffer types.
+  `create_snapshot` handles a single-pixel buffer before the SHM closure:
+  Smithay's 32-bit premultiplied `rgba8888()` values become little-endian ARGB
+  bytes `[b,g,r,a]` (format `Xrgb8888` when opaque `a == 255`, otherwise
+  `Argb8888`), class limit and aggregate budget are checked before allocation,
+  and a 4-byte snapshot is created through the refactored `solid_storage`
+  helper (memory / arena slot / sealed memfd; `create_internal_solid_snapshot`
+  reuses the same helper). Counters record 4 copied bytes and one full snapshot,
+  never a destination-sized copy. `commit_client_snapshot` skips the mutable
+  incremental SHM patch path for immutable single-pixel buffers; a surface
+  switching from SHM drops its retained mutable master and emits a fresh 4-byte
+  snapshot. The existing `wp_viewporter` path scales the 1x1 snapshot through
+  the software composer's nearest-neighbour destination mapping; without a
+  viewport destination the true 1x1 surface size is exposed.
+- **Cursor shape.** `src/session/cursor_shape.rs` advertises
+  `wp_cursor_shape_manager_v1` v2 with a bounded custom handler (Pikes' seat is
+  its own implementation, not Smithay `SeatState`). `get_pointer` creates a
+  device associated with a live same-connection tracked `wl_pointer`; dead,
+  foreign or untracked pointers leave the new device inert without a protocol
+  error. `get_tablet_tool_v2` creates an inert device because Pikes advertises
+  no tablet protocol. Manager and device bounds are 32 session-wide and 8 per
+  connection, with manager `destroy` a no-op, devices surviving manager
+  destroy, and device destroy/resource destruction/client disconnect cleaning
+  records. `set_shape` accepts shapes 1..=36 (including v2 shapes 35/36) and
+  posts `invalid_shape` (code 1) on `wp_cursor_shape_device_v1` for unknown,
+  zero or >=37 values, matching pinned Hyprland 0.57.2
+  `src/protocols/CursorShape.cpp`. A valid shape is accepted only when the
+  associated pointer record still matches the device connection/pointer id and
+  its latest `wl_pointer.enter` serial is nonzero and equals the request serial
+  (the same gate as `wl_pointer.set_cursor`); stale/unsolicited serials and
+  devices whose pointer has gone away are ignored silently per protocol.
+- **Acceptance.** New default-suite integration files
+  `tests/single_pixel_buffer.rs` (layer-shell 96x64 opaque single-pixel + viewport
+  pixel-exact output, 4-byte snapshot delta, premultiplied semi-transparent
+  blend over background exact pixels, manager destroy/rebind and pre-destroy
+  buffer reuse; toplevel without viewport true 1x1 output replacing a retained
+  SHM snapshot) and `tests/cursor_shape.rs` (v2 global, pre-enter/stale serial
+  ignore, valid serial accept, manager destroy and rebind, v2 shape 36, invalid
+  shape 0 and 37 protocol errors with disconnect cleanup). Fresh bounded-lab
+  gates: fmt PASS (`fmt-1798885838`); focused tests PASS
+  (`shell-1798885845`: authority_boundary 15/0, cursor_shape 5/0,
+  single_pixel_buffer 5/0; earlier focused run also passed viewporter 18/0,
+  alpha_modifier 12/0, relative_pointer 9/0); full `./lab/run test`
+  (`test-1798885856`) 1,326 passed / 0 failed / 61 ignored; budget
+  (`budget-1798886006`) `budget_verdict=PASS`: authority 53,006/53,300, renderer
+  2,399/2,400, adapter Rust 13,754/13,800, Lua shim 2,343/2,345, deployment
+  73,672/74,050, authority stripped 4,320,448/4,700,000 B, Lua adapter
+  1,081,160/1,220,000 B, Hypr adapter 674,080/695,800 B, deployment stripped
+  6,075,688/6,650,000 B, ready RSS 5,616/6,656 KiB, idle 0/0; consumer audit
+  (`shell-1798886113`) PASS rows=107 citations=188 content_matches=107
+  citation_matches=188 evidence_symbols=55 uncovered 0/0.
+- **Non-claims.** Cursor image rendering remains unimplemented (no cursor
+  pixels or visual cursor effect are claimed; this matches the existing
+  `wl_pointer.set_cursor` limitation); no fresh oracle/comparison/deployment
+  refresh or differential protocol-count evidence was run, so historical
+  `wayland-info` counts remain stale and no Verified-parity classification is
+  changed; single-pixel lock surfaces still require SHM buffer dimensions
+  matching the output; screencopy destination buffers remain writable SHM only;
+  software-headless path only; heavy courts beyond the default suite were not
+  rerun; clippy retains pre-existing unrelated diagnostics.

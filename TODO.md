@@ -4838,6 +4838,35 @@ claim without evidence. Keep classifications honest and the authority razor-thin
   ordered record each) and needs a fresh live comparison run; heavy
   `omarchy_court`/`working_day_court`/`usability_court`/`perf_baseline`
   expectations updated/compiled but not run in this increment.
+  **D315 bounded `wp_single_pixel_buffer_manager_v1` (v1) and
+  `wp_cursor_shape_manager_v1` (v2):** the authority now advertises both
+  remaining required_app_interop protocol globals. Single-pixel buffers are
+  accepted as 1x1 authority snapshots of exactly 4 bytes (premultiplied ARGB,
+  XRGB when opaque) via shared `solid_storage`, skip the mutable incremental
+  SHM path, and scale through existing `wp_viewporter` nearest-neighbour
+  destination mapping; opaque/semi-transparent pixel-exact output and
+  no-full-copy counters are tested in `tests/single_pixel_buffer.rs` (including
+  switching from a retained SHM snapshot). `src/session/cursor_shape.rs`
+  implements bounded v2 manager/device state: live same-connection tracked
+  pointer binding, inert tablet/invalid-pointer devices, 32/8 bounds, manager
+  destroy no-op, shape 1..=36 validation with Hyprland-0.57.2-matching
+  `invalid_shape` error for 0/>=37, and valid-shape acceptance gated on the
+  nonzero enter serial of the associated live pointer; tests in
+  `tests/cursor_shape.rs`. Cursor image rendering remains unimplemented (same
+  as `wl_pointer.set_cursor`) and is not claimed; no oracle/comparison live
+  refresh yet (historical 18/71 protocol counts remain stale; protocol rows are
+  presence-ready, not Verified parity). Relocated `buffer_size` to `snapshot.rs`
+  to keep `src/session/mod.rs` at 6,983 lines under its 7,000-line court ceiling.
+  Fresh gates: fmt PASS (`fmt-1798885838`), full suite 1,326/0/61
+  (`test-1798885856`), focused `authority_boundary`/`cursor_shape`/
+  `single_pixel_buffer` 15/0, 5/0, 5/0 (`shell-1798885845`), budget PASS
+  (`budget-1798886006`: authority 53,006/53,300, adapter Rust 13,754/13,800, Lua
+  shim 2,343/2,345, deployment 73,672/74,050, authority stripped
+  4,320,448/4,700,000 B, deployment stripped 6,075,688/6,650,000 B, RSS
+  5,616/6,656 KiB), audit PASS (`shell-1798886113`, rows=107 citations=188
+  uncovered 0/0). Remaining limitations: cursor image rendering, single-pixel
+  lock/screencopy destination restrictions, software-headless path only, no
+  fresh differential protocol run.
 - [ ] **Full-resolution real applications and capture.** Prove at 1440p, 4K and
   5K with real full-screen GTK, Qt, Chromium, wallpaper layer surfaces and
   multiple tiled/overlapping windows, plus capture, resizing, renderer recovery

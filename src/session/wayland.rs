@@ -3079,4 +3079,5 @@ smithay::reexports::wayland_server::delegate_dispatch!(SessionState: [wl_surface
 smithay::reexports::wayland_server::delegate_dispatch!(SessionState: [wl_callback::WlCallback: ()] => CompositorState);
 smithay::reexports::wayland_server::delegate_global_dispatch!(SessionState: [wl_subcompositor::WlSubcompositor: ()] => CompositorState);
 smithay::delegate_shm!(SessionState);
+smithay::delegate_single_pixel_buffer!(SessionState);
 smithay::delegate_output!(SessionState);

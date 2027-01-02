@@ -18,6 +18,7 @@ mod alpha_modifier;
 mod capture;
 mod control;
 mod control_plane;
+mod cursor_shape;
 mod damage;
 mod exec;
 mod ext_foreign_toplevel;
@@ -101,7 +102,8 @@ use smithay::wayland::compositor::{
 };
 use smithay::wayland::foreign_toplevel_list::ForeignToplevelListState;
 use smithay::wayland::output::OutputManagerState;
-use smithay::wayland::shm::{with_buffer_contents, ShmState};
+use smithay::wayland::shm::ShmState;
+use smithay::wayland::single_pixel_buffer::SinglePixelBufferState;
 use smithay::wayland::xdg_activation::XdgActivationState;
 use wayland_protocols::ext::session_lock::v1::server::ext_session_lock_surface_v1::{
     self, ExtSessionLockSurfaceV1,
@@ -1149,6 +1151,7 @@ pub struct SessionState {
     pub(crate) selection: selection::SelectionState,
     pub(crate) shortcuts_inhibit: shortcuts_inhibit::ShortcutsInhibitState,
     pub(crate) relative_pointer: relative_pointer::RelativePointerState,
+    pub(crate) cursor_shape: cursor_shape::CursorShapeState,
     pub(crate) pointer_constraints: pointer_constraints::PointerConstraintsState,
     pub(crate) screencopy: screencopy::ScreencopyState,
     pub(crate) virtual_pointer: virtual_pointer::VirtualPointerState,
@@ -3400,6 +3403,7 @@ impl SessionState {
             self.forget_focus_grab_connection(connection);
             retain_other_connections(&mut self.shortcuts_inhibit.inhibitors, connection);
             retain_other_connections(&mut self.relative_pointer.records, connection);
+            retain_other_connections(&mut self.cursor_shape.devices, connection);
             self.forget_pointer_constraints_connection(connection);
             retain_other_connections(&mut self.virtual_pointer.pointers, connection);
             retain_other_connections(&mut self.presentation.records, connection);
@@ -3978,19 +3982,6 @@ impl SessionState {
         );
     }
 
-    fn shm_buffer_size(buffer: &wl_buffer::WlBuffer) -> Option<(u32, u32)> {
-        with_buffer_contents(buffer, |_, _, data| {
-            if data.width <= 0 || data.height <= 0 {
-                return None;
-            }
-            u32::try_from(data.width)
-                .ok()
-                .zip(u32::try_from(data.height).ok())
-        })
-        .ok()
-        .flatten()
-    }
-
     fn on_lock_surface_commit(
         &mut self,
         surface: &wl_surface::WlSurface,
@@ -4019,7 +4010,7 @@ impl SessionState {
         }
         let new_buffer = matches!(buffer, Some(BufferAssignment::NewBuffer(_)));
         let buffer_size = match &buffer {
-            Some(BufferAssignment::NewBuffer(buffer)) => Self::shm_buffer_size(buffer),
+            Some(BufferAssignment::NewBuffer(buffer)) => snapshot::buffer_size(buffer),
             _ => None,
         };
         let validation = if new_buffer && buffer_size.is_none() {
@@ -4855,7 +4846,7 @@ impl SessionState {
         self.committed_surfaces.insert(key);
         let (buffer, callbacks, damage) = damage::take_surface_commit_state(surface);
         let viewport_buffer = match &buffer {
-            Some(BufferAssignment::NewBuffer(buffer)) => Self::shm_buffer_size(buffer),
+            Some(BufferAssignment::NewBuffer(buffer)) => snapshot::buffer_size(buffer),
             Some(BufferAssignment::Removed) => None,
             None => self
                 .core
@@ -5800,6 +5791,7 @@ pub fn run_session(mut config: SessionConfig) -> Result<(), String> {
     };
     let compositor_state = CompositorState::new::<SessionState>(&dh);
     let shm_state = ShmState::new::<SessionState>(&dh, []);
+    let _single_pixel_buffer = SinglePixelBufferState::new::<SessionState>(&dh);
     let activation = XdgActivationState::new::<SessionState>(&dh);
     let ext_foreign_toplevel_list = ForeignToplevelListState::new::<SessionState>(&dh);
     let _xdg_wm_base_global = dh.create_global::<SessionState, XdgWmBase, ()>(3, ());
@@ -5827,6 +5819,7 @@ pub fn run_session(mut config: SessionConfig) -> Result<(), String> {
     alpha_modifier::create_global(&dh);
     hyprland_surface::create_global(&dh);
     viewporter::create_global(&dh);
+    cursor_shape::create_global(&dh);
     fractional_scale::create_global(&dh);
     output_power::create_global(&dh);
     xdg_dialog::create_global(&dh);
@@ -5898,6 +5891,7 @@ pub fn run_session(mut config: SessionConfig) -> Result<(), String> {
         selection: selection::SelectionState::default(),
         shortcuts_inhibit: shortcuts_inhibit::ShortcutsInhibitState::default(),
         relative_pointer: relative_pointer::RelativePointerState::default(),
+        cursor_shape: cursor_shape::CursorShapeState::default(),
         pointer_constraints: pointer_constraints::PointerConstraintsState::default(),
         screencopy: screencopy::ScreencopyState::default(),
         virtual_pointer: virtual_pointer::VirtualPointerState::default(),
@@ -6459,6 +6453,7 @@ mod tests {
         let arena = Some(AuthorityArena::create(capacity).expect("unit arena"));
         let compositor_state = CompositorState::new::<SessionState>(&dh);
         let shm_state = ShmState::new::<SessionState>(&dh, []);
+        let _single_pixel_buffer = SinglePixelBufferState::new::<SessionState>(&dh);
         let activation = XdgActivationState::new::<SessionState>(&dh);
         let ext_foreign_toplevel_list = ForeignToplevelListState::new::<SessionState>(&dh);
         shortcuts_inhibit::create_global(&dh);
@@ -6471,6 +6466,7 @@ mod tests {
         alpha_modifier::create_global(&dh);
         hyprland_surface::create_global(&dh);
         viewporter::create_global(&dh);
+        cursor_shape::create_global(&dh);
         fractional_scale::create_global(&dh);
         output_power::create_global(&dh);
         lock_notify::create_global(&dh);
@@ -6528,6 +6524,7 @@ mod tests {
             selection: selection::SelectionState::default(),
             shortcuts_inhibit: shortcuts_inhibit::ShortcutsInhibitState::default(),
             relative_pointer: relative_pointer::RelativePointerState::default(),
+            cursor_shape: cursor_shape::CursorShapeState::default(),
             pointer_constraints: pointer_constraints::PointerConstraintsState::default(),
             screencopy: screencopy::ScreencopyState::default(),
             virtual_pointer: virtual_pointer::VirtualPointerState::default(),
