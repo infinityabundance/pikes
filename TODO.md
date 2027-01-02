@@ -4736,6 +4736,34 @@ claim without evidence. Keep classifications honest and the authority razor-thin
   Implemented / 12 Partial / 10 Missing / 0 Verified parity. Non-claims: no
   DRM presenter, no live nested-session status observation, compact JSON
   whitespace not matched to upstream.
+  **D308 legacy `keyword`/`seterror` pinned refusal parity (Q31–Q34):** pinned
+  Hyprland 0.57.2 has a Lua-only config and registers no `keyword` IPC command
+  (`src/ipc/s1/Commands.cpp`); unmatched requests return exact
+  `unknown request` (`src/ipc/s1/S1.cpp`) and `hyprctl` prints the reply with
+  exit 0, while `seterror disable` destroys the error overlay and returns
+  `ok` (`dispatchSeterror`). Pikes adds one closed
+  `Command::ForwardRequest(String)` used only by bounded legacy `keyword`
+  (>=2 arguments) and exact plain `seterror disable` parsers; the shim
+  forwards through the real adapter socket (missing socket still fails
+  closed), the adapter maps exact plain `seterror disable` to `ok` and keeps
+  `keyword ...`/`j/seterror disable` as `unknown request`, and malformed
+  forms stay rejected. Inventory Q31–Q34 move Missing → Partial
+  (`yes/yes/partial/n/a/n/a`): exact reference reply/exit matched, but no
+  keyword mutation, cursor visibility state or error-overlay display is
+  claimed. Manifest: 85 Implemented / 16 Partial / 6 Missing / 0 Verified
+  parity. Tests:
+  `hypr_ipc_adapter::hyprctl_legacy_keyword_and_seterror_match_pinned_reference_refusal`
+  plus `hyprctl::tests` parsing/rejection unit test. Adapter Rust 13,432/13,450
+  (+11); authority/renderer/Lua shim unchanged. Fresh verification: fmt PASS
+  (`fmt-1798877710`); focused (`shell-1798877715`): hypr_ipc_adapter 58/0,
+  pikes-compat-hypr 51/0; full `./lab/run test` 1,300/0/61
+  (`test-1798877726`); budget PASS (`budget-1798877805`): authority 52,371,
+  renderer 2,399, adapter 13,432, deployment 72,715, stripped authority
+  4,257,544 B, deployment stripped 5,989,848 B, RSS 5,248, idle 0/0; audit
+  PASS (`shell-1798877805`, rows=107 evidence_symbols=54). Non-claims: no
+  keyword mutation/cursor visibility/error overlay, no `seterror`
+  colour/message form, pinned too-few-arguments message not matched, no live
+  differential run.
 - [ ] **Full-resolution real applications and capture.** Prove at 1440p, 4K and
   5K with real full-screen GTK, Qt, Chromium, wallpaper layer surfaces and
   multiple tiled/overlapping windows, plus capture, resizing, renderer recovery

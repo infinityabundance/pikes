@@ -661,6 +661,7 @@ fn handle_request(
                 }
             }
         }
+        Request::SeterrorDisable => "ok".to_string(),
         Request::Unknown => {
             logger.log("event request_unknown");
             "unknown request".to_string()
@@ -1863,6 +1864,9 @@ fn execute_shim(command: hyprctl::Command, instance: Option<&str>) -> Result<Str
             let path = resolve(false)?;
             let request = format!("dispatch {expression}");
             shim_checked(&path, &request, "dispatch", |response| response == "ok")
+        }
+        hyprctl::Command::ForwardRequest(request) => {
+            Ok(shim_request_text(&resolve(false)?, &request)?)
         }
         hyprctl::Command::WorkspaceMode { workspace, mode } => {
             shim_eval_line(&format!("workspace_mode {workspace} {}\n", mode.as_str()))

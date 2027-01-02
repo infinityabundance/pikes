@@ -16703,3 +16703,64 @@ IPC request coverage baseline (D224)
   adapter path plus plain/JSON `hyprctl status`), `src/compat_adapter/hypr_ipc.rs`
   unit tests (`status_json`/`status_plain` mapping and strict backend parsing),
   and the Q01 row in `lab/compat-requirements/ipc-consumer-requests.tsv`.
+
+## 154. Legacy `keyword`/`seterror` pinned refusal parity (D308)
+
+- **Pinned reference.** Hyprland 0.57.2 commit
+  `11cbc6c577b84ffb1edf4df3fc5b6128c3ae6947`:
+  - `src/ipc/s1/Commands.cpp` `registerBuiltinCommands` registers
+    `seterror` (prefix) and `switchxkblayout`, but there is **no** `keyword`
+    command at all; 0.57.2 uses a Lua-only config manager
+    (`src/config/ConfigManager.cpp` only creates `Lua::CConfigManager`).
+  - `src/ipc/s1/S1.cpp::dispatchSingle` returns the exact string
+    `unknown request` when no command matches.
+  - `src/ipc/s1/Commands.cpp::dispatchSeterror`: vars `["seterror",
+    "disable"]` (size 2) calls `ErrorOverlay::overlay()->destroy()` and
+    returns `ok`; a two-token non-`disable` value returns
+    `var 1 not color or disable`; `seterror <color> <text...>` creates an
+    error overlay and returns `ok`.
+  - `hyprctl/src/main.cpp`: `/keyword` calls `request(fullRequest, 2)` and
+    `/seterror` calls `request(fullRequest, 1)`. `request()` prints the reply
+    to stdout and returns 0 unless the reply starts with `error:` (it only
+    checks `minArgs` before sending). Therefore
+    `hyprctl keyword misc:disable_autoreload true`,
+    `hyprctl keyword debug:suppress_errors true` and
+    `hyprctl keyword cursor:invisible false` all print exactly
+    `unknown request\n` with exit code 0; `hyprctl seterror disable` prints
+    `ok\n` with exit code 0.
+- **Exact shim/adapter behaviour.** `src/compat_adapter/hyprctl.rs` adds one
+  generic `Command::ForwardRequest(String)` variant (not a catch-all
+  passthrough) used only by two bounded parsers: plain two-token
+  `seterror disable`, and `keyword` with at least two arguments (a `-j` flag
+  is accepted and ignored for the request text, matching pinned `/j/keyword`
+  refusal). Both forward the exact re-joined validated words. Every other
+  `seterror` form, `keyword` with fewer than two arguments, duplicate flags,
+  control characters and oversized/malformed arguments stay rejected with
+  bounded stderr, nonzero exit and no stdout. `src/compat_adapter/hypr_ipc.rs`
+  classifies only plain `seterror disable` as `Request::SeterrorDisable`;
+  `keyword ...`, `j/seterror disable` and other `seterror` forms remain
+  `Request::Unknown` (adapter replies `unknown request`).
+  `src/bin/pikes-compat-hypr.rs` maps `Request::SeterrorDisable` to the exact
+  reply `ok` (Pikes has no Hyprland error overlay state to destroy) and the
+  shim forwards `ForwardRequest` through the real adapter socket, printing the
+  adapter's exact reply with exit 0; a missing adapter socket still fails
+  closed.
+- **Tests.** `tests/hypr_ipc_adapter.rs`
+  `hyprctl_legacy_keyword_and_seterror_match_pinned_reference_refusal`
+  launches a real authority, real `pikes-compat-hypr` adapter and real
+  `hyprctl` symlink, asserting: `seterror disable` via shim exits 0 with
+  stdout `ok\n`, empty stderr and raw adapter reply `ok`; the three `keyword`
+  forms via shim exit 0 with stdout `unknown request\n`, empty stderr and raw
+  adapter reply `unknown request`; the authority `omarchy-state` snapshot is
+  byte-identical before/after each form; malformed `seterror`/`keyword` forms
+  remain fail-closed with no stdout. `src/compat_adapter/hyprctl.rs` adds a
+  focused unit test for the exact request parsing and rejection of unsupported
+  forms. Inventory rows Q31-Q34 move to `Partial` (never silent no-op
+  acceptance and never Verified parity).
+- **Non-claims.** No `keyword` mutation (including `cursor:invisible` cursor
+  visibility state) is implemented; no error overlay is displayed, created or
+  destroyed and the `seterror <color> <text...>` form is not accepted; the
+  pinned `Not enough arguments` message for fewer than two `keyword` arguments
+  is not matched (that form is not in the consumer inventory); no differential
+  live run against the pinned Hyprland binary was performed; no Lua shim,
+  authority or renderer change is made.

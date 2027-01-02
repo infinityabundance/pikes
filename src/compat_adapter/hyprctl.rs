@@ -57,7 +57,13 @@
 //!   only for index 0 of a configured single layout; other indices, unknown
 //!   devices, missing/multi-layout keymaps and authority absence fail closed
 //!   with a bounded error.
-//! * `hyprctl hyprsunset ...`, `keyword`, `reload`, malformed `eval` strings,
+//! * `seterror disable` (plain only) and legacy `keyword <opt> <value>` forms
+//!   are forwarded as the re-joined bounded words; the pinned 0.57.2 Lua-only
+//!   config registers no `keyword` command, so the adapter returns the exact
+//!   pinned `unknown request` (`seterror disable` returns `ok` with no overlay
+//!   state). Other `seterror` forms and `keyword` with fewer than two arguments
+//!   remain rejected.
+//! * `hyprctl hyprsunset ...`, `reload`, malformed `eval` strings,
 //!   `instances`, plain `activeworkspace`/`activewindow`, `layers`,
 //!   `monitors all`, arbitrary option names and malformed/oversized arguments
 //!   are rejected explicitly (nonzero exit, bounded stderr, no stdout, no
@@ -226,6 +232,7 @@ pub enum Command {
     Version { json: bool },
     Reload,
     ConfigErrors,
+    ForwardRequest(String),
 }
 
 fn json_only(json: bool) -> Result<(), ShmError> {
@@ -572,6 +579,12 @@ pub fn parse_args(args: &[String]) -> Result<Command, ShmError> {
                 return Err(ShmError::Usage);
             }
             Ok(Command::Dispatch(words[1..].join(" ")))
+        }
+        // Legacy `keyword`/`seterror` forms forward the exact re-joined validated
+        // words to the adapter's pinned refusal/no-state reply.
+        "keyword" if words.len() >= 3 => Ok(Command::ForwardRequest(words.join(" "))),
+        "seterror" if !json && words.len() == 2 && words[1] == "disable" => {
+            Ok(Command::ForwardRequest(words.join(" ")))
         }
         "switchxkblayout" => {
             plain_only(json)?;
@@ -1325,6 +1338,51 @@ mod tests {
     }
 
     #[test]
+    fn parses_legacy_keyword_and_seterror_pinned_refusal_requests() {
+        assert_eq!(
+            parse_args(&args(&["seterror", "disable"])),
+            Ok(Command::ForwardRequest("seterror disable".to_string()))
+        );
+        for (raw, request) in [
+            (
+                vec!["keyword", "misc:disable_autoreload", "true"],
+                "keyword misc:disable_autoreload true",
+            ),
+            (
+                vec!["keyword", "debug:suppress_errors", "true"],
+                "keyword debug:suppress_errors true",
+            ),
+            (
+                vec!["keyword", "cursor:invisible", "false"],
+                "keyword cursor:invisible false",
+            ),
+            (
+                vec!["-j", "keyword", "cursor:invisible", "false"],
+                "keyword cursor:invisible false",
+            ),
+        ] {
+            assert_eq!(
+                parse_args(&args(&raw)),
+                Ok(Command::ForwardRequest(request.to_string())),
+                "legacy keyword form {raw:?}"
+            );
+        }
+        for raw in [
+            vec!["keyword"],
+            vec!["keyword", "misc:disable_autoreload"],
+            vec!["seterror"],
+            vec!["seterror", "extra"],
+            vec!["seterror", "disable", "extra"],
+            vec!["-j", "seterror", "disable"],
+        ] {
+            assert!(
+                parse_args(&args(&raw)).is_err(),
+                "must reject malformed legacy form {raw:?}"
+            );
+        }
+    }
+
+    #[test]
     fn parses_switchxkblayout_forms_and_rejects_malformed_forms() {
         assert_eq!(
             parse_args(&args(&["switchxkblayout", "all", "0"])),
@@ -1394,7 +1452,6 @@ mod tests {
             vec!["-j", "getoption", "general:gaps_in"],
             vec!["-j", "getoption", "input:kb_options"],
             vec!["-j", "switchxkblayout", "all", "0"],
-            vec!["keyword", "cursor:invisible", "false"],
             vec!["reload", "extra"],
             vec!["-j", "reload"],
             vec!["configerrors", "extra"],

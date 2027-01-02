@@ -23690,3 +23690,55 @@ Omarchy edit, no diagnose schema change (`field_count=76`), no minification.
   mapping was unit/integration tested, not observed in a live nested session;
   compact JSON whitespace is not claimed byte-identical to upstream's
   formatter; `requirements-v3.tsv`, `lab/budgets.env` and ceilings untouched.
+
+## D308 — Legacy `keyword`/`seterror` pinned refusal parity (Q31–Q34)
+
+- **Decision.** Pinned Hyprland 0.57.2
+  (`11cbc6c577b84ffb1edf4df3fc5b6128c3ae6947`) has a Lua-only config manager
+  and registers **no** `keyword` IPC command: `src/ipc/s1/Commands.cpp`
+  `registerBuiltinCommands` lists `seterror` but not `keyword`, and
+  `src/ipc/s1/S1.cpp::dispatchSingle` returns the exact string
+  `unknown request`. `hyprctl/src/main.cpp` forwards `/keyword` with
+  `request(fullRequest, 2)` and `/seterror` with `request(fullRequest, 1)`,
+  prints the reply and exits 0 unless it starts with `error:`. Therefore
+  `hyprctl keyword <opt> <value>` prints `unknown request` (exit 0) and
+  `hyprctl seterror disable` prints `ok` (exit 0) on the pinned reference.
+  The Pikes shim now forwards bounded legacy `keyword` (at least two
+  arguments) and exact plain `seterror disable` requests to the real adapter
+  socket through one closed `Command::ForwardRequest(String)` variant (not a
+  catch-all passthrough). The adapter classifies only exact plain
+  `seterror disable` as `Request::SeterrorDisable` and replies `ok` (Pikes has
+  no Hyprland error overlay to destroy); `keyword ...`, `j/seterror disable`
+  and other `seterror` forms remain `Request::Unknown` (`unknown request`).
+  Malformed/other `seterror` forms and `keyword` with fewer than two
+  arguments stay rejected nonzero with no stdout.
+- **Inventory.** Q31 `keyword misc:disable_autoreload <bool>`, Q32
+  `keyword debug:suppress_errors <bool>`, Q33 `keyword cursor:invisible
+  false` and Q34 `seterror disable` move Missing → Partial with dimensions
+  `yes/yes/partial/n/a/n/a`: the exact pinned reply and exit are now matched,
+  but no legacy keyword mutation, cursor visibility state or error-overlay
+  display is implemented (never a silent no-op acceptance and never claimed
+  as Verified parity). Inventory: 85 Implemented / 16 Partial / 6 Missing / 0
+  Verified parity.
+- **Consolidation/budget.** Adapter Rust 13,421 → 13,432/13,450 (+11 lines);
+  authority, renderer, Lua shim, nested presenter and client presentation
+  unchanged.
+- **Acceptance.** New real-session integration test
+  `tests/hypr_ipc_adapter.rs::hyprctl_legacy_keyword_and_seterror_match_pinned_reference_refusal`
+  asserting shim exit/stdout/stderr, raw adapter replies and byte-identical
+  `omarchy-state` before/after; new `hyprctl::tests` unit test for exact
+  parsing/rejections. Fresh orchestrator gates: fmt PASS
+  (`fmt-1798877710`); focused (`shell-1798877715`): `hypr_ipc_adapter` 58/0,
+  `pikes-compat-hypr` 51/0; full `./lab/run test` (`test-1798877726`)
+  1,300 passed / 0 failed / 61 ignored; budget PASS (`budget-1798877805`):
+  authority 52,371/52,400, renderer 2,399/2,400, adapter 13,432/13,450,
+  deployment 72,715/72,800, stripped authority 4,257,544/4,700,000 B,
+  deployment stripped 5,989,848/6,650,000 B, RSS 5,248/6,656 KiB, idle 0/0;
+  consumer audit PASS (`shell-1798877805`, rows=107 citations=188
+  content_matches=107 citation_matches=188 evidence_symbols=54 uncovered 0/0).
+- **Non-claims.** No `keyword` mutation, cursor visibility state, or error
+  overlay create/display/destroy; `seterror <color> <text...>` is not
+  accepted; the pinned `Not enough arguments` message for fewer than two
+  `keyword` arguments is not matched (not in the inventory); no live
+  differential run against the pinned Hyprland binary; `requirements-v3.tsv`,
+  `lab/budgets.env` and ceilings untouched.

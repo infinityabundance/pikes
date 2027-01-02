@@ -8330,3 +8330,91 @@ fn hypr_ipc_dpms_monitor_status_tracks_authority_state() {
     adapter.kill();
     sess.quit();
 }
+
+#[test]
+fn hyprctl_legacy_keyword_and_seterror_match_pinned_reference_refusal() {
+    let mut sess = SessionProc::launch_wm(1000, 3000, None);
+    sess.wait_epoch_running(1, T);
+    let xdg = create_private_xdg(&sess);
+    let signature = format!("hypr-legacy-{}", std::process::id());
+    let mut adapter = AdapterProc::spawn(&sess, &xdg, &signature);
+    let link = create_hyprctl_symlink(&xdg);
+    let work = create_shim_workdir(&xdg);
+    let baseline = sess.ctl("omarchy-state");
+
+    // Pinned 0.57.2 `dispatchSeterror`: `seterror disable` returns `ok` and
+    // destroys the Hyprland error overlay. Pikes returns the same `ok` reply
+    // with no error overlay state to destroy.
+    let (ok, stdout, stderr) = run_shim(
+        &link,
+        &work,
+        &["seterror", "disable"],
+        Some(&xdg),
+        Some(&signature),
+    );
+    assert!(ok, "seterror disable failed: {stderr}");
+    assert!(stderr.is_empty(), "seterror disable stderr: {stderr:?}");
+    assert_eq!(stdout, "ok\n");
+    assert_eq!(adapter.request("seterror disable", false), "ok");
+    assert_eq!(
+        adapter.request("j/seterror disable", false),
+        "unknown request"
+    );
+    assert_eq!(sess.ctl("omarchy-state"), baseline);
+
+    // Pinned 0.57.2 uses a Lua-only config manager, registers no `keyword`
+    // command and replies `unknown request` (exit 0) for `hyprctl keyword`.
+    for (args, request) in [
+        (
+            vec!["keyword", "misc:disable_autoreload", "true"],
+            "keyword misc:disable_autoreload true",
+        ),
+        (
+            vec!["keyword", "debug:suppress_errors", "true"],
+            "keyword debug:suppress_errors true",
+        ),
+        (
+            vec!["keyword", "cursor:invisible", "false"],
+            "keyword cursor:invisible false",
+        ),
+    ] {
+        let (ok, stdout, stderr) = run_shim(&link, &work, &args, Some(&xdg), Some(&signature));
+        assert!(ok, "{request} failed: {stderr}");
+        assert!(stderr.is_empty(), "{request} stderr: {stderr:?}");
+        assert_eq!(stdout, "unknown request\n", "{request} stdout");
+        assert_eq!(adapter.request(request, false), "unknown request");
+        assert_eq!(sess.ctl("omarchy-state"), baseline);
+    }
+    let (ok, stdout, stderr) = run_shim(
+        &link,
+        &work,
+        &["-j", "keyword", "cursor:invisible", "false"],
+        Some(&xdg),
+        Some(&signature),
+    );
+    assert!(ok, "json keyword failed: {stderr}");
+    assert!(stderr.is_empty());
+    assert_eq!(stdout, "unknown request\n");
+    assert_eq!(sess.ctl("omarchy-state"), baseline);
+
+    // Malformed/other legacy forms remain fail-closed with no stdout.
+    for (args, what) in [
+        (vec!["seterror"], "seterror missing value"),
+        (vec!["seterror", "extra"], "seterror extra"),
+        (
+            vec!["seterror", "disable", "extra"],
+            "seterror disable extra",
+        ),
+        (vec!["-j", "seterror", "disable"], "json seterror"),
+        (vec!["keyword"], "keyword missing arguments"),
+        (
+            vec!["keyword", "misc:disable_autoreload"],
+            "keyword one argument",
+        ),
+    ] {
+        assert_shim_rejected(&link, &work, &args, Some(&xdg), Some(&signature), what);
+    }
+    assert_eq!(sess.ctl("omarchy-state"), baseline);
+    adapter.kill();
+    sess.quit();
+}

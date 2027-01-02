@@ -21797,3 +21797,31 @@ no host devices, no Python). Artifacts are fresh under `lab/artifacts/`.
   (one `backend=` line in `omarchy-state`), no renderer or WM behaviour change.
 - **Non-claims.** No DRM presenter claim, no live nested-session status
   observation, no byte-level JSON whitespace parity, no ceiling/budget edits.
+
+## D308 — Legacy `keyword`/`seterror` pinned refusal parity (Q31–Q34)
+
+- **Commands run (orchestrator, bounded lab).** `./lab/run fmt`
+  (`fmt-1798877710`, exit 0); focused (`shell-1798877715`, exit 0):
+  `--test hypr_ipc_adapter` 58/0, `--bin pikes-compat-hypr` 51/0; full
+  `./lab/run test` (`test-1798877726`, exit 0, 1,300 passed / 0 failed / 61
+  ignored); budget (`budget-1798877805`, `budget_verdict=PASS`); consumer
+  audit (`shell-1798877805`, `verdict=PASS`, rows=107 citations=188
+  content_matches=107 citation_matches=188 evidence_symbols=54
+  uncovered_dynamic=0 uncovered_companion=0). No live desktop/oracle/
+  comparison run in this increment.
+- **Budget evidence (`budget-1798877805`).** Authority SLOC 52,371/52,400;
+  renderer 2,399/2,400; adapter Rust 13,432/13,450; Lua shim 2,244/2,250;
+  deployment 72,715/72,800; authority stripped 4,257,544/4,700,000 B;
+  deployment stripped 5,989,848/6,650,000 B; ready RSS 5,248/6,656 KiB;
+  idle 0 ns / 0 ctx.
+- **Provenance and behaviour-preservation.** Pinned upstream citations:
+  Hyprland 0.57.2 `src/ipc/s1/Commands.cpp` (no `keyword` registration;
+  `dispatchSeterror` returns `ok` for `disable`), `src/ipc/s1/S1.cpp`
+  (`unknown request`), `src/config/ConfigManager.cpp` (Lua-only manager),
+  `hyprctl/src/main.cpp` (`request(fullRequest, 2)`/`(1)`, reply printing and
+  exit status). Existing parser/rejections are unchanged except that
+  `keyword cursor:invisible false` is now the accepted forwarded legacy form
+  instead of being locally rejected; all other tests pass unchanged.
+- **Non-claims.** No keyword mutation/cursor visibility/error overlay
+  implementation, no `seterror` colour/message form, no live differential
+  run, no ceiling/budget edits.

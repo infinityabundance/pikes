@@ -270,6 +270,7 @@ pub enum Request {
     Dispatch(String),
     Reload,
     ConfigErrors,
+    SeterrorDisable,
     Unknown,
     Invalid,
 }
@@ -1369,6 +1370,7 @@ pub fn classify_request(bytes: &[u8]) -> Request {
         "binds" => Request::Binds { json: false },
         "reload" => Request::Reload,
         "configerrors" => Request::ConfigErrors,
+        "seterror disable" => Request::SeterrorDisable,
         _ => Request::Unknown,
     }
 }
