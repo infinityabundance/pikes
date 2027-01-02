@@ -6285,9 +6285,35 @@ fn fake_authority_state(output: &str) -> String {
     )
 }
 
+fn selector_authority_state(locked: bool) -> String {
+    let app_a = hex_lower(b"chrome-example.com__default");
+    let title_a = hex_lower(b"Portal");
+    let app_b = hex_lower(b"kitty");
+    let title_b = hex_lower(b"Terminal");
+    let app_c = hex_lower(b"other");
+    let title_c = hex_lower(b"Other");
+    format!(
+        "ok\nv=1\nsession_id=0123456789abcdef\npid=1000\nwl_socket=wayland-0\nsession_time=1700000000\noutput_name=HEADLESS-1\noutput_width=320\noutput_height=240\noutput_scale=1\nwm=1\nworkspace=1\nworkspace_count=1\nworkspace_entry=1,1,3\nfocus_key=1:11\nfocus_app_hex=\nfocus_title_hex=\npointer_x=-1\npointer_y=-1\nlocked={}\nlock_phase={}\nwm_layout=dwindle\nwm_gaps_in=0\nwm_gaps_out=0\nwm_border_size=0\ndecoration_rounding=0\nanimations_enabled=0\ndecoration_blur=0\ndecoration_shadow=0\nmisc_disable_autoreload=1\ndebug_suppress_errors=0\nkeymap_layout=us\nkeymap_variant=\nusable_area=0,0,320,240\nwindow=1:10,1,0,0,160,240,0,1,{app_a},{title_a}\nwindow_meta=1:10,26,0,0\nwindow_tags=1:10,portal\nwindow_pin=1:10,0\nwindow_pid=1:10,77\nwindow=1:11,1,0,0,160,240,1,1,{app_b},{title_b}\nwindow_meta=1:11,27,1,0\nwindow_tags=1:11,terminal*\nwindow_pin=1:11,0\nwindow_pid=1:11,78\nwindow=1:12,1,0,0,160,240,0,1,{app_c},{title_c}\nwindow_meta=1:12,28,0,0\nwindow_pin=1:12,0\nwindow_pid=1:12,79\nwindows_total=3\nwindows_emitted=3\ntruncated=0\nend\n",
+        u8::from(locked),
+        if locked { "locked" } else { "unlocked" },
+    )
+}
+
 fn spawn_recording_authority(
     runtime_dir: &Path,
     locked: bool,
+) -> (
+    Arc<AtomicBool>,
+    Arc<Mutex<Vec<String>>>,
+    thread::JoinHandle<()>,
+) {
+    spawn_recording_authority_with_state(runtime_dir, locked, fake_authority_state("HEADLESS-1"))
+}
+
+fn spawn_recording_authority_with_state(
+    runtime_dir: &Path,
+    locked: bool,
+    state: String,
 ) -> (
     Arc<AtomicBool>,
     Arc<Mutex<Vec<String>>>,
@@ -6320,7 +6346,7 @@ fn spawn_recording_authority(
                 .lock()
                 .expect("record fake request")
                 .push(request.clone());
-            let state = fake_authority_state("HEADLESS-1");
+            let state = state.clone();
             let state = if locked {
                 state.replace(
                     "locked=0\nlock_phase=unlocked",
@@ -6336,6 +6362,8 @@ fn spawn_recording_authority(
                     "ok identity\n".to_string()
                 } else if request == "omarchy-end-interaction" {
                     "ok wm-end-interaction\n".to_string()
+                } else if request.starts_with("omarchy-") {
+                    "ok\n".to_string()
                 } else {
                     "err unknown command\n".to_string()
                 };
@@ -6427,6 +6455,277 @@ fn hypr_ipc_locked_fieldless_window_drag_and_resize_reject_without_authority_cal
     stop.store(true, Ordering::Relaxed);
     let _ = handle.join();
     let _ = fs::remove_dir_all(&runtime);
+}
+
+fn recorded_command_count(requests: &Arc<Mutex<Vec<String>>>) -> usize {
+    requests
+        .lock()
+        .expect("recorded requests")
+        .iter()
+        .filter(|request| {
+            request.starts_with("omarchy-")
+                && !request.starts_with("omarchy-state")
+                && !request.starts_with("omarchy-watch")
+        })
+        .count()
+}
+
+fn wait_recorded(requests: &Arc<Mutex<Vec<String>>>, expected: &str) {
+    let expected = expected.to_string();
+    wait_until(
+        || {
+            requests
+                .lock()
+                .expect("recorded requests")
+                .iter()
+                .any(|request| request == &expected)
+        },
+        T,
+        "recorded authority request",
+    )
+    .unwrap_or_else(|_| panic!("missing recorded authority request {expected}"));
+}
+
+#[test]
+fn hypr_ipc_window_selectors_dispatch_to_matched_window() {
+    let runtime = std::env::temp_dir().join(format!("pikes-hypr-selectors-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&runtime);
+    fs::create_dir_all(&runtime).expect("create fake authority runtime");
+    let (stop, requests, handle) =
+        spawn_recording_authority_with_state(&runtime, false, selector_authority_state(false));
+    let xdg = runtime.join("xdg");
+    DirBuilder::new()
+        .mode(0o700)
+        .create(&xdg)
+        .expect("create fake xdg dir");
+    let signature = format!("hypr-selectors-{}", std::process::id());
+    let mut adapter = AdapterProc::spawn_in(&runtime, &xdg, &signature, Some(20));
+    wait_request_contains(
+        &adapter,
+        "j/clients",
+        "\"address\":\"0x1a\"",
+        "selector snapshot windows",
+    );
+    for (expression, expected) in [
+        (
+            "hl.dsp.window.close({ window = \"pid:77\" })",
+            "omarchy-close-window 26",
+        ),
+        (
+            "hl.dsp.window.close({ window = \"class:^chrome-example[.]com__.*$\" })",
+            "omarchy-close-window 26",
+        ),
+        (
+            "hl.dsp.focus({ window = \"tag:terminal.*\" })",
+            "omarchy-focus-window 27",
+        ),
+        (
+            "hl.dsp.window.move({ workspace = \"1\", window = \"class:^kitty$\" })",
+            "omarchy-move-window 27 1 follow",
+        ),
+        (
+            "hl.dsp.window.close({ window = \"floating\" })",
+            "omarchy-close-window 27",
+        ),
+        (
+            "hl.dsp.window.close({ window = \"tiled\" })",
+            "omarchy-close-window 26",
+        ),
+        (
+            "hl.dsp.window.close({ window = \"active\" })",
+            "omarchy-close-window 27",
+        ),
+    ] {
+        assert_eq!(adapter.dispatch(expression), "ok", "{expression}");
+        wait_recorded(&requests, expected);
+    }
+    let before = recorded_command_count(&requests);
+    for expression in [
+        "hl.dsp.window.close({ window = \"pid:999\" })",
+        "hl.dsp.window.close({ window = \"class:^missing$\" })",
+        "hl.dsp.window.close({ window = \"stableid:1a\" })",
+        "hl.dsp.window.close({ window = \"class:a{2}\" })",
+        "hl.dsp.focus({ window = \"class:kit\" })",
+    ] {
+        let response = adapter.dispatch(expression);
+        assert!(
+            response != "ok" && !response.starts_with("ok"),
+            "{expression:?} must be rejected: {response:?}"
+        );
+    }
+    assert_eq!(
+        recorded_command_count(&requests),
+        before,
+        "rejected selectors must not send authority commands"
+    );
+    let log = fs::read_to_string(&adapter.log_path).expect("adapter log");
+    assert!(
+        !log.contains("chrome-example") && !log.contains("pid:77") && !log.contains("tag:"),
+        "adapter log must not leak selectors: {log}"
+    );
+    adapter.kill();
+    stop.store(true, Ordering::Relaxed);
+    let _ = handle.join();
+    let _ = fs::remove_dir_all(&runtime);
+}
+
+#[test]
+fn hypr_ipc_locked_window_selector_rejects_without_authority_call() {
+    let runtime = std::env::temp_dir().join(format!(
+        "pikes-hypr-selectors-locked-{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&runtime);
+    fs::create_dir_all(&runtime).expect("create fake authority runtime");
+    let (stop, requests, handle) =
+        spawn_recording_authority_with_state(&runtime, true, selector_authority_state(true));
+    let xdg = runtime.join("xdg");
+    DirBuilder::new()
+        .mode(0o700)
+        .create(&xdg)
+        .expect("create fake xdg dir");
+    let signature = format!("hypr-selectors-locked-{}", std::process::id());
+    let mut adapter = AdapterProc::spawn_in(&runtime, &xdg, &signature, Some(20));
+    wait_request(
+        &adapter,
+        "j/locked",
+        |response| response == "{\"locked\":true}",
+        "locked selector snapshot",
+    );
+    wait_request_contains(
+        &adapter,
+        "j/clients",
+        "\"address\":\"0x1a\"",
+        "locked selector windows",
+    );
+    let before = recorded_command_count(&requests);
+    for expression in [
+        "hl.dsp.window.close({ window = \"pid:77\" })",
+        "hl.dsp.window.close({ window = \"class:^chrome-example[.]com__.*$\" })",
+        "hl.dsp.focus({ window = \"tag:terminal.*\" })",
+        "hl.dsp.window.close({ window = \"class:^missing$\" })",
+    ] {
+        assert_eq!(adapter.dispatch(expression), "err locked", "{expression}");
+    }
+    assert_eq!(
+        recorded_command_count(&requests),
+        before,
+        "locked selector dispatch must not call the authority"
+    );
+    adapter.kill();
+    stop.store(true, Ordering::Relaxed);
+    let _ = handle.join();
+    let _ = fs::remove_dir_all(&runtime);
+}
+
+#[test]
+fn hypr_ipc_class_selector_controls_intended_real_window() {
+    let mut sess = SessionProc::launch_wm(1000, 3000, None);
+    sess.wait_epoch_running(1, T);
+    let xdg = create_private_xdg(&sess);
+    let signature = format!("hypr-class-selector-{}", std::process::id());
+    let adapter = AdapterProc::spawn(&sess, &xdg, &signature);
+    let mut portal = WmFixtureClient::connect(&sess.socket_path, true).expect("connect portal");
+    portal.set_title("portal-title");
+    portal.set_app_id("chrome-example.com__default");
+    portal
+        .commit_solid(COL_A, 320, 240, T)
+        .expect("commit portal");
+    let (_, wins) = wait_authority(
+        &sess,
+        |_, windows| windows.len() == 1 && windows[0].visible,
+        "portal mapped",
+    );
+    let id_portal = wins[0].id;
+    let mut other = WmFixtureClient::connect(&sess.socket_path, true).expect("connect other");
+    other.set_title("other-title");
+    other.set_app_id("chrome-exampleXcom__default");
+    other
+        .commit_solid(COL_B, 320, 240, T)
+        .expect("commit other");
+    let (_, wins) = wait_authority(
+        &sess,
+        |_, windows| windows.len() == 2 && windows.iter().all(|window| window.visible),
+        "two real class windows",
+    );
+    let id_other = wins
+        .iter()
+        .find(|window| window.id != id_portal)
+        .expect("other window id")
+        .id;
+    wait_request_contains(
+        &adapter,
+        "j/clients",
+        "\"class\":\"chrome-example.com__default\"",
+        "adapter sees portal class",
+    );
+    wait_request_contains(
+        &adapter,
+        "j/clients",
+        "\"class\":\"chrome-exampleXcom__default\"",
+        "adapter sees other class",
+    );
+    assert_eq!(
+        adapter.dispatch(&format!(
+            "hl.dsp.window.tag({{ tag = \"+portal\", window = \"address:0x{id_other:x}\" }})"
+        )),
+        "ok"
+    );
+    wait_request_contains(
+        &adapter,
+        "j/clients",
+        "\"tags\":[\"portal\"]",
+        "other window tagged",
+    );
+    assert_eq!(
+        adapter.dispatch("hl.dsp.focus({ window = \"tag:portal\" })"),
+        "ok"
+    );
+    wait_authority(
+        &sess,
+        |map, windows| focused_id(map, windows) == Some(id_other),
+        "tag selector focuses other window",
+    );
+    assert_eq!(
+        adapter.dispatch("hl.dsp.window.close({ window = \"class:^chrome-example[.]com__.*$\" })"),
+        "ok"
+    );
+    portal.wait_close(T).expect("portal receives close");
+    assert_eq!(portal.close_count(), 1);
+    assert_eq!(
+        other.close_count(),
+        0,
+        "non-matching class window stays open"
+    );
+    portal.destroy_surface().expect("destroy portal surface");
+    wait_authority(
+        &sess,
+        |_, windows| windows.len() == 1 && windows[0].id == id_other,
+        "portal removed after class close",
+    );
+    assert_eq!(
+        adapter.dispatch(
+            "hl.dsp.window.move({ workspace = \"2\", window = \"class:^chrome-exampleXcom__default$\" })"
+        ),
+        "ok"
+    );
+    wait_authority(
+        &sess,
+        |_, windows| {
+            windows
+                .iter()
+                .any(|window| window.id == id_other && window.workspace == 2)
+        },
+        "other moved by class selector",
+    );
+    assert_eq!(
+        adapter
+            .dispatch("hl.dsp.window.close({ window = \"class:^chrome-exampleXcom__default$\" })"),
+        "ok"
+    );
+    other.wait_close(T).expect("other receives close");
+    assert_eq!(other.close_count(), 1);
+    sess.quit();
 }
 
 fn spawn_fake_authority(

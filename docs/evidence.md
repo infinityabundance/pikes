@@ -21415,3 +21415,49 @@ no host devices, no Python). Artifacts are fresh under `lab/artifacts/`.
   unchanged; accelerated/guest/nested workers unchanged; no snapshot, capture,
   lock or recovery semantics changed; no live or differential parity claim;
   `requirements-v3.tsv`, `lab/budgets.env` and ceilings untouched.
+
+## D297 — Pinned Hyprland window selector semantics (`Q50`)
+
+- **Commands run (orchestrator, bounded lab).** `./lab/run fmt`
+  (`fmt-1798860848`, exit 0); focused `cargo test --locked --offline --features
+  lab-hooks` per target (`shell-1798860853`): `--bin pikes-compat-hypr` 48
+  passed / 0 failed, `--test hypr_ipc_adapter` 49/0, `--test
+  compat_lua_adapter` 97/0, `--test omarchy_commands` 15/0; full `./lab/run
+  test` (`test-1798860878`, exit 0, 1,212 passed / 0 failed / 61 ignored);
+  budget (`budget-1798860962`, `budget_verdict=PASS`); consumer audit
+  (`shell-1798860968`, `verdict=PASS`, `rows=107 citations=188
+  content_matches=107 citation_matches=188 evidence_symbols=49
+  uncovered_dynamic=0 uncovered_companion=0`); no live desktop/oracle/
+  comparison run in this increment.
+- **Budget evidence (`budget-1798860962`).** Authority SLOC 52,392/52,400
+  unchanged; renderer SLOC 2,378/2,400 unchanged; adapter Rust SLOC
+  13,449/13,450 (1 line headroom after +7 net; 21 lines freed by consolidation
+  minus the new selector code); Lua shim 2,236/2,250; deployment SLOC
+  72,732/72,800; authority stripped 4,680,600/4,700,000 B; hypr adapter
+  stripped 686,856/695,800 B (2,192 B *smaller* than the 689,048 B baseline);
+  deployment stripped 6,516,176/6,650,000 B; authority ready RSS 6,584/6,656
+  KiB; idle CPU 0 ns / 0 context switches.
+- **Behavior-preservation evidence.** Consolidation read hunk-by-hunk:
+  `rule_match.rs` `parse_repeat` produces the identical `Repeat{min,max}` with
+  the same pos/bump order; `parse_atom` `.`/`^`/`$` produce `Any`/`Start`/`End`
+  with the same bump; `match_node` Empty/Literal/Any/Start/End push the same
+  positions (`then_some` pushes one or zero items); `state.rs` `StateError`
+  prefix/label/suffix pairs produce the identical text; `policy.rs`
+  `rule_matches` is the same `Option`/`full_match(...).unwrap_or(false)` check
+  and `Option::or`/`unwrap_or` preserve the exact last-writer override order;
+  `hypr_ipc.rs` `ordered_windows` insertion sort reproduces the previous
+  `BTreeMap` orders (`(workspace, id, key)` and ascending `id`) for the
+  bounded unique-id window list. All existing tests pass unchanged.
+- **Selector semantics.** Implemented per pinned `ViewQuery.cpp::bySelector`:
+  trimmed, `active*`, `floating*`/`tiled*`, `class:`, `initialclass:`,
+  `title:`, `initialtitle:`, `tag:` via `rule_match::Matcher` whole-string
+  match, `pid:` canonical decimal equality, `address:` unchanged Pikes
+  superset, unprefixed default class regex, `stableid:` rejected, first match
+  in snapshot order, 1040-byte and control-character bounds, fail-closed on
+  unsupported/over-budget patterns.
+- **Non-claims.** `initialclass:`/`initialtitle:` match the current
+  app_id/title (no separate initial tracking, matching `j/clients`);
+  input-blocked-below-fullscreen nuance not modelled; snapshot window list is
+  mapped toplevels only; `getprop` keeps address-only token validation; no
+  live desktop/differential parity claim; `requirements-v3.tsv`,
+  `lab/budgets.env` and ceilings untouched.

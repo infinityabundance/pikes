@@ -713,52 +713,36 @@ pub struct StateError {
 }
 
 impl StateError {
-    const fn fixed(text: &'static str) -> Self {
+    const fn new(prefix: &'static str, label: &'static str, suffix: &'static str) -> Self {
         Self {
-            prefix: "",
-            label: text,
-            suffix: "",
+            prefix,
+            label,
+            suffix,
         }
+    }
+
+    const fn fixed(text: &'static str) -> Self {
+        Self::new("", text, "")
     }
 
     const fn invalid(what: &'static str) -> Self {
-        Self {
-            prefix: "invalid ",
-            label: what,
-            suffix: "",
-        }
+        Self::new("invalid ", what, "")
     }
 
     const fn invalid_flag(what: &'static str) -> Self {
-        Self {
-            prefix: "invalid ",
-            label: what,
-            suffix: " flag",
-        }
+        Self::new("invalid ", what, " flag")
     }
 
     const fn malformed(what: &'static str) -> Self {
-        Self {
-            prefix: "malformed ",
-            label: what,
-            suffix: "",
-        }
+        Self::new("malformed ", what, "")
     }
 
     const fn out_of_range(what: &'static str) -> Self {
-        Self {
-            prefix: "",
-            label: what,
-            suffix: " out of range",
-        }
+        Self::new("", what, " out of range")
     }
 
     const fn non_zero(what: &'static str) -> Self {
-        Self {
-            prefix: "",
-            label: what,
-            suffix: " must be non-zero",
-        }
+        Self::new("", what, " must be non-zero")
     }
 
     fn text(self) -> String {
@@ -785,19 +769,17 @@ pub fn parse_u32_digits(value: &str, max: u32, what: &'static str) -> Result<u32
 }
 
 fn nonzero_u32(value: &str, max: u32, what: &'static str) -> Result<u32, StateError> {
-    let parsed = parse_u32_digits(value, max, what)?;
-    if parsed == 0 {
-        return Err(StateError::non_zero(what));
+    match parse_u32_digits(value, max, what)? {
+        0 => Err(StateError::non_zero(what)),
+        parsed => Ok(parsed),
     }
-    Ok(parsed)
 }
 
 fn nonzero_u64(value: &str, max_len: usize, what: &'static str) -> Result<u64, StateError> {
-    let parsed = parse_u64_digits(value, max_len, what)?;
-    if parsed == 0 {
-        return Err(StateError::non_zero(what));
+    match parse_u64_digits(value, max_len, what)? {
+        0 => Err(StateError::non_zero(what)),
+        parsed => Ok(parsed),
     }
-    Ok(parsed)
 }
 
 pub fn parse_i32_signed(value: &str, max: u32, what: &'static str) -> Result<i32, StateError> {

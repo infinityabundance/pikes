@@ -4474,6 +4474,44 @@ claim without evidence. Keep classifications honest and the authority razor-thin
   remain unsupported; no shim change; no live desktop rebuild or differential
   run; no Verified parity claim; `requirements-v3.tsv`, `lab/budgets.env` and
   ceilings untouched.
+  **D297 Q50 pinned Hyprland window selector semantics:** `parse_window_ref`
+  in `src/compat_adapter/hypr_ipc.rs` now implements the pinned 0.57.2
+  `ViewQuery.cpp::bySelector` selector set over `Snapshot.windows` in
+  snapshot order (first match): trimmed `active*`, `floating*`/`tiled*` (first
+  window with that float state on the focused window's workspace), `class:`/
+  `initialclass:`/`title:`/`initialtitle:`/`tag:` bounded whole-string regex,
+  `pid:` canonical decimal equality, the existing `address:` superset,
+  unprefixed default class regex, `stableid:` rejected fail-closed, 1040-byte
+  and control-character bounds. Regex reuses the existing bounded
+  `src/compat_adapter/rule_match.rs` matcher (included in the hypr adapter
+  binary; no new engine or dependency); unsupported/over-budget syntax fails
+  closed. Shared path covers `hl.dsp.window.*`, `hl.dsp.focus`,
+  `hl.get_window(...)` and legacy window commands; `getprop` keeps its
+  address-only token validation. Pinned captive-portal consumers
+  `pid:$pid`/`class:^chrome-example[.]com__.*$` are now supported. Tests:
+  `window_selectors_follow_pinned_hyprland_semantics`,
+  `hypr_ipc_window_selectors_dispatch_to_matched_window`,
+  `hypr_ipc_locked_window_selector_rejects_without_authority_call`,
+  `hypr_ipc_class_selector_controls_intended_real_window` (real authority +
+  adapter + two real SHM clients: exact pinned regex closes only the matching
+  window; class selector moves the other). Manifest: Q50 Implemented
+  (inventory 78 Implemented / 16 Partial / 13 Missing, 0 Verified parity); Q46
+  note updated (full selector set for window fields; still Partial for
+  relative/named workspace/monitor selectors). Consolidation (same behaviour):
+  `rule_match.rs` parser/match arms, `state.rs` `StateError` constructors,
+  `policy.rs` `rule_matches`/`Option::or` assignments, `hypr_ipc.rs` shared
+  `ordered_windows` insertion order (adapter Rust 13,449/13,450; hypr adapter
+  stripped 686,856 B, 2,192 B smaller). Fresh verification: fmt PASS
+  (`fmt-1798860848`); focused `--bin pikes-compat-hypr` 48/0,
+  `hypr_ipc_adapter` 49/0, `compat_lua_adapter` 97/0, `omarchy_commands` 15/0
+  (`shell-1798860853`); full `./lab/run test` 1,212/0/61
+  (`test-1798860878`); budget PASS (`budget-1798860962`): authority 52,392,
+  renderer 2,378, deployment 72,732, authority stripped 4,680,600 B,
+  deployment stripped 6,516,176 B, RSS 6,584, idle 0/0; consumer audit PASS
+  (`shell-1798860968`, evidence_symbols=49). Non-claims: no stableid;
+  initialclass/initialtitle match current app_id/title; no
+  input-blocked-below-fullscreen nuance; window list is mapped toplevels only;
+  no live/differential parity claim.
 - [ ] **Full-resolution real applications and capture.** Prove at 1440p, 4K and
   5K with real full-screen GTK, Qt, Chromium, wallpaper layer surfaces and
   multiple tiled/overlapping windows, plus capture, resizing, renderer recovery

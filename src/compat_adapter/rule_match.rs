@@ -91,12 +91,11 @@ impl Parser {
             self.pos += 1;
             branches.push(self.parse_seq()?);
         }
-        if branches.len() == 1 {
-            Ok(branches.remove(0))
-        } else {
+        if branches.len() > 1 {
             self.bump_node()?;
-            Ok(Node::Alt(branches))
+            return Ok(Node::Alt(branches));
         }
+        Ok(branches.remove(0))
     }
 
     fn parse_seq(&mut self) -> Result<Node, &'static str> {
@@ -107,52 +106,33 @@ impl Parser {
             }
             items.push(self.parse_repeat()?);
         }
-        match items.len() {
-            0 => {
-                self.bump_node()?;
-                Ok(Node::Empty)
-            }
-            1 => Ok(items.remove(0)),
-            _ => {
-                self.bump_node()?;
-                Ok(Node::Seq(items))
-            }
+        if items.is_empty() {
+            self.bump_node()?;
+            return Ok(Node::Empty);
         }
+        if items.len() == 1 {
+            return Ok(items.remove(0));
+        }
+        self.bump_node()?;
+        Ok(Node::Seq(items))
     }
 
     fn parse_repeat(&mut self) -> Result<Node, &'static str> {
         let atom = self.parse_atom()?;
-        match self.peek() {
-            Some('*') => {
-                self.pos += 1;
-                self.bump_node()?;
-                Ok(Node::Repeat {
-                    node: Box::new(atom),
-                    min: 0,
-                    max: None,
-                })
-            }
-            Some('+') => {
-                self.pos += 1;
-                self.bump_node()?;
-                Ok(Node::Repeat {
-                    node: Box::new(atom),
-                    min: 1,
-                    max: None,
-                })
-            }
-            Some('?') => {
-                self.pos += 1;
-                self.bump_node()?;
-                Ok(Node::Repeat {
-                    node: Box::new(atom),
-                    min: 0,
-                    max: Some(1),
-                })
-            }
-            Some('{' | '}') => Err("unsupported_repeat"),
-            _ => Ok(atom),
-        }
+        let (min, max) = match self.peek() {
+            Some('*') => (0, None),
+            Some('+') => (1, None),
+            Some('?') => (0, Some(1)),
+            Some('{' | '}') => return Err("unsupported_repeat"),
+            _ => return Ok(atom),
+        };
+        self.pos += 1;
+        self.bump_node()?;
+        Ok(Node::Repeat {
+            node: Box::new(atom),
+            min,
+            max,
+        })
     }
 
     fn parse_atom(&mut self) -> Result<Node, &'static str> {
@@ -176,17 +156,13 @@ impl Parser {
             }
             ')' => Err("unexpected_group_end"),
             '[' => self.parse_class(),
-            '.' => {
+            '.' | '^' | '$' => {
                 self.bump_node()?;
-                Ok(Node::Any)
-            }
-            '^' => {
-                self.bump_node()?;
-                Ok(Node::Start)
-            }
-            '$' => {
-                self.bump_node()?;
-                Ok(Node::End)
+                Ok(match ch {
+                    '.' => Node::Any,
+                    '^' => Node::Start,
+                    _ => Node::End,
+                })
             }
             '\\' => self.parse_escape(),
             '*' | '+' | '?' | '{' | '}' => Err("unsupported_repeat"),
@@ -310,19 +286,9 @@ impl Matcher {
             return Err("match_limit");
         }
         match node {
-            Node::Empty => {
-                out.push(pos);
-            }
-            Node::Literal(ch) => {
-                if input.get(pos) == Some(ch) {
-                    out.push(pos + 1);
-                }
-            }
-            Node::Any => {
-                if pos < input.len() {
-                    out.push(pos + 1);
-                }
-            }
+            Node::Empty => out.push(pos),
+            Node::Literal(ch) => out.extend((input.get(pos) == Some(ch)).then_some(pos + 1)),
+            Node::Any => out.extend((pos < input.len()).then_some(pos + 1)),
             Node::Class { negated, ranges } => {
                 if let Some(&ch) = input.get(pos) {
                     let hit = ranges.iter().any(|&(a, b)| ch >= a && ch <= b);
@@ -331,16 +297,9 @@ impl Matcher {
                     }
                 }
             }
-            Node::Start => {
-                if pos == 0 {
-                    out.push(pos);
-                }
-            }
-            Node::End => {
-                if pos == input.len() {
-                    out.push(pos);
-                }
-            }
+            Node::Start if pos == 0 => out.push(pos),
+            Node::End if pos == input.len() => out.push(pos),
+            Node::Start | Node::End => {}
             Node::Seq(items) => {
                 let mut frontier = vec![pos];
                 for item in items {

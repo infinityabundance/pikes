@@ -111,8 +111,24 @@
 //!   socket (`dispatch_fn <hex>`); it is never evaluated here and no other
 //!   multiline expression is accepted.
 //!
-//! `<window ref>` is `"address:<hex>"` (optional `0x`, 1..=16 hex digits) or
-//! `hl.get_window("address:<hex>")`. Everything else is rejected explicitly:
+//! `<window ref>` accepts the pinned Hyprland 0.57.2 window selector set over
+//! the authority's mapped WM window list (snapshot order, first match):
+//! trimmed `active` (focused window), `floating`/`tiled` (first window with
+//! that float state on the focused window's workspace), `class:<re>`,
+//! `initialclass:<re>`, `title:<re>`, `initialtitle:<re>`, `tag:<re>`
+//! (bounded whole-string regex via `rule_match.rs`), `pid:<decimal>` (exact
+//! decimal string equality), the existing `address:<hex>` superset (optional
+//! `0x`, case-insensitive 1..=16 hex digits) and an unprefixed default
+//! `class:<re>`. `hl.get_window("<selector>")` carries the same selectors.
+//! Non-claims: Pikes has no window stable id, so `stableid:<hex>` is rejected
+//! fail-closed; Pikes tracks no separate initial class/title (`j/clients`
+//! reports `initialClass = class`, `initialTitle = title`), so
+//! `initialclass:`/`initialtitle:` match the current app id/title; Hyprland's
+//! input-blocked-below-fullscreen skip for `floating`/`tiled` is not modelled;
+//! the Pikes window list contains only mapped toplevels, so no mapped skip is
+//! needed. Selectors are bounded to 1040 bytes (longest prefix plus the
+//! 1024-byte pattern bound) and reject control characters; unsupported or
+//! over-budget regex syntax fails closed. Everything else is rejected explicitly:
 //! relative/named workspaces (only the pinned `m+1`, `m-1` and
 //! `previous_per_monitor` focus selectors are accepted; `special:<name>` is
 //! accepted only by the two commands above; `hl.dsp.focus` still rejects it),
@@ -164,6 +180,8 @@ pub const STATUS_JSON: &str = "{\"configProvider\":\"lua\"}";
 
 pub const MONITOR_DESCRIPTION: &str = "Pikes Software Headless";
 
+#[path = "rule_match.rs"]
+mod rule_match;
 #[path = "state.rs"]
 mod state;
 pub use state::*;
@@ -961,15 +979,31 @@ pub fn active_workspace_json(snapshot: &Snapshot) -> String {
     out
 }
 
-/// Windows ordered by `(workspace, id, key)` for `j/clients`. The window set is
-/// bounded (`MAX_WINDOWS`); one ordered insertion pass yields the identical
-/// stable order without instantiating the generic stable sort.
-fn sorted_windows(snapshot: &Snapshot) -> Vec<&WindowEntry> {
-    let mut ordered = BTreeMap::new();
-    for window in &snapshot.windows {
-        ordered.insert((window.workspace, window.id, window.key.as_str()), window);
+/// Bounded window order (`MAX_WINDOWS`): insertion order by `(workspace, id,
+/// key)` for `j/clients`, or by `id` for event diffs. One shared insertion
+/// pass avoids instantiating generic map/sort code for the tiny window list.
+fn ordered_windows(snapshot: &Snapshot, by_id: bool) -> Vec<&WindowEntry> {
+    let mut ordered: Vec<&WindowEntry> = snapshot.windows.iter().collect();
+    let less = |a: &WindowEntry, b: &WindowEntry| {
+        if by_id {
+            a.id < b.id
+        } else {
+            (a.workspace, a.id, a.key.as_str()) < (b.workspace, b.id, b.key.as_str())
+        }
+    };
+    for index in 1..ordered.len() {
+        let mut at = index;
+        while at > 0 && less(ordered[at], ordered[at - 1]) {
+            ordered.swap(at - 1, at);
+            at -= 1;
+        }
     }
-    ordered.into_values().collect()
+    ordered
+}
+
+/// Windows ordered by `(workspace, id, key)` for `j/clients`.
+fn sorted_windows(snapshot: &Snapshot) -> Vec<&WindowEntry> {
+    ordered_windows(snapshot, false)
 }
 
 fn push_window_json(
@@ -1231,39 +1265,41 @@ pub fn diff_events(previous: &Snapshot, next: &Snapshot) -> Vec<String> {
         events.push(format!("activespecial>>{name},{}", next.output_name));
         events.push(format!("activespecialv2>>{name},{id},{}", next.output_name));
     }
-    let previous_windows = window_map(previous);
-    let next_windows = window_map(next);
-    for id in previous_windows.keys() {
-        if !next_windows.contains_key(id) {
-            events.push(format!("closewindow>>0x{id:x}"));
+    let previous_windows = ordered_windows(previous, true);
+    let next_windows = ordered_windows(next, true);
+    for old in &previous_windows {
+        if !next_windows.iter().any(|new| new.id == old.id) {
+            events.push(format!("closewindow>>0x{:x}", old.id));
         }
     }
-    for (id, window) in &next_windows {
-        let Some(old) = previous_windows.get(id) else {
+    for window in &next_windows {
+        let Some(old) = previous_windows.iter().find(|old| old.id == window.id) else {
             continue;
         };
         if old.workspace != window.workspace {
             let ws_id = workspace_id(next, window.workspace);
-            let mut event = format!("movewindowv2>>0x{id:x},{ws_id},");
+            let mut event = format!("movewindowv2>>0x{:x},{ws_id},", window.id);
             push_workspace_name_plain(&mut event, next, window.workspace);
             events.push(event);
         }
         if old.floating != window.floating {
             events.push(format!(
-                "changefloatingmode>>0x{id:x},{}",
+                "changefloatingmode>>0x{:x},{}",
+                window.id,
                 u8::from(window.floating)
             ));
         }
         if old.title != window.title {
             events.push(format!(
-                "windowtitlev2>>0x{id:x},{}",
+                "windowtitlev2>>0x{:x},{}",
+                window.id,
                 sanitize_event_text(&window.title, false)
             ));
         }
     }
-    for (id, window) in &next_windows {
-        if !previous_windows.contains_key(id) {
-            let mut event = format!("openwindow>>0x{id:x},");
+    for window in &next_windows {
+        if !previous_windows.iter().any(|old| old.id == window.id) {
+            let mut event = format!("openwindow>>0x{:x},", window.id);
             push_workspace_name_plain(&mut event, next, window.workspace);
             let _ = write!(
                 event,
@@ -1573,13 +1609,85 @@ pub fn valid_window_ref_token(value: &str) -> bool {
     value.len() <= 80 && window_ref_hex(value).is_some()
 }
 
+/// Resolve one pinned Hyprland window selector against the mapped WM window
+/// list in snapshot order (first match). See the module notes for the closed
+/// selector set and documented non-claims.
 fn parse_window_ref(value: &str, snapshot: &Snapshot) -> Result<u64, &'static str> {
-    let hex = window_ref_hex(value).ok_or(ERR_UNSUPPORTED)?;
-    let id = u64::from_str_radix(hex, 16).map_err(|_| ERR_UNSUPPORTED)?;
-    if id == 0 || !snapshot.windows.iter().any(|window| window.id == id) {
+    let selector = value.trim_matches(' ');
+    if selector.is_empty()
+        || selector.len() > rule_match::MAX_PATTERN_BYTES + 16
+        || selector.chars().any(char::is_control)
+    {
         return Err(ERR_UNSUPPORTED);
     }
-    Ok(id)
+    let focused = snapshot.windows.iter().find(|window| window.focused);
+    if selector.starts_with("active") {
+        return focused.map(|window| window.id).ok_or(ERR_UNSUPPORTED);
+    }
+    if selector.starts_with("floating") || selector.starts_with("tiled") {
+        let want_float = selector.starts_with("floating");
+        let workspace = focused.ok_or(ERR_UNSUPPORTED)?.workspace;
+        return snapshot
+            .windows
+            .iter()
+            .find(|window| window.floating == want_float && window.workspace == workspace)
+            .map(|window| window.id)
+            .ok_or(ERR_UNSUPPORTED);
+    }
+    if selector.starts_with("stableid:") {
+        return Err(ERR_UNSUPPORTED);
+    }
+    if selector.starts_with("address:") {
+        let hex = window_ref_hex(selector).ok_or(ERR_UNSUPPORTED)?;
+        let id = u64::from_str_radix(hex, 16).map_err(|_| ERR_UNSUPPORTED)?;
+        if id == 0 || !snapshot.windows.iter().any(|window| window.id == id) {
+            return Err(ERR_UNSUPPORTED);
+        }
+        return Ok(id);
+    }
+    if let Some(raw) = selector.strip_prefix("pid:") {
+        if raw.is_empty()
+            || (raw.len() > 1 && raw.starts_with('0'))
+            || !raw.bytes().all(|byte| byte.is_ascii_digit())
+        {
+            return Err(ERR_UNSUPPORTED);
+        }
+        let pid: u32 = raw.parse().map_err(|_| ERR_UNSUPPORTED)?;
+        return snapshot
+            .windows
+            .iter()
+            .find(|window| window.pid == pid)
+            .map(|window| window.id)
+            .ok_or(ERR_UNSUPPORTED);
+    }
+    let (pattern, field) = [
+        ("class:", 0u8),
+        ("initialclass:", 0),
+        ("title:", 1),
+        ("initialtitle:", 1),
+        ("tag:", 2),
+    ]
+    .into_iter()
+    .find_map(|(prefix, field)| selector.strip_prefix(prefix).map(|rest| (rest, field)))
+    .unwrap_or((selector, 0));
+    let matcher = rule_match::Matcher::compile(pattern).map_err(|_| ERR_UNSUPPORTED)?;
+    for window in &snapshot.windows {
+        let matched = match field {
+            0 => matcher.is_full_match(&window.app_id),
+            1 => matcher.is_full_match(&window.title),
+            _ => window.tags.iter().try_fold(false, |found, tag| {
+                if found {
+                    return Ok(true);
+                }
+                matcher.is_full_match(tag)
+            }),
+        }
+        .map_err(|_| ERR_UNSUPPORTED)?;
+        if matched {
+            return Ok(window.id);
+        }
+    }
+    Err(ERR_UNSUPPORTED)
 }
 
 fn expect_str(value: &FieldValue) -> Result<&str, &'static str> {
@@ -4884,5 +4992,168 @@ mod tests {
         assert!(json.contains("\"description\":\"x\\ny\""));
         assert_eq!(binds_plain(&[]), "");
         assert_eq!(binds_json(&[]), "[]");
+    }
+
+    #[test]
+    fn window_selectors_follow_pinned_hyprland_semantics() {
+        let mut focused = win(
+            0x1a,
+            "1:10",
+            1,
+            "chrome-example.com__default",
+            "Portal Title",
+            false,
+            false,
+        );
+        focused.focused = true;
+        focused.pid = 0;
+        let mut floating = win(0x1b, "1:11", 1, "kitty", "Terminal", true, false);
+        floating.pid = 77;
+        floating.tags = vec!["terminal*".to_string(), "rule-float".to_string()];
+        let mut other = win(
+            0x1c,
+            "2:20",
+            2,
+            "chrome-exampleXcom__default",
+            "Other",
+            false,
+            false,
+        );
+        other.pid = 78;
+        other.tags = vec!["portal".to_string()];
+        let mut off_workspace = win(0x30, "2:30", 2, "off", "off", true, false);
+        off_workspace.pid = 99;
+        let snapshot = snap(
+            "s1",
+            1,
+            Some("1:10"),
+            vec![off_workspace, focused, floating, other],
+        );
+        assert_eq!(parse_window_ref("address:0x1a", &snapshot), Ok(0x1a));
+        assert_eq!(parse_window_ref("address:1A", &snapshot), Ok(0x1a));
+        assert_eq!(parse_window_ref("address:0X1a", &snapshot), Ok(0x1a));
+        assert_eq!(
+            parse_window_ref("address:0xdeadbeef", &snapshot),
+            Err(ERR_UNSUPPORTED)
+        );
+        assert_eq!(
+            parse_window_ref("address:0", &snapshot),
+            Err(ERR_UNSUPPORTED)
+        );
+        assert_eq!(parse_window_ref("pid:0", &snapshot), Ok(0x1a));
+        assert_eq!(parse_window_ref("pid:77", &snapshot), Ok(0x1b));
+        assert_eq!(parse_window_ref("pid:78", &snapshot), Ok(0x1c));
+        for bad in ["pid:077", "pid:7x", "pid:", "pid:+77", "pid:999"] {
+            assert_eq!(
+                parse_window_ref(bad, &snapshot),
+                Err(ERR_UNSUPPORTED),
+                "{bad:?}"
+            );
+        }
+        assert_eq!(
+            parse_window_ref("class:^chrome-example[.]com__.*$", &snapshot),
+            Ok(0x1a)
+        );
+        assert_eq!(
+            parse_window_ref("^chrome-example[.]com__.*$", &snapshot),
+            Ok(0x1a)
+        );
+        let x_only = snap("s1", 1, None, vec![snapshot.windows[3].clone()]);
+        assert_eq!(
+            parse_window_ref("class:^chrome-example[.]com__.*$", &x_only),
+            Err(ERR_UNSUPPORTED)
+        );
+        assert_eq!(parse_window_ref("class:kitty", &snapshot), Ok(0x1b));
+        assert_eq!(
+            parse_window_ref("class:kit", &snapshot),
+            Err(ERR_UNSUPPORTED)
+        );
+        assert_eq!(parse_window_ref(" kitty ", &snapshot), Ok(0x1b));
+        assert_eq!(parse_window_ref("title:Portal.*", &snapshot), Ok(0x1a));
+        assert_eq!(
+            parse_window_ref("title:Portal", &snapshot),
+            Err(ERR_UNSUPPORTED)
+        );
+        assert_eq!(
+            parse_window_ref("initialclass:^chrome-example[.]com__default$", &snapshot),
+            Ok(0x1a)
+        );
+        assert_eq!(
+            parse_window_ref("initialtitle:Portal.*", &snapshot),
+            Ok(0x1a)
+        );
+        assert_eq!(parse_window_ref("tag:terminal.*", &snapshot), Ok(0x1b));
+        assert_eq!(parse_window_ref("tag:rule-float", &snapshot), Ok(0x1b));
+        assert_eq!(parse_window_ref("tag:portal", &snapshot), Ok(0x1c));
+        assert_eq!(
+            parse_window_ref("tag:absent", &snapshot),
+            Err(ERR_UNSUPPORTED)
+        );
+        for bad in [
+            "stableid:1a",
+            "class:a{2}",
+            "class:(",
+            "class:\\w",
+            "class:\u{7}",
+            " ",
+        ] {
+            assert_eq!(
+                parse_window_ref(bad, &snapshot),
+                Err(ERR_UNSUPPORTED),
+                "{bad:?}"
+            );
+        }
+        let too_complex = format!("class:{}", "a".repeat(600));
+        assert_eq!(
+            parse_window_ref(&too_complex, &snapshot),
+            Err(ERR_UNSUPPORTED)
+        );
+        let too_long = format!("class:{}", "a".repeat(1036));
+        assert_eq!(parse_window_ref(&too_long, &snapshot), Err(ERR_UNSUPPORTED));
+        assert_eq!(parse_window_ref("active", &snapshot), Ok(0x1a));
+        assert_eq!(parse_window_ref(" active ", &snapshot), Ok(0x1a));
+        assert_eq!(parse_window_ref("floating", &snapshot), Ok(0x1b));
+        assert_eq!(parse_window_ref("tiled", &snapshot), Ok(0x1a));
+        let mut no_focus_windows = snapshot.windows.clone();
+        for window in &mut no_focus_windows {
+            window.focused = false;
+        }
+        let no_focus = snap("s1", 1, None, no_focus_windows);
+        for selector in ["active", "floating", "tiled"] {
+            assert_eq!(
+                parse_window_ref(selector, &no_focus),
+                Err(ERR_UNSUPPORTED),
+                "{selector:?}"
+            );
+        }
+        let tiled_only = snap(
+            "s1",
+            1,
+            Some("1:10"),
+            vec![snapshot.windows[0].clone(), snapshot.windows[1].clone()],
+        );
+        assert_eq!(parse_window_ref("tiled", &tiled_only), Ok(0x1a));
+        assert_eq!(
+            parse_window_ref("floating", &tiled_only),
+            Err(ERR_UNSUPPORTED)
+        );
+        let mut first = win(0x2a, "1:10", 1, "same", "same", false, false);
+        first.focused = true;
+        let second = win(0x1b, "1:11", 1, "same", "same", false, false);
+        let ordered = snap("s1", 1, Some("1:10"), vec![first, second]);
+        assert_eq!(parse_window_ref("class:same", &ordered), Ok(0x2a));
+        assert_eq!(parse_window_ref("title:same", &ordered), Ok(0x2a));
+        let action = parse_dispatch("hl.dsp.window.close({ window = \"pid:77\" })", &snapshot)
+            .expect("close by pid");
+        assert_eq!(
+            action.authority_line().as_deref(),
+            Some("omarchy-close-window 27")
+        );
+        let action = parse_dispatch("hl.dsp.focus({ window = \"tag:portal\" })", &snapshot)
+            .expect("focus by tag");
+        assert_eq!(
+            action.authority_line().as_deref(),
+            Some("omarchy-focus-window 28")
+        );
     }
 }

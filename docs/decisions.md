@@ -23054,3 +23054,96 @@ Omarchy edit, no diagnose schema change (`field_count=76`), no minification.
   lock, recovery or IPC; no 4K real-application, GPU/DRM, differential parity
   or performance certification claim; `requirements-v3.tsv`, `lab/budgets.env`
   and ceilings untouched.
+
+## D297 — Pinned Hyprland window selector semantics for shared window references (`Q50`)
+
+- **Decision.** `parse_window_ref` in the external Hyprland IPC adapter
+  (`src/compat_adapter/hypr_ipc.rs`) now implements the pinned Hyprland 0.57.2
+  window selector set (`ViewQuery.cpp::CViewQuery::bySelector`, reached from
+  Lua `hl.get_window`/`hl.dsp.window.*` via
+  `Desktop::viewState()->query().selector(str).runWindow()`) instead of
+  accepting only `address:<hex>`. Because every `hl.dsp.window.*`/`hl.dsp.focus`
+  window field, `hl.get_window(...)` reference and legacy window command
+  resolves through this one function, all of them share the same selector
+  semantics; no parallel selector parser exists. Selectors are resolved
+  against the adapter's existing `Snapshot.windows` (`WindowEntry` list in
+  authority WM order): trimmed; `starts_with("active")` returns the focused
+  window; `starts_with("floating")`/`"tiled"` returns the first window in
+  snapshot order with that float state on the focused window's workspace
+  (rejecting when no window is focused); `class:`, `initialclass:`, `title:`,
+  `initialtitle:` and `tag:` apply a bounded whole-string regex; `pid:<dec>`
+  uses canonical decimal string equality; `stableid:<hex>` is rejected
+  fail-closed (Pikes has no stable id); `address:` keeps the existing Pikes
+  superset (optional `0x`/`0X`, case-insensitive 1..=16 hex digits, must exist);
+  and an unprefixed selector is the default class regex. The first matching
+  window in snapshot order wins. Selectors are bounded to
+  `rule_match::MAX_PATTERN_BYTES + 16` (1040) bytes and reject control
+  characters.
+- **Regex reuse.** No new regex engine and no new dependency: the hypr adapter
+  binary now compiles the existing bounded `src/compat_adapter/rule_match.rs`
+  matcher (`#[path = "rule_match.rs"] mod rule_match;`) used by the Lua adapter
+  policy engine. Its closed subset (literals, `.`, `*`, `+`, `?`, `|`,
+  `(...)`, `(?:...)`, `[...]`/`[^...]` ranges, `^`, `$`, `\d`, escaped
+  literals; node and step budgets) matches the consumer's real pattern
+  `^chrome-example[.]com__.*$`; unsupported/over-budget syntax fails closed
+  (`ERR_UNSUPPORTED`), never approximated.
+- **Non-claims.** Pikes tracks no separate initial app id/title (`j/clients`
+  reports `initialClass = class`, `initialTitle = title`), so
+  `initialclass:`/`initialtitle:` match the current app_id/title; Hyprland's
+  input-blocked-below-fullscreen skip for `floating`/`tiled` is not modelled;
+  the Pikes snapshot window list contains only mapped toplevels (no explicit
+  mapped skip); `stableid:` is unsupported. The separate `getprop` IPC request
+  keeps its existing address-only token validation.
+- **Alternatives.** Writing a second selector-specific regex engine (rejected:
+  duplicated parser, prohibited by the engineering directive; `rule_match` is
+  the single bounded matcher); resolving selectors in the authority (rejected:
+  the selector syntax is Hyprland consumer presentation and the authority keeps
+  id-based general commands); approximating class patterns with exact equality
+  (rejected: the pinned captive-portal consumer sends a real regex); adding a
+  regex crate (rejected: no new dependency and dependency budgets are at their
+  ceilings).
+- **Consolidation required for budget.** Adapter Rust SLOC headroom was 8 lines
+  and the hypr adapter stripped binary headroom 6,752 B. Same-behaviour
+  consolidation: `rule_match.rs` parser/match arms collapsed (identical node
+  semantics and error strings); `state.rs` `StateError` constructors delegate
+  to one `new`, `nonzero_u32`/`nonzero_u64` share one match form (identical
+  messages); `policy.rs` shared `rule_matches` helper and `Option::or`/
+  `unwrap_or` assignments (identical rule evaluation and override order);
+  `hypr_ipc.rs` replaced the two small-window ordered maps with one shared
+  bounded insertion-order helper (`ordered_windows`, preserving `(workspace,
+  id, key)` order for `j/clients` and ascending `id` order for event diffs).
+  Adapter Rust SLOC 13,442 → 13,449/13,450; hypr adapter stripped binary
+  689,048 → 686,856/695,800 B; deployment stripped 6,516,176/6,650,000 B.
+- **Acceptance.** Unit test `window_selectors_follow_pinned_hyprland_semantics`
+  (address superset, `pid:` exact/leading-zero/non-numeric/`pid:0`, pinned
+  captive-portal class regex match and non-match, full-match `class:kit` vs
+  `kitty`, unprefixed default, `title:`, `initialclass:`/`initialtitle:`,
+  `tag:`, `floating`/`tiled` on the focused workspace, `active`, no-focus
+  rejection, first-match order, trimmed selector, rejected `stableid:`,
+  over-complex/over-long/control-character patterns, dispatch mapping for
+  `pid:`/`tag:`/`class:`); integration tests
+  `hypr_ipc_window_selectors_dispatch_to_matched_window` (fake authority:
+  `pid:77`, pinned class regex, `tag:`, `class:^kitty$` move, `floating`,
+  `tiled`, `active` map to the matched window commands; unmatched/unsupported
+  selectors send no authority command and leak no selector text to the log),
+  `hypr_ipc_locked_window_selector_rejects_without_authority_call` (locked
+  rejects with `err locked` and no authority call) and
+  `hypr_ipc_class_selector_controls_intended_real_window` (real authority +
+  adapter + two real SHM clients with `chrome-example.com__default` and
+  `chrome-exampleXcom__default`: tag selector focuses, pinned class regex
+  closes exactly the matching window, class selector moves the other window,
+  non-matching window stays open). Manifest: Q50 Implemented (inventory 78
+  Implemented / 16 Partial / 13 Missing, 0 Verified parity); Q46 note updated
+  (window fields now accept the full selector set; Q46 stays Partial for
+  relative/named workspace/monitor selectors). Fresh orchestrator gates: fmt
+  PASS (`fmt-1798860848`); focused `--bin pikes-compat-hypr` 48/0,
+  `hypr_ipc_adapter` 49/0, `compat_lua_adapter` 97/0, `omarchy_commands` 15/0
+  (`shell-1798860853`); full `./lab/run test` 1,212 passed / 0 failed / 61
+  ignored (`test-1798860878`); budget PASS (`budget-1798860962`): authority
+  SLOC 52,392/52,400 unchanged, renderer 2,378/2,400 unchanged, adapter Rust
+  13,449/13,450, Lua shim 2,236/2,250, deployment 72,732/72,800, authority
+  stripped 4,680,600/4,700,000 B, hypr adapter stripped 686,856/695,800 B,
+  deployment stripped 6,516,176/6,650,000 B, ready RSS 6,584/6,656 KiB, idle
+  CPU 0 ns / 0 context switches; consumer audit PASS (`shell-1798860968`,
+  `rows=107 citations=188 content_matches=107 citation_matches=188
+  evidence_symbols=49 uncovered_dynamic=0 uncovered_companion=0`).

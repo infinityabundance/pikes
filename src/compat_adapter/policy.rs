@@ -319,6 +319,12 @@ pub fn evaluate_with_tags_window(
     evaluate_inner(rules, class, title, initial_tags, monitor, window, 0)
 }
 
+fn rule_matches(matcher: &Option<RuleMatcher>, text: &str) -> bool {
+    matcher
+        .as_ref()
+        .is_none_or(|matcher| matcher.full_match(text).unwrap_or(false))
+}
+
 fn evaluate_inner(
     rules: &[CompiledRule],
     class: &str,
@@ -347,20 +353,11 @@ fn evaluate_inner(
     let mut size_rule: Option<&RuleProps> = None;
     let mut move_rule: Option<&RuleProps> = None;
     for rule in rules {
-        if let Some(matcher) = &rule.class {
-            if !matcher.full_match(class).unwrap_or(false) {
-                continue;
-            }
-        }
-        if let Some(matcher) = &rule.title {
-            if !matcher.full_match(title).unwrap_or(false) {
-                continue;
-            }
-        }
-        if let Some(matcher) = &rule.initial_title {
-            if !matcher.full_match(title).unwrap_or(false) {
-                continue;
-            }
+        if !rule_matches(&rule.class, class)
+            || !rule_matches(&rule.title, title)
+            || !rule_matches(&rule.initial_title, title)
+        {
+            continue;
         }
         if let Some(workspace_match) = rule.workspace {
             if !workspace_match.matches(workspace) {
@@ -393,9 +390,7 @@ fn evaluate_inner(
         if props.move_to.is_some() || props.move_expr.is_some() {
             move_rule = Some(props);
         }
-        if let Some(pin) = props.pin {
-            result.pinned = pin;
-        }
+        result.pinned = props.pin.unwrap_or(result.pinned);
         if let Some(fullscreen) = props.fullscreen {
             if fullscreen {
                 result.mode = PolicyMode::Fullscreen;
@@ -410,27 +405,13 @@ fn evaluate_inner(
                 result.mode = PolicyMode::None;
             }
         }
-        if let Some(border) = props.border_size {
-            result.border_size = Some(border);
-        }
-        if let Some(no_focus) = props.no_initial_focus {
-            result.no_initial_focus = no_focus;
-        }
-        if let Some(value) = props.no_follow_mouse {
-            result.no_follow_mouse = Some(value);
-        }
-        if let Some(value) = props.no_dim {
-            result.no_dim = Some(value);
-        }
-        if let Some(value) = props.idle_inhibit {
-            result.idle_inhibit = Some(value);
-        }
-        if let Some(value) = props.keep_aspect_ratio {
-            result.keep_aspect_ratio = Some(value);
-        }
-        if let Some(value) = props.no_screen_share {
-            result.no_screen_share = Some(value);
-        }
+        result.border_size = props.border_size.or(result.border_size);
+        result.no_initial_focus = props.no_initial_focus.unwrap_or(result.no_initial_focus);
+        result.no_follow_mouse = props.no_follow_mouse.or(result.no_follow_mouse);
+        result.no_dim = props.no_dim.or(result.no_dim);
+        result.idle_inhibit = props.idle_inhibit.or(result.idle_inhibit);
+        result.keep_aspect_ratio = props.keep_aspect_ratio.or(result.keep_aspect_ratio);
+        result.no_screen_share = props.no_screen_share.or(result.no_screen_share);
         if let Some(opacity) = props.opacity {
             any_opacity = true;
             if opacity.active_milli <= MAX_OPACITY_MILLI {
