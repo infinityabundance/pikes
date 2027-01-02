@@ -2006,6 +2006,43 @@ fn hyprctl_eval_workspace_mode_forwards_bounded_private_eval_socket() {
     let _ = fs::remove_dir_all(&base);
 }
 
+#[test]
+fn hyprctl_eval_window_rule_forwards_bounded_general_eval_socket_request() {
+    let base = std::env::temp_dir().join(format!(
+        "pikes-eval-general-{}-{}",
+        std::process::id(),
+        NEXT_SHIM_RUN.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = fs::remove_dir_all(&base);
+    DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&base)
+        .expect("create eval general shim dir");
+    let shim_link = create_hyprctl_symlink(&base);
+    let work = create_shim_workdir(&base);
+    let hex = |text: &str| -> String { text.bytes().map(|byte| format!("{byte:02x}")).collect() };
+    for source in [
+        "hl.window_rule({ name = \"omarchy-remote-screen-share\", match = { class = \".*\" }, no_screen_share = false, enabled = true })",
+        "if omarchy_about_size_rule then omarchy_about_size_rule:set_enabled(false) end; omarchy_about_size_rule = nil; omarchy_about_size_rule = hl.window_rule({ match = { class = \"org.omarchy.about\" }, size = { 320, 240 } })",
+    ] {
+        let expected = format!("lua {}\n", hex(source));
+        let (request, ok, stdout, stderr) = run_eval_shim_with_socket(
+            &shim_link,
+            &work,
+            &["eval", source],
+            &base,
+            Some("ok\n"),
+        );
+        assert!(
+            ok && stdout.is_empty() && stderr.is_empty(),
+            "eval general ok failed: stdout={stdout:?} stderr={stderr:?}"
+        );
+        assert_eq!(request.as_deref(), Some(expected.as_str()));
+    }
+    let _ = fs::remove_dir_all(&base);
+}
+
 fn eval_focus_template(workspace: &str) -> String {
     format!(
         "\n  local focus = hl.dsp.focus({{ workspace = \"{workspace}\" }})\n  if hl.get_config('cursor.no_warps') then\n    return hl.dispatch(focus)\n  end\n\n  hl.config({{ cursor = {{ no_warps = true }} }})\n  local ok, result = pcall(hl.dispatch, focus)\n  hl.config({{ cursor = {{ no_warps = false }} }})\n  if not ok then\n    error(result)\n  end\n  return result\n"

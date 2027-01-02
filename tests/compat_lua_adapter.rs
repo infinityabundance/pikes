@@ -9392,6 +9392,80 @@ fn eval_dispatch_fn_and_alter_zorder_lines_parse_closed_set_and_bounds() {
     ] {
         assert_eq!(parse_eval_request(&bad), Err("malformed"), "{bad:?}");
     }
+}
+
+#[test]
+fn eval_lua_request_and_anonymous_runtime_rule_identity_parse_bounded() {
+    let hex = |text: &str| -> String { text.bytes().map(|byte| format!("{byte:02x}")).collect() };
+    let about = "if omarchy_about_size_rule then omarchy_about_size_rule:set_enabled(false) end; omarchy_about_size_rule = nil; omarchy_about_size_rule = hl.window_rule({ match = { class = \"org.omarchy.about\" }, size = { 320, 240 } })";
+    let remote = "omarchy_closed_capture_owners = omarchy_closed_capture_owners or {}; if omarchy_closed_capture_owners[\"owner\"] then hl.window_rule({ name = \"omarchy-remote-screen-share\", match = { class = \".*\" }, no_screen_share = false, enabled = true }); end";
+    let multiline = "hl.config({ general = { layout = \"dwindle\" } })\n\thl.window_rule({ match = { class = \"foot\" } })";
+    for source in [about, remote, multiline] {
+        let trimmed = source.trim_matches([' ', '\n', '\t']);
+        assert_eq!(
+            parse_eval_request(&format!("lua {}", hex(source).to_uppercase())),
+            Ok(EvalRequest::Lua {
+                source: trimmed.to_string()
+            })
+        );
+    }
+    let oversized = "a".repeat(2049);
+    for bad in [
+        "lua".to_string(),
+        "lua ".to_string(),
+        "lua -".to_string(),
+        "lua zz".to_string(),
+        "lua 0".to_string(),
+        format!("lua {} 00", hex(about)),
+        format!("lua {} extra", hex(about)),
+        format!("lua {}", hex("   \t\n")),
+        format!("lua {}", hex("hl.config({})\r")),
+        format!("lua {}", hex("hl.config({})\0")),
+        format!("lua {}", hex("hl.config({})\u{7}")),
+        format!("lua {}", hex("hl.config(\u{e9})")),
+        format!("lua {}", hex(&oversized)),
+        "lua \u{1}".to_string(),
+    ] {
+        assert_eq!(parse_eval_request(&bad), Err("malformed"), "{bad:?}");
+    }
+    let anon = protocol::parse_runtime_rule(
+        &rule_line_fields("foot", "", "", "@anon:1", "1", "", "").join("\t"),
+    )
+    .expect("anonymous runtime rule");
+    assert_eq!(anon.name, "@anon:1");
+    let mut disabled = anon.clone();
+    disabled.enabled = false;
+    assert!(protocol::parse_runtime_rule(
+        &rule_line_fields("foot", "", "", "@anon:1", "0", "", "").join("\t")
+    )
+    .is_ok());
+    let mut compiled = Vec::new();
+    assert_eq!(
+        policy::update_named_rule(&mut compiled, &anon, 4),
+        Ok(policy::RuleUpdate::Added)
+    );
+    assert_eq!(
+        policy::update_named_rule(&mut compiled, &disabled, 4),
+        Ok(policy::RuleUpdate::Disabled)
+    );
+    assert!(compiled.is_empty());
+    for bad_name in [
+        "@anon:",
+        "@anon:0",
+        "@anon:01",
+        "@anon:12345678901",
+        "@anon:x",
+        "@anon:1:2",
+        "@ANON:1",
+    ] {
+        assert!(
+            protocol::parse_runtime_rule(
+                &rule_line_fields("foot", "", "", bad_name, "1", "", "").join("\t")
+            )
+            .is_err(),
+            "accepted anonymous identity {bad_name:?}"
+        );
+    }
     assert_eq!(
         parse_runtime_action("action window alter_zorder address:0x1a top").unwrap(),
         RuntimeAction::WindowAlterZorder {
@@ -10944,6 +11018,87 @@ fn shim_dispatch_fn_invoke_loads_only_restricted_hl_functions() {
 
 #[cfg(feature = "lab-hooks")]
 #[test]
+fn shim_eval_lua_general_sources_handles_and_stateful_globals() {
+    let source = |seq: u32, text: &str| format!("invoke {seq} eval {}\n", shim_hex(text));
+    let config = "o = {}\n";
+    let mut input = format!("{}", shim_state_line(0, 0));
+    input.push_str(&source(1, "about = hl.window_rule({ match = { class = \"org.omarchy.about\" }, size = { 320, 240 } }); assert(about and about:is_enabled())"));
+    input.push_str(&source(2, "if about then about:set_enabled(false); assert(about:is_enabled() == false) end; about = nil; about = hl.window_rule({ match = { class = \"org.omarchy.about\" }, size = { 320, 240 } }); assert(about:is_enabled())"));
+    input.push_str(&source(3, "owners = owners or {}; owners[\"pkgs\"] = true; if owners[\"pkgs\"] then holder = hl.window_rule({ name = \"omarchy-remote-screen-share\", match = { class = \".*\" }, no_screen_share = false, enabled = true }); end; assert(holder:is_enabled())"));
+    input.push_str(&source(4, "assert(owners[\"pkgs\"]); holder:set_enabled(nil); assert(holder:is_enabled()); holder.set_enabled(holder, false); assert(not holder:is_enabled()); holder.set_enabled(true); assert(holder.is_enabled(holder)); holder.set_enabled(false); assert(not holder:is_enabled())"));
+    input.push_str(&source(5, "hl.config({ cursor = { invisible = false } })"));
+    input.push_str(&source(
+        6,
+        "hl.monitor({ output = \"HEADLESS-1\", mode = \"preferred\" })",
+    ));
+    input.push_str(&source(
+        7,
+        "hl.device({ name = \"pikes-seat0\", enabled = false })",
+    ));
+    input.push_str(&source(8, "hl.config({ cursor = { invisible = false } }); hl.window_rule({ name = \"mixed-rule\", match = { class = \"x\" } })"));
+    input.push_str(&source(9, "local x ="));
+    input.push_str(&source(
+        10,
+        "hl.dispatch(hl.dsp.window.center({ window = \"address:0x1\" }))",
+    ));
+    input.push_str(&source(
+        11,
+        "hl.workspace_rule({ workspace = \"1\", layout = \"dwindle\" })",
+    ));
+    input.push_str(&source(
+        12,
+        "hl.config({ general = { layout = \"dwindle\" } })",
+    ));
+    input.push_str(&source(13, "  hl.config({})\r"));
+    input.push_str("invoke 14 eval zz\nquit\n");
+    let stdout = run_shim(config, &input);
+    let lines: Vec<&str> = stdout.lines().collect();
+    for expected in [
+        "invoked 1 ok",
+        "invoked 2 ok",
+        "invoked 3 ok",
+        "invoked 4 ok",
+        "invoked 5 error",
+        "invoked 6 error",
+        "invoked 7 error",
+        "invoked 8 error",
+        "invoked 9 error",
+        "invoked 10 ok",
+        "invoked 11 ok",
+        "invoked 12 ok",
+        "runtime_config_ignored",
+        "action window center address:0x1",
+        "workspace_rule_dwindle 1",
+        "config_layout dwindle",
+    ] {
+        assert!(
+            lines
+                .iter()
+                .any(|line| line == &expected || line.contains(expected)),
+            "missing {expected:?} in {stdout:?}"
+        );
+    }
+    assert!(lines.contains(&"protocol_error"), "{stdout:?}");
+    let rules: Vec<Vec<&str>> = lines
+        .iter()
+        .filter(|line| line.starts_with("rule\t"))
+        .map(|line| line.split('\t').collect())
+        .collect();
+    let has_rule = |name: &str, disabled: bool| {
+        rules.iter().any(|fields| {
+            fields.get(20) == Some(&name) && (fields.get(21) == Some(&"0")) == disabled
+        })
+    };
+    assert!(has_rule("@anon:1", false), "{stdout:?}");
+    assert!(has_rule("@anon:1", true), "{stdout:?}");
+    assert!(has_rule("@anon:2", false), "{stdout:?}");
+    assert!(has_rule("omarchy-remote-screen-share", false), "{stdout:?}");
+    assert!(has_rule("omarchy-remote-screen-share", true), "{stdout:?}");
+    assert!(has_rule("mixed-rule", false), "{stdout:?}");
+}
+
+#[cfg(feature = "lab-hooks")]
+#[test]
 fn external_adapter_workspace_mode_results_are_truthful() {
     const OK_CONFIG: &str = "o = {}\nfunction o.workspace_mode(spec) end\n";
     const INVALID_CONFIG: &str = "o = {}\nfunction o.workspace_mode(spec)\n  hl.dispatch(hl.dsp.window.tag({ tag = \"+bad\", window = \"address:0xdeadbeef\" }))\nend\n";
@@ -11166,6 +11321,126 @@ fn external_adapter_dispatch_fn_raises_floating_window_through_real_lua() {
         "locked dispatch_fn precheck",
     );
     lock.unlock_and_destroy().expect("unlock");
+    sess.quit();
+}
+
+#[cfg(feature = "lab-hooks")]
+#[test]
+fn external_adapter_eval_lua_window_rule_handles_stateful_globals_and_truthful_results() {
+    let mut sess = SessionProc::launch_wm(1000, 3000, None);
+    sess.wait_epoch_running(1, T);
+    let adapter = EvalAdapter::spawn(&sess, "eval-lua", "-- no config\n");
+    let mut about = WmFixtureClient::connect(&sess.socket_path, false).expect("connect about");
+    about.set_app_id("org.omarchy.about");
+    about.set_title("About");
+    about
+        .commit_solid([0x10, 0x20, 0x30, 0xFF], 320, 240, T)
+        .expect("commit about");
+    sess.wait_status(
+        |s| parse_wm_layout(s).is_ok_and(|layout| layout.len() == 1),
+        T,
+        "about window mapped",
+    );
+    let eval = |source: &str| adapter.eval(&format!("lua {}", shim_hex(source)));
+    let requests_before = sess.val_u64("adapter_policy_eval_requests");
+    assert_eq!(
+        eval("g_rule = hl.window_rule({ match = { class = \"org.omarchy.about\" }, size = { 200, 100 } }); assert(g_rule and g_rule:is_enabled())"),
+        "ok"
+    );
+    adapter.wait_log_contains(
+        "event window_rule runtime=1 result=ok op=added name=@anon:1 rules=1",
+        "anonymous runtime rule added",
+    );
+    adapter.wait_log_contains(
+        "event eval_fn result=ok accepted=0 rejected=0 uncertain=0",
+        "eval ok summary",
+    );
+    wait_until(
+        || sess.val_u64("adapter_policy_eval_requests") > requests_before,
+        T,
+        "rules_changed triggers authority policy re-evaluation",
+    )
+    .expect("rules_changed propagation");
+    assert_eq!(
+        eval("assert(g_rule:is_enabled()); assert(g_rule:set_enabled(nil) == nil); assert(g_rule:is_enabled()); g_rule:set_enabled(false); assert(g_rule:is_enabled() == false)"),
+        "ok"
+    );
+    adapter.wait_log_contains(
+        "event window_rule runtime=1 result=ok op=disabled name=@anon:1 rules=0",
+        "anonymous runtime rule disabled",
+    );
+    assert_eq!(
+        eval("if g_rule then g_rule:set_enabled(false) end; g_rule = nil; g_rule = hl.window_rule({ match = { class = \"org.omarchy.about\" }, size = { 220, 120 } }); assert(g_rule:is_enabled())"),
+        "ok"
+    );
+    adapter.wait_log_contains(
+        "event window_rule runtime=1 result=ok op=added name=@anon:2 rules=1",
+        "anonymous runtime rule replaced after nil",
+    );
+    assert_eq!(
+        eval("omarchy_closed_capture_owners = omarchy_closed_capture_owners or {}; omarchy_closed_capture_owners[\"owner\"] = true; if omarchy_closed_capture_owners[\"owner\"] then hl.window_rule({ name = \"omarchy-remote-screen-share\", match = { class = \".*\" }, no_screen_share = false, enabled = true }); end"),
+        "ok"
+    );
+    adapter.wait_log_contains(
+        "event window_rule runtime=1 result=ok op=added name=omarchy-remote-screen-share rules=2",
+        "named runtime rule added",
+    );
+    assert_eq!(
+        eval("omarchy_closed_capture_owners[\"owner\"] = false; if not omarchy_closed_capture_owners[\"owner\"] then hl.window_rule({ name = \"omarchy-remote-screen-share\", match = { class = \".*\" }, no_screen_share = false, enabled = false }); end"),
+        "ok"
+    );
+    adapter.wait_log_contains(
+        "event window_rule runtime=1 result=ok op=disabled name=omarchy-remote-screen-share rules=1",
+        "named runtime rule disabled",
+    );
+    assert_eq!(
+        eval("forms_h = hl.window_rule({ name = \"forms-rule\", match = { class = \"forms\" } }); assert(forms_h:is_enabled()); forms_h.set_enabled(forms_h, false); assert(not forms_h:is_enabled()); forms_h.set_enabled(true); assert(forms_h.is_enabled(forms_h)); forms_h:set_enabled(\"bad\"); assert(forms_h.is_enabled())"),
+        "ok"
+    );
+    adapter.wait_log_contains(
+        "event window_rule runtime=1 result=ok op=added name=forms-rule rules=2",
+        "dot and colon handle forms",
+    );
+    assert_eq!(
+        eval("hl.config({ cursor = { invisible = false } })"),
+        "err lua_error"
+    );
+    adapter.wait_log_contains("event runtime_config_ignored", "unsupported config ignored");
+    assert_eq!(
+        eval("hl.monitor({ output = \"HEADLESS-1\", mode = \"preferred\" })"),
+        "err lua_error"
+    );
+    assert_eq!(
+        eval("hl.device({ name = \"pikes-seat0\", enabled = false })"),
+        "err lua_error"
+    );
+    assert_eq!(eval("local x ="), "err lua_error");
+    for bad in [
+        "lua zz".to_string(),
+        format!("lua {}", shim_hex("   \n\t")),
+        format!("lua {}", shim_hex("hl.config({})\r")),
+        format!("lua {}", shim_hex(&"a".repeat(2049))),
+    ] {
+        assert_eq!(adapter.eval(&bad), "err malformed", "{bad:?}");
+    }
+    let mut lock = LockFixtureClient::connect(&sess.lock_socket_path, true).expect("eval lua lock");
+    lock.lock_and_commit([0x12, 0x34, 0x56, 0xFF], 320, 240, T)
+        .expect("lock commit");
+    lock.wait_locked(T).expect("locked event");
+    assert_eq!(
+        eval("hl.window_rule({ name = \"locked-rule\", match = { class = \"x\" } })"),
+        "err locked"
+    );
+    adapter.wait_log_contains(
+        "event eval_fn result=rejected reason=locked",
+        "locked eval rejected before runtime",
+    );
+    lock.unlock_and_destroy().expect("unlock");
+    sess.wait_status(
+        |s| s.get("lock_phase").is_some_and(|v| v == "unlocked"),
+        T,
+        "eval lua unlocked",
+    );
     sess.quit();
 }
 

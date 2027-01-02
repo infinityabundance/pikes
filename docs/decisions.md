@@ -23286,3 +23286,75 @@ Omarchy edit, no diagnose schema change (`field_count=76`), no minification.
   interfaces at D289; current code advertises 34 by construction: 32 + these
   two), no Verified parity claim; `requirements-v3.tsv`, `lab/budgets.env` and
   ceilings untouched.
+
+## D300 — Bounded general Lua `eval` and runtime window-rule handles (`Q45`, `Q84`)
+
+- **Decision.** `hyprctl eval` keeps its closed pinned template fast paths
+  unchanged and gains a bounded general Lua path forwarded as `lua <hex>` over
+  the private `lua-eval.sock` to the persistent Lua 5.5.1 shim process, which
+  executes the chunk in its existing `_G` environment. Runtime `hl.window_rule`
+  returns a handle (`set_enabled`, `is_enabled`) for named and unnamed rules;
+  unnamed runtime rules get collision-free internal identity
+  `@anon:<1..=9 digits>` (user names cannot contain `@`/`:`), validated by
+  `valid_rule_identity`, and all rule changes reuse the existing adapter
+  `update_named_rule` → `rules_changed` → authority policy path. This replaces
+  phrase-specific parsing for the two pinned consumers: about-window sizing
+  (`omarchy-launch-about:176-182`: unnamed rule handle stored in a global,
+  disabled and reassigned across evals) and remote-session screen-share
+  (`Service.qml:22-32`: named rule inside a stateful conditional block).
+- **Bounds and safety.** Source is bounded to 2048 bytes, printable ASCII plus
+  LF/TAB only, trimmed non-blank; `MAX_EVAL_REQUEST_BYTES` = 2*2048+8; source
+  is never logged (only `event eval_fn result=...` summaries). Execution runs
+  under the existing lock/busy/runtime-liveness checks and `INVOKE_TIMEOUT`
+  with `in_callback = true`; `_G` keeps the shim's existing host patches
+  (`os.execute`/write-io denied, bounded trusted read-only `io.popen`), so the
+  eval is the same trust domain as the user's config and never runs in the
+  authority or the hypr adapter process.
+- **Truthful acknowledgement.** The shim tracks per-eval emitted runtime
+  effects: a supported effect (`rule`, `workspace_rule_*`, `config_layout`,
+  `action`, `timer`, `on`, `env`) is required and any
+  unsupported/ignored marker (`rule_rejected`, `runtime_ignored`,
+  `runtime_config_ignored`, `action_rejected`, `timer_rejected`) fails the
+  eval. Thus `hl.config({cursor={invisible=false}})`, `hl.monitor`, `hl.device`,
+  syntax errors and no-effect chunks return an error rather than a silent ok;
+  Q43/Q44/Q81 stay Missing. `set_enabled` on a handle re-emits the same rule
+  line with the updated enabled field; disabling removes the rule through the
+  existing `update_named_rule` disable path (and the anonymous handle cannot
+  exceed `MAX_WINDOW_RULES`).
+- **Consolidation required for budget.** Adapter Rust SLOC headroom was 1
+  line and Lua shim headroom 14 lines. Same-behaviour consolidation:
+  `state.rs` shared parse closures (`u32v/u64v/b01/nz32/tok/layout_opt`) and
+  `window_mut`, collapsed repeated state-response arms; `pikes-compat-lua.rs`
+  shared `SocketLines::read_until_line`, let-else policy/hello handlers;
+  `pikes-compat-hypr.rs` shared `adapter_path` and `poll_timeout` map_or;
+  `protocol.rs` shared `parse_rule_pair`, `hex_source` and `bounded_line`,
+  collapsed policy result parsing; `hypr_ipc.rs` let-else field expects. Final
+  adapter Rust 13,443/13,450 (7 headroom), Lua shim 2,244/2,250 (6 headroom).
+- **Acceptance.** Unit tests `parses_bounded_general_eval_source_and_rejects_invalid`
+  and runtime/anonymous identity parsing; `tests/compat_lua_adapter.rs` adds
+  `shim_eval_lua_general_sources_handles_and_stateful_globals` and
+  `external_adapter_eval_lua_window_rule_handles_stateful_globals_and_truthful_results`
+  (pinned-style general eval, unnamed handle lifecycle, named stateful rule,
+  `set_enabled`/`is_enabled`, replacement/disable, unsupported-op errors,
+  locked/malformed/oversized rejects, globals across evals, `rules_changed`);
+  `tests/hypr_ipc_adapter.rs` adds
+  `hyprctl_eval_window_rule_forwards_bounded_general_eval_socket_request`
+  (both pinned sources and exact `lua <hex>\n` line). Manifest Q45/Q84
+  Implemented with honest `compositor_behavior=partial` (rule property subset
+  unchanged); inventory 81 Implemented / 15 Partial / 11 Missing / 0 Verified
+  parity. Fresh orchestrator gates: fmt PASS (`fmt-1798868086`); focused
+  (`shell-1798868091`): hypr bin 49/0, lua bin 4/0, `compat_lua_adapter`
+  100/0, `hypr_ipc_adapter` 51/0; full `./lab/run test` 1,242 passed / 0
+  failed / 61 ignored (`test-1798868112`); budget PASS (`budget-1798868187`):
+  authority 52,397/52,400, renderer 2,399/2,400, adapter Rust 13,443/13,450,
+  Lua shim 2,244/2,250, deployment 72,752/72,800, authority stripped
+  4,194,648/4,700,000 B, adapter binary 1,069,000/1,220,000 B, hypr adapter
+  660,072/695,800 B, deployment stripped 5,923,720/6,650,000 B, RSS
+  5,644/6,656 KiB, idle 0 ns / 0 ctx; consumer audit PASS (`shell-1798868195`,
+  `rows=107 citations=188 content_matches=107 citation_matches=188
+  evidence_symbols=50 uncovered_dynamic=0 uncovered_companion=0`).
+- **Non-claims.** No arbitrary Lua in the authority or hypr adapter process;
+  no `hl.monitor`/`hl.device`/cursor `hl.config` runtime semantics; no new
+  os/io side effects beyond existing shim config patches; runtime rule property
+  coverage remains the documented adapter subset; no oracle differential
+  claim; `requirements-v3.tsv`, `lab/budgets.env` and ceilings untouched.

@@ -35,20 +35,19 @@
 //!   `[...]` array.
 //! * `-j devices` synthetic single fixed static-US keyboard seat (stub-backed;
 //!   Pikes has no physical devices or layout switching).
-//! * `eval <template>` accepts only the exact normalized pinned
+//! * `eval <source>` keeps the exact normalized pinned templates: the
 //!   `omarchy-hyprland-window-minimize` focus-without-warp Lua template with
 //!   one digits-only workspace id, translated to the existing closed
 //!   `hl.dsp.focus({ workspace = "N" })` dispatch (Pikes never warps the
-//!   pointer, so `cursor.no_warps` semantics hold inherently), the exact
-//!   pinned `omarchy-capture-region` `hl.dispatch(hl.dsp.cursor.move({ x = N,
-//!   y = N }))` template (non-negative bounded in-output coordinates -> closed
-//!   `hl.dsp.cursor.move({ x = N, y = N })` dispatch through the existing
-//!   adapter/authority pointer-move path), the exact pinned
-//!   `o.workspace_mode({ workspace = "N", mode = "M" })` toggle template
-//!   (N 1..=10, M dwindle|floating|scrolling) or the pinned
-//!   `hl.env("NAME", "VALUE", true)` locale template (bounded name/value
-//!   hex) forwarded to the Lua adapter's bounded private eval socket. No Lua
-//!   is evaluated in the shim, adapter or authority.
+//!   pointer, so `cursor.no_warps` semantics hold inherently); the pinned
+//!   `omarchy-capture-region` `hl.dispatch(hl.dsp.cursor.move({ x = N,
+//!   y = N }))` template (closed pointer-move dispatch); the pinned
+//!   `o.workspace_mode({ workspace = "N", mode = "M" })` toggle template;
+//!   and the pinned `hl.env("NAME", "VALUE", true)` locale template. Any
+//!   other non-blank source is accepted only as bounded general Lua
+//!   (printable ASCII plus LF/TAB, <=2048 bytes, `lua <hex>`) forwarded to
+//!   the Lua adapter's bounded private eval socket. No Lua is evaluated in the
+//!   shim, adapter or authority.
 //! * `switchxkblayout [--] all|pikes-seat0 <index>` accepts the pinned
 //!   `all <index>` and `-- <name> <index>` forms (optional `--`, bounded
 //!   single-token device name <=64 bytes, decimal index 0..=99 without a
@@ -56,7 +55,7 @@
 //!   only for index 0 of a configured single layout; other indices, unknown
 //!   devices, missing/multi-layout keymaps and authority absence fail closed
 //!   with a bounded error.
-//! * `hyprctl hyprsunset ...`, `keyword`, `reload`, all other `eval` strings,
+//! * `hyprctl hyprsunset ...`, `keyword`, `reload`, malformed `eval` strings,
 //!   `instances`, plain `activeworkspace`/`activewindow`, `layers`,
 //!   `monitors all`, arbitrary option names and malformed/oversized arguments
 //!   are rejected explicitly (nonzero exit, bounded stderr, no stdout, no
@@ -211,6 +210,7 @@ pub enum Command {
     WorkspaceMode { workspace: u8, mode: WorkspaceMode },
     EvalEnv { name: String, value: String },
     EvalCursorMove { x: i32, y: i32 },
+    EvalLua { source: String },
     SwitchXkbLayout { device: Option<String>, index: u8 },
     GetOption(OptionName),
     Batch(Vec<OptionName>),
@@ -445,11 +445,10 @@ pub fn parse_args(args: &[String]) -> Result<Command, ShmError> {
         if total > MAX_TOTAL_ARG_BYTES {
             return Err(ShmError::TotalTooLong);
         }
-        let allow_lf = eval_template && index == 1;
-        if !arg
-            .bytes()
-            .all(|byte| (0x20..=0x7e).contains(&byte) || (allow_lf && byte == b'\n'))
-        {
+        let allow_ws = eval_template && index == 1;
+        if !arg.bytes().all(|byte| {
+            (0x20..=0x7e).contains(&byte) || (allow_ws && matches!(byte, b'\n' | b'\t'))
+        }) {
             return Err(ShmError::InvalidChar);
         }
     }
@@ -606,9 +605,14 @@ pub fn parse_args(args: &[String]) -> Result<Command, ShmError> {
             if let Some((name, value)) = parse_eval_env(words[1]) {
                 return Ok(Command::EvalEnv { name, value });
             }
-            let (workspace, mode) =
-                parse_eval_workspace_mode(words[1]).ok_or(ShmError::Unsupported)?;
-            Ok(Command::WorkspaceMode { workspace, mode })
+            if let Some((workspace, mode)) = parse_eval_workspace_mode(words[1]) {
+                return Ok(Command::WorkspaceMode { workspace, mode });
+            }
+            let source =
+                crate::hypr::valid_lua_eval_source(words[1]).ok_or(ShmError::Unsupported)?;
+            Ok(Command::EvalLua {
+                source: source.to_string(),
+            })
         }
         _ => Err(ShmError::Unsupported),
     }
@@ -1066,8 +1070,11 @@ mod tests {
                 "accepted {bad:?}"
             );
             assert!(
-                parse_args(&args(&["eval", bad.as_str()])).is_err(),
-                "parse_args accepted invalid eval {bad:?}"
+                !matches!(
+                    parse_args(&args(&["eval", bad.as_str()])),
+                    Ok(Command::Dispatch(_))
+                ),
+                "parse_args accepted invalid focus template {bad:?}"
             );
         }
         let template = eval_template("2");
@@ -1117,7 +1124,10 @@ mod tests {
             "hl.env(\"LANG\", \"\", true) ,",
         ] {
             assert!(parse_eval_env(bad).is_none(), "accepted {bad:?}");
-            assert!(parse_args(&args(&["eval", bad])).is_err());
+            assert!(!matches!(
+                parse_args(&args(&["eval", bad])),
+                Ok(Command::EvalEnv { .. })
+            ));
         }
         assert_eq!(
             env_eval_request("LANG", "en_US.UTF-8"),
@@ -1177,8 +1187,11 @@ mod tests {
                 "accepted {bad:?}"
             );
             assert!(
-                parse_args(&args(&["eval", bad.as_str()])).is_err(),
-                "parse_args accepted invalid workspace eval {bad:?}"
+                !matches!(
+                    parse_args(&args(&["eval", bad.as_str()])),
+                    Ok(Command::WorkspaceMode { .. })
+                ),
+                "parse_args accepted invalid workspace template {bad:?}"
             );
         }
         assert_eq!(parse_eval_workspace_mode(&eval_template("2")), None);
@@ -1241,9 +1254,63 @@ mod tests {
         ] {
             assert!(parse_eval_cursor_move(&bad).is_none(), "accepted {bad:?}");
             assert!(
-                parse_args(&args(&["eval", bad.as_str()])).is_err(),
-                "parse_args accepted invalid cursor eval {bad:?}"
+                !matches!(
+                    parse_args(&args(&["eval", bad.as_str()])),
+                    Ok(Command::EvalCursorMove { .. })
+                ),
+                "parse_args accepted invalid cursor template {bad:?}"
             );
+        }
+    }
+
+    #[test]
+    fn parses_bounded_general_eval_source_and_rejects_invalid() {
+        let about =
+            "hl.window_rule({ match = { class = \"org.omarchy.about\" }, size = { 320, 240 } })";
+        let launch = "if omarchy_about_size_rule then omarchy_about_size_rule:set_enabled(false) end; omarchy_about_size_rule = nil; omarchy_about_size_rule = hl.window_rule({ match = { class = \"org.omarchy.about\" }, size = { 320, 240 } })";
+        let remote = "omarchy_closed_capture_owners = omarchy_closed_capture_owners or {}; omarchy_closed_capture_owners[\"owner\"] = true; if omarchy_closed_capture_owners[\"owner\"] then hl.window_rule({ name = \"omarchy-remote-screen-share\", match = { class = \".*\" }, no_screen_share = false, enabled = true }); end";
+        for source in [
+            about,
+            launch,
+            remote,
+            "hl.config({})",
+            "hl.window_rule(\n  { match = { class = \"x\" } }\t)",
+        ] {
+            let expected = crate::hypr::valid_lua_eval_source(source).expect("source");
+            assert_eq!(
+                parse_args(&args(&["eval", source])),
+                Ok(Command::EvalLua {
+                    source: expected.to_string()
+                })
+            );
+        }
+        assert_eq!(
+            parse_args(&args(&["eval", "  hl.window_rule({}) \n\t"])),
+            Ok(Command::EvalLua {
+                source: "hl.window_rule({})".to_string()
+            })
+        );
+        let oversized = "a".repeat(2049);
+        for bad in [
+            "   \t\n".to_string(),
+            "hl.config({})\r".to_string(),
+            "hl.config({})\u{1}".to_string(),
+            "hl.config({})\u{7f}".to_string(),
+            "hl.config(\u{e9})".to_string(),
+            oversized,
+        ] {
+            assert!(
+                parse_args(&args(&["eval", bad.as_str()])).is_err(),
+                "accepted invalid eval {bad:?}"
+            );
+        }
+        for raw in [
+            vec!["eval"],
+            vec!["eval", about, "extra"],
+            vec!["-j", "eval", about],
+            vec!["eval", ""],
+        ] {
+            assert!(parse_args(&args(&raw)).is_err(), "accepted {raw:?}");
         }
     }
 
@@ -1322,7 +1389,6 @@ mod tests {
             vec!["-j", "reload"],
             vec!["configerrors", "extra"],
             vec!["-j", "configerrors"],
-            vec!["eval", "hl.config({})"],
             vec!["getoption", "decoration:rounding"],
             vec!["--batch", "getoption decoration:rounding"],
             vec!["-j", "dispatch", "hl.dsp.focus({ workspace = \"2\" })"],

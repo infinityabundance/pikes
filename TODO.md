@@ -4565,6 +4565,33 @@ claim without evidence. Keep classifications honest and the authority razor-thin
   uncovered_companion=0). Non-claims: dispatch-only and closed mixed chunks
   only (Hyprland also accepts arbitrary batch chunks); `MAX_WINDOWS = 32`
   truncation matches the authority bound; no live/differential run.
+  **D300 Q45/Q84 bounded general Lua eval and runtime window-rule handles:**
+  `hyprctl eval <source>` keeps the closed pinned templates and otherwise
+  forwards bounded general Lua (printable ASCII + LF/TAB, <=2048 bytes,
+  `lua <hex>`) over the private eval socket to the persistent Lua 5.5.1 shim,
+  which runs it in its existing `_G` with the existing host patches and
+  persists globals across evals. Runtime `hl.window_rule` now returns a handle
+  (`set_enabled`, `is_enabled`) for named and internal `@anon:<n>` rules;
+  updates reuse `update_named_rule` → `rules_changed` → authority policy.
+  Eval succeeds only when a supported runtime effect was emitted and no
+  unsupported/ignored marker occurred, so `hl.monitor`/`hl.device`/cursor
+  `hl.config` still fail closed (Q43/Q44/Q81 stay Missing). Tests:
+  `parses_bounded_general_eval_source_and_rejects_invalid`,
+  `shim_eval_lua_general_sources_handles_and_stateful_globals`,
+  `external_adapter_eval_lua_window_rule_handles_stateful_globals_and_truthful_results`,
+  `hyprctl_eval_window_rule_forwards_bounded_general_eval_socket_request`.
+  Manifest: Q45/Q84 Implemented with honest `compositor_behavior=partial`
+  (rule property subset unchanged); inventory 81 Implemented / 15 Partial / 11
+  Missing / 0 Verified parity. Fresh verification: fmt PASS
+  (`fmt-1798868086`); focused (`shell-1798868091`): hypr bin 49/0, lua bin 4/0,
+  `compat_lua_adapter` 100/0, `hypr_ipc_adapter` 51/0; full `./lab/run test`
+  1,242/0/61 (`test-1798868112`); budget PASS (`budget-1798868187`): authority
+  52,397, renderer 2,399, adapter Rust 13,443, Lua shim 2,244, deployment
+  72,752, authority stripped 4,194,648 B, hypr adapter 660,072 B, deployment
+  stripped 5,923,720 B, RSS 5,644, idle 0/0; audit PASS (`shell-1798868195`,
+  evidence_symbols=50). Non-claims: no authority/renderer change; no
+  `hl.monitor`/`hl.device`/cursor config runtime semantics; no oracle
+  differential claim.
 - [ ] **Full-resolution real applications and capture.** Prove at 1440p, 4K and
   5K with real full-screen GTK, Qt, Chromium, wallpaper layer surfaces and
   multiple tiled/overlapping windows, plus capture, resizing, renderer recovery

@@ -21544,3 +21544,46 @@ no host devices, no Python). Artifacts are fresh under `lab/artifacts/`.
   output-scale changes, GL resampling, WM layout/viewport integration, live
   desktop rebuild or differential oracle claim; `requirements-v3.tsv`,
   `lab/budgets.env` and ceilings untouched.
+
+## D300 — Bounded general Lua `eval` and runtime window-rule handles (`Q45`, `Q84`)
+
+- **Commands run (orchestrator, bounded lab).** `./lab/run fmt`
+  (`fmt-1798868086`, exit 0); focused (`shell-1798868091`, exit 0):
+  `--bin pikes-compat-hypr` 49/0, `--bin pikes-compat-lua` 4/0, `--test
+  compat_lua_adapter` 100/0, `--test hypr_ipc_adapter` 51/0; full `./lab/run
+  test` (`test-1798868112`, exit 0, 1,242 passed / 0 failed / 61 ignored);
+  budget (`budget-1798868187`, `budget_verdict=PASS`); consumer audit
+  (`shell-1798868195`, `verdict=PASS`, `rows=107 citations=188
+  content_matches=107 citation_matches=188 evidence_symbols=50
+  uncovered_dynamic=0 uncovered_companion=0`). No live desktop/oracle/
+  comparison run in this increment.
+- **Budget evidence (`budget-1798868187`).** Authority SLOC 52,397/52,400;
+  renderer 2,399/2,400; adapter Rust 13,443/13,450; Lua shim 2,244/2,250;
+  deployment 72,752/72,800; authority stripped 4,194,648/4,700,000 B; adapter
+  binary 1,069,000/1,220,000 B; hypr adapter 660,072/695,800 B; deployment
+  stripped 5,923,720/6,650,000 B; ready RSS 5,644/6,656 KiB; idle CPU 0 ns / 0
+  context switches.
+- **Behaviour-preservation evidence.** Consolidation is mechanical
+  same-behaviour sharing: `SocketLines::read_until_line` reproduces both the
+  nonblocking `try_read_line` (deadline None returns `Ok(None)` on WouldBlock)
+  and the deadline-bounded `read_line` loop; `state.rs` parse closures wrap
+  the identical `parse_u32_digits`/`parse_u64_digits`/`parse_bool01`/
+  `nonzero_u32`/`validate_token`/`validate_layout_value` helpers and
+  `window_mut` the identical window lookup error; `protocol.rs` `parse_rule_pair`
+  reuses `parse_u32_field`/`parse_i32_field` with the same bounds/messages;
+  `hypr_ipc.rs` let-else field expects return the same `ERR_UNSUPPORTED`.
+  Existing tests pass unchanged; the only intentional behaviour changes are
+  the new `eval` acceptance (previously `ShmError::Unsupported`) and anonymous
+  runtime rules (previously `runtime_ignored`) plus the protocol-aligned
+  runtime handle return.
+- **Semantics evidence.** General eval reply is `invoked <seq> ok` only when
+  pcall succeeded, a supported runtime effect was emitted and no ignored/
+  rejected marker occurred; otherwise `error`. Unsupported pinned evals
+  (`hl.config({cursor=...})`, `hl.monitor`, `hl.device`) are rejected, so
+  Q43/Q44/Q81 remain honestly Missing. Locked/busy/runtime-dead paths are
+  unchanged. Named and `@anon:` rules flow through `parse_runtime_rule` →
+  `update_named_rule` → `rules_changed`.
+- **Non-claims.** No authority/renderer change; no oracle differential claim;
+  no `hl.monitor`/`hl.device`/cursor config runtime semantics; no new os/io
+  side effects; `requirements-v3.tsv`, `lab/budgets.env` and ceilings
+  untouched.

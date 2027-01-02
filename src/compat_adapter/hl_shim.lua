@@ -89,6 +89,8 @@ local timer_count = 0
 local loaded = false
 local in_callback = false
 local runtime_action_count = 0
+local anon_rule_seq = 0
+local eval_active, eval_ok, eval_bad = false, false, false
 local action_seq = 0
 local active_tokens = {}
 local event_callbacks = {}
@@ -106,6 +108,16 @@ local window_by_id = {}
 local known_windows = {}
 local active_window = nil
 local function emit_runtime(line)
+  if eval_active then
+    if line:match("^rule\t") or line:match("^workspace_rule_") or line:match("^config_layout ")
+        or line:match("^action ") or line:match("^timer ") or line:match("^on ") or line:match("^env\t") then
+      eval_ok = true
+    elseif line:match("^rule_rejected") or line:match("^runtime_ignored")
+        or line:match("^runtime_config_ignored") or line:match("^action_rejected")
+        or line:match("^timer_rejected") then
+      eval_bad = true
+    end
+  end
   io.stdout:write(line, "\n")
   io.stdout:flush()
 end
@@ -991,31 +1003,9 @@ end
 
 function hl.on(event, callback)
   bump("hl.on")
-  if serve_mode and loaded then
-    if not in_callback then
-      runtime_reject("on_runtime")
-      return
-    end
-    if type(event) == "string" and EVENT_ALLOW[event] and type(callback) == "function" then
-      if event_registration_count >= MAX_EVENT_REGISTRATIONS then
-        bump("event_limit")
-      else
-        local id = alloc_callback(callback)
-        if id then
-          local list = event_callbacks[event]
-          if not list then list = {}; event_callbacks[event] = list end
-          list[#list + 1] = id
-          event_registration_count = event_registration_count + 1
-          bump("event_registered")
-          emit_runtime(string.format("on %s %d", event, id))
-        end
-      end
-    elseif type(event) == "string" and not EVENT_ALLOW[event] then
-      bump("event_deferred")
-      bump("event_deferred_" .. event:gsub("[^%w]", "_"))
-    else
-      bump("event_invalid")
-    end
+  local runtime = serve_mode and loaded
+  if runtime and not in_callback then
+    runtime_reject("on_runtime")
     return
   end
   if type(event) == "string" and EVENT_ALLOW[event] and type(callback) == "function" then
@@ -1025,14 +1015,15 @@ function hl.on(event, callback)
       local id = alloc_callback(callback)
       if id then
         local list = event_callbacks[event]
-        if not list then
-          list = {}
-          event_callbacks[event] = list
-        end
+        if not list then list = {}; event_callbacks[event] = list end
         list[#list + 1] = id
         event_registration_count = event_registration_count + 1
-        add_line("on\t" .. esc(event) .. "\t" .. tostring(id))
         bump("event_registered")
+        if runtime then
+          emit_runtime(string.format("on %s %d", event, id))
+        else
+          add_line("on\t" .. esc(event) .. "\t" .. tostring(id))
+        end
       end
     end
   elseif type(event) == "string" and not EVENT_ALLOW[event] then
@@ -1041,7 +1032,9 @@ function hl.on(event, callback)
   else
     bump("event_invalid")
   end
-  rec("on", event, type(callback))
+  if not runtime then
+    rec("on", event, type(callback))
+  end
 end
 
 function hl.exec_cmd(command, options)
@@ -1080,52 +1073,41 @@ function hl.window_rule(spec)
     return
   end
   local match = type(spec.match) == "table" and spec.match or {}
+  local runtime = serve_mode and (in_callback or loaded)
   local function prop_reason(name)
     bump("window_rule_unsupported")
     bump("window_rule_unsupported_" .. name)
   end
-  local runtime = serve_mode and (in_callback or loaded)
-  local runtime_named = false
+  local function reject_rule(reason, prop)
+    if runtime then
+      bump("runtime_window_rule_rejected")
+      emit_runtime("rule_rejected reason=" .. reason)
+    elseif prop then
+      prop_reason(prop)
+    end
+  end
   local name_v = ""
   if spec.name ~= nil then
     local valid_name = type(spec.name) == "string" and #spec.name >= 1 and #spec.name <= 64
       and spec.name:match("^[A-Za-z0-9_.%-]+$") ~= nil
     if not valid_name then
-      if runtime then
-        bump("runtime_window_rule_rejected")
-        emit_runtime("rule_rejected reason=name")
-      else
-        bump("window_rule_unsupported")
-        bump("window_rule_unsupported_name")
-      end
+      reject_rule("name", "name")
       return
     end
     name_v = spec.name
-    runtime_named = runtime
   elseif runtime then
-    bump("runtime_window_rule_ignored")
-    emit_runtime("runtime_ignored kind=window_rule")
-    return
+    anon_rule_seq = anon_rule_seq % 0x7fffffff + 1
+    name_v = "@anon:" .. tostring(anon_rule_seq)
   end
   local enabled_v = ""
   if spec.enabled ~= nil then
     if type(spec.enabled) ~= "boolean" then
-      if runtime_named then
-        bump("runtime_window_rule_rejected")
-        emit_runtime("rule_rejected reason=enabled")
-      else
-        prop_reason("enabled")
-      end
+      reject_rule("enabled", "enabled")
       return
     end
     enabled_v = spec.enabled and "1" or "0"
     if not spec.enabled and name_v == "" then
-      if runtime_named then
-        bump("runtime_window_rule_rejected")
-        emit_runtime("rule_rejected reason=enabled")
-      else
-        prop_reason("enabled")
-      end
+      reject_rule("enabled", "enabled")
       return
     end
   end
@@ -1166,10 +1148,7 @@ function hl.window_rule(spec)
     end
   end
   if bad_match then
-    if runtime_named then
-      bump("runtime_window_rule_rejected")
-      emit_runtime("rule_rejected reason=match")
-    end
+    reject_rule("match", nil)
     return
   end
   local function text(value)
@@ -1386,22 +1365,25 @@ function hl.window_rule(spec)
     fields[#fields + 1] = esc_rule(noshare_v)
   end
   local line = table.concat(fields, "\t")
-  if runtime_named then
-    if unsupported > 0 then
-      bump("runtime_window_rule_rejected")
-      emit_runtime("rule_rejected reason=shape")
-      return
-    end
-    if #line > 4096 then
-      bump("runtime_window_rule_rejected")
-      emit_runtime("rule_rejected reason=large")
-      return
-    end
+  if runtime then
+    if unsupported > 0 then reject_rule("shape", nil) return end
+    if #line > 4096 then reject_rule("large", nil) return end
     bump("runtime_window_rule")
     emit_runtime(line)
-  else
-    add_line(line)
+    local handle = { _enabled = enabled_v ~= "0" }
+    local function set_enabled(a, b)
+      if a == handle then a = b end
+      if type(a) ~= "boolean" then return end
+      handle._enabled = a
+      fields[22] = a and "1" or "0"
+      emit_runtime(table.concat(fields, "\t"))
+    end
+    local function is_enabled() return handle._enabled end
+    handle.set_enabled = set_enabled
+    handle.is_enabled = is_enabled
+    return handle
   end
+  add_line(line)
 end
 
 function hl.workspace_rule(spec)
@@ -2181,6 +2163,7 @@ if serve_mode and ok then
       local rest = line:sub(8)
       local seq, op, ws_raw, mode = rest:match("^([1-9]%d*) (workspace_mode) ([1-9]%d?) (%S+)$")
       local fn_seq, fn_hex = rest:match("^([1-9]%d*) dispatch_fn (%x+)$")
+      local ev_seq, ev_hex = rest:match("^([1-9]%d*) eval (%x+)$")
       local fn_fn = nil
       local fn_shape = false
       if fn_seq then
@@ -2195,7 +2178,32 @@ if serve_mode and ok then
           if loaded and type(value) == "function" then fn_fn = value end
         end
       end
-      if fn_seq then
+      if ev_seq then
+        local src = from_hex(ev_hex)
+        local ev_ok = #src >= 1 and #src <= 2048 and src:match("%S") ~= nil
+        if ev_ok then
+          for i = 1, #src do
+            local b = src:byte(i)
+            if (b < 32 and b ~= 9 and b ~= 10) or b > 126 then ev_ok = false break end
+          end
+        end
+        if not ev_ok or tonumber(ev_seq) > 0x7fffffff then
+          emit_runtime("protocol_error")
+        else
+          local chunk = real_load(src, "=eval", "t", _G)
+          if not chunk then
+            emit_runtime("invoked " .. ev_seq .. " error")
+          else
+            eval_active, eval_ok, eval_bad = true, false, false
+            in_callback = true
+            runtime_action_count = 0
+            local ran = pcall(chunk)
+            in_callback = false
+            eval_active = false
+            emit_runtime("invoked " .. ev_seq .. (ran and eval_ok and not eval_bad and " ok" or " error"))
+          end
+        end
+      elseif fn_seq then
         if not fn_shape then
           emit_runtime("protocol_error")
         elseif not fn_fn then

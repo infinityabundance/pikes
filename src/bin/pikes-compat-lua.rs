@@ -307,25 +307,36 @@ impl SocketLines {
         Ok(Some(text.trim_end_matches('\r').to_string()))
     }
 
-    fn try_read_line(&mut self) -> Result<Option<String>, String> {
+    fn read_until_line(&mut self, deadline: Option<Instant>) -> Result<Option<String>, String> {
         loop {
             if let Some(line) = self.take_line()? {
                 return Ok(Some(line));
             }
-            self.stream
-                .set_nonblocking(true)
-                .map_err(|e| format!("adapter socket nonblocking: {e}"))?;
             let mut chunk = [0u8; 512];
-            let result = self.stream.read(&mut chunk);
-            let _ = self.stream.set_nonblocking(false);
-            match result {
+            match self.stream.read(&mut chunk) {
                 Ok(0) => return Err("adapter socket closed".to_string()),
                 Ok(n) => self.buf.extend_from_slice(&chunk[..n]),
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Ok(None),
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(e)
+                    if e.kind() == io::ErrorKind::WouldBlock
+                        || e.kind() == io::ErrorKind::TimedOut =>
+                {
+                    if deadline.is_none_or(|d| Instant::now() >= d) {
+                        return Ok(None);
+                    }
+                }
                 Err(e) => return Err(format!("adapter socket read: {e}")),
             }
         }
+    }
+
+    fn try_read_line(&mut self) -> Result<Option<String>, String> {
+        self.stream
+            .set_nonblocking(true)
+            .map_err(|e| format!("adapter socket nonblocking: {e}"))?;
+        let result = self.read_until_line(None);
+        let _ = self.stream.set_nonblocking(false);
+        result
     }
 
     fn fd(&self) -> &UnixStream {
@@ -338,27 +349,7 @@ impl SocketLines {
 
     /// Read one newline-delimited line within `timeout`; `None` on timeout.
     fn read_line(&mut self, timeout: Duration) -> Result<Option<String>, String> {
-        let deadline = Instant::now() + timeout;
-        loop {
-            if let Some(line) = self.take_line()? {
-                return Ok(Some(line));
-            }
-            let mut chunk = [0u8; 512];
-            match self.stream.read(&mut chunk) {
-                Ok(0) => return Err("adapter socket closed".to_string()),
-                Ok(n) => self.buf.extend_from_slice(&chunk[..n]),
-                Err(e)
-                    if e.kind() == io::ErrorKind::WouldBlock
-                        || e.kind() == io::ErrorKind::TimedOut =>
-                {
-                    if Instant::now() >= deadline {
-                        return Ok(None);
-                    }
-                }
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-                Err(e) => return Err(format!("adapter socket read: {e}")),
-            }
-        }
+        self.read_until_line(Some(Instant::now() + timeout))
     }
 
     fn close(&mut self) {
@@ -759,6 +750,7 @@ struct ActiveTimer {
 enum InvokeKind {
     WorkspaceMode { workspace: u32, mode: &'static str },
     DispatchFunction,
+    Eval,
 }
 
 impl InvokeKind {
@@ -770,7 +762,12 @@ impl InvokeKind {
                 "event workspace_mode result={result}{tail} workspace={workspace} mode={mode}"
             );
         }
-        format!("event dispatch_fn result={result}{tail}")
+        let label = if matches!(self, Self::Eval) {
+            "eval_fn"
+        } else {
+            "dispatch_fn"
+        };
+        format!("event {label} result={result}{tail}")
     }
 }
 
@@ -1717,6 +1714,10 @@ impl Adapter {
                 InvokeKind::DispatchFunction,
                 format!("dispatch_fn {}", state::hex_bytes(source.as_bytes())),
             ),
+            EvalRequest::Lua { source } => (
+                InvokeKind::Eval,
+                format!("eval {}", state::hex_bytes(source.as_bytes())),
+            ),
             EvalRequest::Env { name, value } => {
                 self.handle_eval_env(&name, &value);
                 return;
@@ -1964,10 +1965,10 @@ impl Adapter {
     }
 
     fn apply_watch_snapshot(&mut self, snapshot: state::Snapshot) {
-        let events_map = match self.runtime.as_ref() {
-            Some(runtime) if runtime.alive => runtime.events.clone(),
-            _ => return,
+        let Some(runtime) = self.runtime.as_ref().filter(|runtime| runtime.alive) else {
+            return;
         };
+        let events_map = runtime.events.clone();
         if self.previous_snapshot.is_none() {
             self.last_snapshot = Some(snapshot.clone());
             self.previous_snapshot = Some(snapshot);
@@ -2089,10 +2090,10 @@ impl Adapter {
             }
             return;
         }
-        let event = match self.watch.as_mut() {
-            Some(stream) => stream.poll(now),
-            None => return,
+        let Some(stream) = self.watch.as_mut() else {
+            return;
         };
+        let event = stream.poll(now);
         match event {
             ctl::WatchEvent::Pending => {}
             ctl::WatchEvent::Ready(Ok(response)) => {
@@ -2605,12 +2606,9 @@ impl Adapter {
     }
 
     fn handle_policy_line(&mut self, line: &str) {
-        let request = match parse_policy_request(line) {
-            Ok(request) => request,
-            Err(_) => {
-                self.logger.log("event policy_request_rejected");
-                return;
-            }
+        let Ok(request) = parse_policy_request(line) else {
+            self.logger.log("event policy_request_rejected");
+            return;
         };
         let result = match policy::evaluate_request(&self.rules, &request) {
             Ok(result) => result,
@@ -2622,12 +2620,9 @@ impl Adapter {
                 return;
             }
         };
-        let response = match encode_policy_result(request.token, request.generation, &result) {
-            Ok(response) => response,
-            Err(_) => {
-                self.logger.log("event policy_result_rejected");
-                return;
-            }
+        let Ok(response) = encode_policy_result(request.token, request.generation, &result) else {
+            self.logger.log("event policy_result_rejected");
+            return;
         };
         if let Err(e) = self.sock.write_all(format!("{response}\n").as_bytes()) {
             self.logger.log(&format!(
@@ -2764,10 +2759,10 @@ impl Adapter {
 
     fn hello(&mut self) -> Result<(), String> {
         self.sock.write_all(HELLO_LINE.as_bytes())?;
-        match self.sock.read_line(Duration::from_secs(2))? {
-            Some(line) => parse_hello_response(&line),
-            None => Err("hello response timeout".to_string()),
-        }
+        let Some(line) = self.sock.read_line(Duration::from_secs(2))? else {
+            return Err("hello response timeout".to_string());
+        };
+        parse_hello_response(&line)
     }
 
     fn install_response_malformed(&mut self, error: &str) -> ReplyDisposition {

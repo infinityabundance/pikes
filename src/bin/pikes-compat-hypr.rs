@@ -1429,10 +1429,9 @@ fn schedule_watch_retry(retry_at: &mut Instant, backoff: &mut Duration, now: Ins
 }
 
 fn poll_timeout(deadline: Option<Instant>, now: Instant) -> Duration {
-    match deadline {
-        Some(deadline) => deadline.saturating_duration_since(now),
-        None => Duration::from_millis(1000),
-    }
+    deadline.map_or(Duration::from_millis(1000), |d| {
+        d.saturating_duration_since(now)
+    })
 }
 
 fn invoked_as_hyprctl() -> bool {
@@ -1688,8 +1687,8 @@ fn shim_getoption(path: Option<&Path>, option: hyprctl::OptionName) -> Result<St
             .map_err(|code| code.to_string());
     };
     let request = format!("j/getoption {}", option.canonical());
-    shim_checked(path, &request, "getoption", |response| {
-        response.starts_with('{') && response.ends_with('}')
+    shim_checked(path, &request, "getoption", |r| {
+        r.starts_with('{') && r.ends_with('}')
     })
 }
 
@@ -1699,8 +1698,8 @@ fn shim_devices(instance: Option<&str>, plain: bool) -> Result<String, String> {
         if plain {
             shim_request_text(&path, "devices").map_err(|code| code.to_string())
         } else {
-            shim_checked(&path, "j/devices", "devices", |response| {
-                response.starts_with('{') && response.ends_with('}')
+            shim_checked(&path, "j/devices", "devices", |r| {
+                r.starts_with('{') && r.ends_with('}')
             })
         }
     } else {
@@ -1718,21 +1717,18 @@ fn execute_shim(command: hyprctl::Command, instance: Option<&str>) -> Result<Str
         }
         Ok(())
     };
+    let adapter_path = || -> Result<Option<PathBuf>, String> {
+        Ok(shim_uses_adapter(instance)
+            .then(|| resolve(false))
+            .transpose()?)
+    };
     match command {
         hyprctl::Command::GetOption(option) => {
-            let path = if shim_uses_adapter(instance) {
-                Some(resolve(false)?)
-            } else {
-                None
-            };
+            let path = adapter_path()?;
             shim_getoption(path.as_deref(), option)
         }
         hyprctl::Command::Batch(options) => {
-            let path = if shim_uses_adapter(instance) {
-                Some(resolve(false)?)
-            } else {
-                None
-            };
+            let path = adapter_path()?;
             let snapshot = if path.is_none() {
                 Some(shim_authority_snapshot()?)
             } else {
@@ -1773,8 +1769,8 @@ fn execute_shim(command: hyprctl::Command, instance: Option<&str>) -> Result<Str
         hyprctl::Command::Version { json } => {
             let path = resolve(false)?;
             if json {
-                shim_checked(&path, "j/version", "version", |response| {
-                    response.starts_with('{') && response.ends_with('}')
+                shim_checked(&path, "j/version", "version", |r| {
+                    r.starts_with('{') && r.ends_with('}')
                 })
             } else {
                 shim_request_text(&path, "version").map_err(|code| code.to_string())
@@ -1874,6 +1870,9 @@ fn execute_shim(command: hyprctl::Command, instance: Option<&str>) -> Result<Str
         hyprctl::Command::EvalEnv { name, value } => {
             shim_eval_line(&format!("{}\n", hyprctl::env_eval_request(&name, &value)))
         }
+        hyprctl::Command::EvalLua { source } => {
+            shim_eval_line(&format!("lua {}\n", hypr::hex_bytes(source.as_bytes())))
+        }
         hyprctl::Command::EvalCursorMove { x, y } => {
             let path = resolve(false)?;
             let request = format!("dispatch hl.dsp.cursor.move({{ x = {x}, y = {y} }})");
@@ -1923,13 +1922,12 @@ fn execute_shim(command: hyprctl::Command, instance: Option<&str>) -> Result<Str
 }
 
 fn run_hyprctl_shim() -> i32 {
-    let args = match env::args_os()
+    let Ok(args) = env::args_os()
         .skip(1)
         .map(|arg| arg.into_string().map_err(|_| ()))
         .collect::<Result<Vec<_>, _>>()
-    {
-        Ok(args) => args,
-        Err(_) => return shim_error("invalid argument encoding", 2),
+    else {
+        return shim_error("invalid argument encoding", 2);
     };
     let (instance, command) = match hyprctl::parse_invocation(&args) {
         Ok(parsed) => parsed,

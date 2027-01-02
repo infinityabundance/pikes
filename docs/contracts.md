@@ -16239,3 +16239,62 @@ IPC request coverage baseline (D224)
   software composition mapping. Verification: `cargo test --test viewporter`
   (18 tests), `cargo test --lib session` and `tests/architecture_budget.rs`
   in the bounded lab.
+
+## 147. Bounded general `hyprctl eval` and runtime window-rule handles (D300)
+
+- **Bounded eval request.** `hyprctl eval <source>` keeps its existing closed
+  template fast paths (focus workspace, cursor move, `hl.env`,
+  `o.workspace_mode`) unchanged and otherwise accepts bounded general Lua
+  source: printable ASCII plus LF/TAB only, no NUL/control/non-ASCII bytes,
+  non-blank after trimming outer spaces/LF/TAB, at most 2048 bytes
+  (`state::MAX_EVAL_LUA_BYTES`), forwarded as `lua <hex>` over the private
+  `lua-eval.sock`. `protocol::parse_eval_request` validates the identical
+  trimmed source at the adapter boundary; `MAX_EVAL_REQUEST_BYTES` is
+  2 * 2048 + 8. Empty/whitespace-only, control characters, oversized source,
+  `-j eval` and malformed hex lines are rejected (`err malformed` before an
+  invoke starts). The bounded source is written to the persistent Lua process
+  but never logged: adapter logs use `event eval_fn result=...` summaries only.
+- **In-process `_G` semantics.** The shim loads the source with
+  `real_load(source, "=eval", "t", _G)` under `in_callback = true`, so the
+  chunk sees and persists real globals (`omarchy_about_size_rule`, `o`,
+  tables, function definitions) across eval calls in the same persistent Lua
+  process, subject to the existing shim `_G` patches (`os.execute`/write-io
+  denied, private `io.popen` policy unchanged). It is not a fresh sandbox.
+- **Runtime rule handles and anonymous identity.** In runtime mode (loaded
+  serve process/callback/eval; not config load) `hl.window_rule` returns a
+  handle table for named and unnamed valid rules. Handles implement
+  `set_enabled(boolean)` and `is_enabled()` (colon method call and standard
+  dot method forms; invalid/nil arguments do not mutate state) and re-emit the
+  existing 26/31-field `rule` line so the adapter replaces/removes the same
+  rule, flips `rules_changed` and the authority re-evaluates policy. Unnamed
+  runtime rules receive a collision-free internal name `@anon:<1..=10 digits>`
+  (`@`, `:` are outside user rule names); `protocol::valid_rule_identity`
+  validates this reserved form in runtime rule parsing and policy updates,
+  while load-time `hl.window_rule` keeps its declarative `rule` emission and
+  nil return. `MAX_WINDOW_RULES` still bounds the runtime rule table.
+- **No silent no-ops.** An eval invoke replies `invoked <seq> ok` only when the
+  chunk ran without Lua error, emitted at least one supported runtime effect
+  (`rule`, `workspace_rule_*`, `config_layout`, `action`, `timer`, `on`,
+  `env`), and emitted no unsupported/ignored marker (`rule_rejected`,
+  `runtime_ignored`, `runtime_config_ignored`, `action_rejected`,
+  `timer_rejected`). Thus `hl.config({cursor={invisible=false}})`, `hl.monitor`,
+  `hl.device`, syntax errors and no-effect chunks return `err lua_error` (or
+  the existing partial/uncertain classification when some effects applied).
+  Locked sessions reject before invoking (`err locked`); busy/runtime-dead
+  paths keep the existing `err busy`/`err runtime_unavailable`/
+  `err runtime_ended` behavior shared with `dispatch_fn`.
+- **Truthful accounting and non-claims.** `EvalRequest::Lua`/`InvokeKind::Eval`
+  use the existing `ActionCounts` and `invoke_response` classification and the
+  existing 1000 ms `INVOKE_TIMEOUT`; no authority or renderer code changes.
+  Non-claims: no arbitrary Lua execution in the authority or hypr adapter
+  process; no `hl.monitor`, `hl.device` or cursor `hl.config` runtime
+  semantics; no new os/io side effects beyond the existing shim config patches;
+  no differential oracle claim against the pinned Hyprland `LuaWindowRule`
+  binary. Runtime rule property support remains the documented adapter subset
+  (unsupported properties still reject the runtime rule). Verification:
+  `src/compat_adapter/hyprctl.rs` unit tests,
+  `tests/compat_lua_adapter.rs`
+  (`shim_eval_lua_general_sources_handles_and_stateful_globals`,
+  `external_adapter_eval_lua_window_rule_handles_stateful_globals_and_truthful_results`),
+  `tests/hypr_ipc_adapter.rs`
+  `hyprctl_eval_window_rule_forwards_bounded_general_eval_socket_request`.

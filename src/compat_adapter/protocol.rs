@@ -78,7 +78,7 @@ pub const MAX_SPECIAL_NAME_BYTES: usize = 32;
 /// Largest accepted relative keyboard resize delta per axis (pixels).
 pub const MAX_RESIZE_PIXELS: i32 = 1024;
 pub const MAX_MOVE_REL_STEP: i32 = 1024;
-pub const MAX_EVAL_REQUEST_BYTES: usize = 2 * MAX_ENV_NAME_BYTES + 2 * MAX_ENV_VALUE_BYTES + 8;
+pub const MAX_EVAL_REQUEST_BYTES: usize = 2 * crate::state::MAX_EVAL_LUA_BYTES + 8;
 pub const MAX_GROUP_MEMBERS: usize = 8;
 
 /// Validated bounded inline named special-workspace token (Copy).
@@ -475,6 +475,15 @@ pub fn valid_rule_name(name: &str) -> bool {
         && name
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+}
+
+/// Internal anonymous runtime rule identity `@anon:<1..=10 digits, no leading
+/// zero>`. User rule names cannot contain `@` or `:`, so it cannot collide.
+pub fn valid_rule_identity(name: &str) -> bool {
+    valid_rule_name(name)
+        || name
+            .strip_prefix("@anon:")
+            .is_some_and(|rest| !rest.starts_with('0') && all_digits(rest, 10))
 }
 
 /// Closed workspace match: exact slot `1..=10`, or `r<a-b>` with bounded
@@ -1086,34 +1095,34 @@ fn parse_rule_idle(value: &str) -> Result<Option<RuleIdleInhibit>, String> {
         .ok_or_else(|| "invalid rule idle_inhibit".to_string())
 }
 
-fn parse_rule_size(value: &str) -> Result<Option<(u32, u32)>, String> {
+fn parse_rule_pair<T>(
+    value: &str,
+    invalid: &str,
+    parse: impl Fn(&str) -> Result<T, String>,
+) -> Result<Option<(T, T)>, String> {
     if value.is_empty() {
         return Ok(None);
     }
-    let (w, h) = value
-        .split_once('x')
-        .ok_or_else(|| "invalid rule size".to_string())?;
-    let parse = |part: &str| -> Result<u32, String> {
-        if part.is_empty() || part.len() > 5 || !part.bytes().all(|b| b.is_ascii_digit()) {
-            return Err("invalid rule size".to_string());
-        }
-        let n: u32 = part.parse().map_err(|_| "invalid rule size".to_string())?;
-        if n == 0 || n > MAX_RULE_SIZE {
-            return Err("rule size out of range".to_string());
-        }
-        Ok(n)
-    };
-    Ok(Some((parse(w)?, parse(h)?)))
+    let (first, second) = value.split_once('x').ok_or_else(|| invalid.to_string())?;
+    Ok(Some((parse(first)?, parse(second)?)))
+}
+
+fn parse_rule_size(value: &str) -> Result<Option<(u32, u32)>, String> {
+    parse_rule_pair(value, "invalid rule size", |part| {
+        parse_u32_field(
+            part,
+            5,
+            false,
+            "invalid rule size",
+            1,
+            MAX_RULE_SIZE,
+            "rule size out of range",
+        )
+    })
 }
 
 fn parse_rule_move(value: &str) -> Result<Option<(i32, i32)>, String> {
-    if value.is_empty() {
-        return Ok(None);
-    }
-    let (x, y) = value
-        .split_once('x')
-        .ok_or_else(|| "invalid rule move".to_string())?;
-    let parse = |part: &str| {
+    parse_rule_pair(value, "invalid rule move", |part| {
         parse_i32_field(
             part,
             5,
@@ -1122,8 +1131,7 @@ fn parse_rule_move(value: &str) -> Result<Option<(i32, i32)>, String> {
             MAX_RULE_COORD as u32,
             "rule move out of range",
         )
-    };
-    Ok(Some((parse(x)?, parse(y)?)))
+    })
 }
 
 fn parse_opacity_milli(token: &str) -> Result<u16, String> {
@@ -1240,7 +1248,7 @@ fn parse_rule_fields(fields: &[&str]) -> Result<WindowRule, String> {
     let has_extended_props = fields.len() == 31;
     let name = if extended {
         let name = unescape(fields[20], MAX_RULE_NAME_BYTES)?;
-        if !name.is_empty() && !valid_rule_name(&name) {
+        if !name.is_empty() && !valid_rule_identity(&name) {
             return Err("invalid rule name".to_string());
         }
         name
@@ -1866,20 +1874,20 @@ pub fn parse_policy_result(line: &str) -> Result<(u64, u64, PolicyResult), Strin
         MAX_RULE_TAG_TOTAL_BYTES,
         true,
     )?)?;
-    let bool01 = |raw: &str, what: &str| -> Result<bool, String> {
-        match raw {
-            "0" => Ok(false),
-            "1" => Ok(true),
-            _ => Err(format!("invalid policy {what}")),
-        }
+    let bool01 = |raw: &str, what: &str| match raw {
+        "0" => Ok(false),
+        "1" => Ok(true),
+        _ => Err(format!("invalid policy {what}")),
     };
-    let size = match fields[6] {
-        "-" => None,
-        raw => parse_rule_size(raw)?,
+    let size = if fields[6] == "-" {
+        None
+    } else {
+        parse_rule_size(fields[6])?
     };
-    let move_to = match fields[7] {
-        "-" => None,
-        raw => parse_rule_move(raw)?,
+    let move_to = if fields[7] == "-" {
+        None
+    } else {
+        parse_rule_move(fields[7])?
     };
     let mode = PolicyMode::from_u8(fields[8]).ok_or_else(|| "invalid policy mode".to_string())?;
     let border_size = match fields[9] {
@@ -1910,12 +1918,12 @@ pub fn parse_policy_result(line: &str) -> Result<(u64, u64, PolicyResult), Strin
                 if !all_digits(active_raw, 4) || !all_digits(inactive_raw, 4) {
                     return Err("invalid policy opacity".to_string());
                 }
-                let active: u32 = active_raw
-                    .parse()
-                    .map_err(|_| "invalid policy opacity".to_string())?;
-                let inactive: u32 = inactive_raw
-                    .parse()
-                    .map_err(|_| "invalid policy opacity".to_string())?;
+                let parse = |raw: &str| {
+                    raw.parse::<u32>()
+                        .map_err(|_| "invalid policy opacity".to_string())
+                };
+                let active = parse(active_raw)?;
+                let inactive = parse(inactive_raw)?;
                 if active > u32::from(MAX_OPACITY_MILLI) || inactive > u32::from(MAX_OPACITY_MILLI)
                 {
                     return Err("policy opacity out of range".to_string());
@@ -1926,34 +1934,25 @@ pub fn parse_policy_result(line: &str) -> Result<(u64, u64, PolicyResult), Strin
     } else {
         None
     };
-    let pinned = if fields.len() >= 15 {
-        bool01(fields[14], "pinned")?
-    } else {
-        false
-    };
-    let deferred = if fields.len() == 16 || extended {
-        bool01(fields[15], "deferred")?
-    } else {
-        false
-    };
-    let opt_bool = |raw: &str, what: &str| -> Result<Option<bool>, String> {
-        match raw {
-            "-" => Ok(None),
-            "0" => Ok(Some(false)),
-            "1" => Ok(Some(true)),
-            _ => Err(format!("invalid policy {what}")),
-        }
+    let pinned = fields.len() >= 15 && bool01(fields[14], "pinned")?;
+    let deferred = (fields.len() == 16 || extended) && bool01(fields[15], "deferred")?;
+    let opt_bool = |raw: &str, what: &str| match raw {
+        "-" => Ok(None),
+        "0" => Ok(Some(false)),
+        "1" => Ok(Some(true)),
+        _ => Err(format!("invalid policy {what}")),
     };
     let (no_follow_mouse, no_dim, idle_inhibit, keep_aspect_ratio, no_screen_share) = if extended {
         (
             opt_bool(fields[16], "no_follow_mouse")?,
             opt_bool(fields[17], "no_dim")?,
-            match fields[18] {
-                "-" => None,
-                raw => Some(
-                    RuleIdleInhibit::parse(raw)
+            if fields[18] == "-" {
+                None
+            } else {
+                Some(
+                    RuleIdleInhibit::parse(fields[18])
                         .ok_or_else(|| "invalid policy idle_inhibit".to_string())?,
-                ),
+                )
             },
             opt_bool(fields[19], "keep_aspect_ratio")?,
             opt_bool(fields[20], "no_screen_share")?,
@@ -2287,8 +2286,12 @@ pub enum InvokedStatus {
 
 /// Parse one bounded runtime invoke completion line:
 /// `invoked <seq> ok|error|unavailable`.
+fn bounded_line(line: &str, max: usize) -> bool {
+    line.len() <= max && !line.chars().any(char::is_control)
+}
+
 pub fn parse_runtime_invoked(line: &str) -> Result<(u32, InvokedStatus), String> {
-    if line.len() > 64 || line.chars().any(char::is_control) {
+    if !bounded_line(line, 64) {
         return Err("malformed runtime invoked".to_string());
     }
     let fields: Vec<&str> = line.split_whitespace().collect();
@@ -2308,7 +2311,7 @@ pub fn parse_runtime_invoked(line: &str) -> Result<(u32, InvokedStatus), String>
 /// Parse one bounded runtime event registration line:
 /// `on <allowed-event> <callback-id>`.
 pub fn parse_runtime_on(line: &str) -> Result<(String, u32), String> {
-    if line.len() > 128 || line.chars().any(char::is_control) {
+    if !bounded_line(line, 128) {
         return Err("malformed runtime on".to_string());
     }
     let fields: Vec<&str> = line.split_whitespace().collect();
@@ -2349,7 +2352,7 @@ pub fn parse_runtime_workspace_rule_dwindle(line: &str) -> Result<u32, String> {
 /// Parse the closed runtime tiled-layout workspace-rule lines emitted by the
 /// shim: `workspace_rule_dwindle <1..10>` / `workspace_rule_scrolling <1..10>`.
 pub fn parse_runtime_workspace_rule_layout(line: &str) -> Result<(u32, &'static str), String> {
-    if line.len() > 64 || line.chars().any(char::is_control) {
+    if !bounded_line(line, 64) {
         return Err("malformed runtime workspace rule".to_string());
     }
     let fields: Vec<&str> = line.split_whitespace().collect();
@@ -2367,7 +2370,7 @@ pub fn parse_runtime_workspace_rule_layout(line: &str) -> Result<(u32, &'static 
 /// Parse one closed runtime default-layout config line emitted for the exact
 /// `hl.config({ general = { layout = ... } })` shape.
 pub fn parse_runtime_config_layout(line: &str) -> Result<&'static str, String> {
-    if line.len() > 64 || line.chars().any(char::is_control) {
+    if !bounded_line(line, 64) {
         return Err("malformed runtime config layout".to_string());
     }
     match line {
@@ -2382,6 +2385,7 @@ pub enum EvalRequest {
     WorkspaceMode { workspace: u32, mode: WorkspaceMode },
     Env { name: String, value: String },
     DispatchFunction { source: String },
+    Lua { source: String },
 }
 
 fn parse_strict_slot(raw: &str) -> Option<u32> {
@@ -2393,8 +2397,9 @@ fn parse_strict_slot(raw: &str) -> Option<u32> {
 }
 
 /// Parse one bounded private eval-socket request line:
-/// `workspace_mode <1..10> <dwindle|floating|scrolling>`, `env <name> <value>`
-/// or `dispatch_fn <hex>` (closed multiline Lua dispatch function source).
+/// `workspace_mode <1..10> <dwindle|floating|scrolling>`, `env <name> <value>`,
+/// `dispatch_fn <hex>` (closed multiline Lua dispatch function source) or
+/// `lua <hex>` (bounded general Lua eval source, <= 2048 bytes).
 pub fn parse_eval_request(line: &str) -> Result<EvalRequest, &'static str> {
     if line.is_empty()
         || line.len() > MAX_EVAL_REQUEST_BYTES
@@ -2406,14 +2411,23 @@ pub fn parse_eval_request(line: &str) -> Result<EvalRequest, &'static str> {
     if fields.iter().any(|field| field.is_empty()) {
         return Err("malformed");
     }
-    if fields.first() == Some(&"dispatch_fn") {
-        let source = (fields.len() == 2)
+    let hex_source = |validator: fn(&str) -> Option<&str>| -> Result<String, &'static str> {
+        let bytes = (fields.len() == 2)
             .then(|| crate::state::hex_pairs(fields[1]))
             .flatten()
-            .and_then(|bytes| String::from_utf8(bytes).ok())
-            .and_then(|text| crate::state::valid_dispatch_function(&text).map(str::to_string))
             .ok_or("malformed")?;
-        return Ok(EvalRequest::DispatchFunction { source });
+        let text = String::from_utf8(bytes).map_err(|_| "malformed")?;
+        validator(&text).map(str::to_string).ok_or("malformed")
+    };
+    if fields.first() == Some(&"dispatch_fn") {
+        return Ok(EvalRequest::DispatchFunction {
+            source: hex_source(crate::state::valid_dispatch_function)?,
+        });
+    }
+    if fields.first() == Some(&"lua") {
+        return Ok(EvalRequest::Lua {
+            source: hex_source(crate::state::valid_lua_eval_source)?,
+        });
     }
     if fields.first() == Some(&"env") {
         if fields.len() != 3 {

@@ -6,8 +6,9 @@
 #![allow(dead_code)]
 
 use crate::protocol::{
-    valid_rule_name, valid_rule_tag, valid_rule_workspace, PolicyMode, PolicyRequest, PolicyResult,
-    RuleProps, WindowRule, MAX_OPACITY_MILLI, MAX_RULE_TAGS, MAX_RULE_TAG_TOTAL_BYTES,
+    valid_rule_identity, valid_rule_tag, valid_rule_workspace, PolicyMode, PolicyRequest,
+    PolicyResult, RuleProps, WindowRule, MAX_OPACITY_MILLI, MAX_RULE_TAGS,
+    MAX_RULE_TAG_TOTAL_BYTES,
 };
 use crate::rule_expr::{self, ExprVars};
 use crate::rule_match::RuleMatcher;
@@ -61,7 +62,7 @@ fn compile_rule(rule: &WindowRule) -> Result<CompiledRule, &'static str> {
     if !rule.enabled {
         return Err("disabled");
     }
-    if !rule.name.is_empty() && !valid_rule_name(&rule.name) {
+    if !rule.name.is_empty() && !valid_rule_identity(&rule.name) {
         return Err("invalid_name");
     }
     let compile = |text: &str| -> Result<Option<RuleMatcher>, &'static str> {
@@ -149,7 +150,7 @@ pub fn update_named_rule(
     rule: &WindowRule,
     max: usize,
 ) -> Result<RuleUpdate, &'static str> {
-    if !valid_rule_name(&rule.name) {
+    if !valid_rule_identity(&rule.name) {
         return Err("invalid_name");
     }
     if !rule.enabled {

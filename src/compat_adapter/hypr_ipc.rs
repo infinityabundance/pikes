@@ -1691,17 +1691,17 @@ fn parse_window_ref(value: &str, snapshot: &Snapshot) -> Result<u64, &'static st
 }
 
 fn expect_str(value: &FieldValue) -> Result<&str, &'static str> {
-    match value {
-        FieldValue::Str(text) => Ok(text),
-        _ => Err(ERR_UNSUPPORTED),
-    }
+    let FieldValue::Str(text) = value else {
+        return Err(ERR_UNSUPPORTED);
+    };
+    Ok(text)
 }
 
 fn expect_bool(value: &FieldValue) -> Result<bool, &'static str> {
-    match value {
-        FieldValue::Bool(flag) => Ok(*flag),
-        _ => Err(ERR_UNSUPPORTED),
-    }
+    let FieldValue::Bool(flag) = value else {
+        return Err(ERR_UNSUPPORTED);
+    };
+    Ok(*flag)
 }
 
 fn parse_int_token(raw: &str) -> Result<i32, &'static str> {
@@ -1736,10 +1736,10 @@ fn split_exact_pair(rest: &str) -> Result<(&str, &str), &'static str> {
 }
 
 fn expect_int(value: &FieldValue) -> Result<i32, &'static str> {
-    match value {
-        FieldValue::Int(value) => Ok(*value),
-        _ => Err(ERR_UNSUPPORTED),
-    }
+    let FieldValue::Int(value) = value else {
+        return Err(ERR_UNSUPPORTED);
+    };
+    Ok(*value)
 }
 
 /// Bound field set: every required key present and no unknown keys.

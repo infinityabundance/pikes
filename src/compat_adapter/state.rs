@@ -23,6 +23,7 @@ pub const MAX_DISPATCH_BYTES: usize = 2048;
 /// Largest accepted Lua dispatch function source (the pinned Dock function is
 /// 185 bytes).
 pub const MAX_DISPATCH_FUNCTION_BYTES: usize = 512;
+pub const MAX_EVAL_LUA_BYTES: usize = 2048;
 pub const MAX_DISPATCH_FIELDS: usize = 8;
 pub const MAX_SPECIAL_WORKSPACES: usize = 8;
 pub const MAX_SPECIAL_NAME_BYTES: usize = 32;
@@ -64,6 +65,17 @@ pub struct WindowEntry {
     pub opacity_active_milli: u16,
     pub opacity_inactive_milli: u16,
     pub opaque: bool,
+}
+
+fn window_mut<'a>(
+    windows: &'a mut [WindowEntry],
+    key: &str,
+    what: &'static str,
+) -> Result<&'a mut WindowEntry, StateError> {
+    windows
+        .iter_mut()
+        .find(|window| window.key == key)
+        .ok_or(StateError::fixed(what))
 }
 
 fn split_fields<'a>(
@@ -871,6 +883,17 @@ pub fn valid_dispatch_function(source: &str) -> Option<&str> {
         .then_some(trimmed)
 }
 
+/// Bounded general Lua eval source: printable ASCII plus LF/TAB, non-blank
+/// trimmed, at most `MAX_EVAL_LUA_BYTES`. Shared by the hyprctl shim and the
+/// private eval request so both boundaries accept exactly the same source.
+pub fn valid_lua_eval_source(source: &str) -> Option<&str> {
+    let trimmed = source.trim_matches([' ', '\n', '\t']);
+    (!trimmed.is_empty()
+        && trimmed.len() <= MAX_EVAL_LUA_BYTES
+        && trimmed.bytes().all(dispatch_function_byte))
+    .then_some(trimmed)
+}
+
 pub fn hex_bytes(bytes: &[u8]) -> String {
     let mut out = String::with_capacity(bytes.len() * 2);
     for byte in bytes {
@@ -973,6 +996,18 @@ fn parse_state_response_inner(response: &str) -> Result<Snapshot, StateError> {
     let mut truncated: Option<bool> = None;
     let mut saw_end = false;
     let mut lines = 0usize;
+    let u32v = |v: &str, max: u32, what: &'static str| parse_u32_digits(v, max, what);
+    let u64v = |v: &str, max: usize, what: &'static str| parse_u64_digits(v, max, what);
+    let b01 = |v: &str, what: &'static str| parse_bool01(v, what);
+    let nz32 = |v: &str, max: u32, what: &'static str| nonzero_u32(v, max, what);
+    let tok = |v: &str, max: usize, what: &'static str| validate_token(v, max, what);
+    let layout_opt = |v: &str, allow_empty: bool, what: &'static str| {
+        Ok(if v == "-" {
+            None
+        } else {
+            Some(validate_layout_value(v, allow_empty, what)?)
+        })
+    };
 
     for line in response.lines().skip(1) {
         lines += 1;
@@ -1009,35 +1044,19 @@ fn parse_state_response_inner(response: &str) -> Result<Snapshot, StateError> {
         }
         match key {
             "v" => version = Some(parse_u32_digits(value, 16, "version")?),
-            "state_generation" => {
-                generation = Some(parse_u64_digits(value, 20, "state_generation")?);
-            }
-            "session_id" => {
-                session_id = Some(validate_token(value, MAX_TOKEN_BYTES, "session_id")?)
-            }
-            "pid" => pid = Some(nonzero_u32(value, u32::MAX, "pid")?),
-            "wl_socket" => wl_socket = Some(validate_token(value, MAX_TOKEN_BYTES, "wl_socket")?),
-            "session_time" => {
-                session_time = Some(parse_u32_digits(value, u32::MAX, "session_time")?)
-            }
-            "output_name" => {
-                output_name = Some(validate_token(value, MAX_TOKEN_BYTES, "output_name")?)
-            }
-            "output_width" => {
-                output_width = Some(nonzero_u32(value, MAX_DIM, "output width")?);
-            }
-            "output_height" => {
-                output_height = Some(nonzero_u32(value, MAX_DIM, "output height")?);
-            }
-            "output_scale" => {
-                output_scale = Some(nonzero_u32(value, 16, "output scale")?);
-            }
-            "wm" => wm = Some(parse_bool01(value, "wm")?),
-            "workspace" => {
-                workspace = Some(nonzero_u32(value, MAX_WORKSPACES, "workspace")?);
-            }
+            "state_generation" => generation = Some(u64v(value, 20, "state_generation")?),
+            "session_id" => session_id = Some(tok(value, MAX_TOKEN_BYTES, "session_id")?),
+            "pid" => pid = Some(nz32(value, u32::MAX, "pid")?),
+            "wl_socket" => wl_socket = Some(tok(value, MAX_TOKEN_BYTES, "wl_socket")?),
+            "session_time" => session_time = Some(u32v(value, u32::MAX, "session_time")?),
+            "output_name" => output_name = Some(tok(value, MAX_TOKEN_BYTES, "output_name")?),
+            "output_width" => output_width = Some(nz32(value, MAX_DIM, "output width")?),
+            "output_height" => output_height = Some(nz32(value, MAX_DIM, "output height")?),
+            "output_scale" => output_scale = Some(nz32(value, 16, "output scale")?),
+            "wm" => wm = Some(b01(value, "wm")?),
+            "workspace" => workspace = Some(nz32(value, MAX_WORKSPACES, "workspace")?),
             "workspace_count" => {
-                workspace_count = Some(nonzero_u32(value, MAX_WORKSPACES, "workspace_count")?);
+                workspace_count = Some(nz32(value, MAX_WORKSPACES, "workspace_count")?)
             }
             "workspace_entry" => {
                 if workspaces.len() >= MAX_WORKSPACES as usize {
@@ -1089,64 +1108,38 @@ fn parse_state_response_inner(response: &str) -> Result<Snapshot, StateError> {
                     None
                 } else {
                     Some(validate_key(value)?)
-                });
+                })
             }
             "focus_app_hex" | "focus_title_hex" => {
                 let _ = decode_hex_text(value, MAX_LABEL_BYTES)?;
             }
             "pointer_x" => pointer_x = Some(parse_i32_signed(value, MAX_POINTER, "pointer x")?),
             "pointer_y" => pointer_y = Some(parse_i32_signed(value, MAX_POINTER, "pointer y")?),
-            "locked" => locked = Some(parse_bool01(value, "locked")?),
+            "locked" => locked = Some(b01(value, "locked")?),
             "lock_phase" => {
                 if !matches!(value, "unlocked" | "engaging" | "locked" | "lost") {
                     return Err(StateError::fixed("invalid lock_phase"));
                 }
                 lock_phase = Some(value.to_string());
             }
-            "wm_layout" => {
-                wm_layout = Some(validate_token(value, 32, "wm_layout")?);
-            }
-            "wm_gaps_in" => {
-                wm_gaps_in = Some(parse_u32_digits(value, 100, "wm gaps_in")?);
-            }
-            "wm_gaps_out" => {
-                wm_gaps_out = Some(parse_u32_digits(value, 100, "wm gaps_out")?);
-            }
-            "wm_border_size" => {
-                wm_border_size = Some(parse_u32_digits(value, 20, "wm border_size")?);
-            }
+            "wm_layout" => wm_layout = Some(tok(value, 32, "wm_layout")?),
+            "wm_gaps_in" => wm_gaps_in = Some(u32v(value, 100, "wm gaps_in")?),
+            "wm_gaps_out" => wm_gaps_out = Some(u32v(value, 100, "wm gaps_out")?),
+            "wm_border_size" => wm_border_size = Some(u32v(value, 20, "wm border_size")?),
             "decoration_rounding" => {
-                decoration_rounding = Some(parse_u32_digits(value, 100, "decoration rounding")?);
+                decoration_rounding = Some(u32v(value, 100, "decoration rounding")?)
             }
-            "animations_enabled" => {
-                animations_enabled = Some(parse_bool01(value, "animations_enabled")?);
-            }
-            "decoration_blur" => {
-                decoration_blur = Some(parse_bool01(value, "decoration_blur")?);
-            }
-            "decoration_shadow" => {
-                decoration_shadow = Some(parse_bool01(value, "decoration_shadow")?);
-            }
+            "animations_enabled" => animations_enabled = Some(b01(value, "animations_enabled")?),
+            "decoration_blur" => decoration_blur = Some(b01(value, "decoration_blur")?),
+            "decoration_shadow" => decoration_shadow = Some(b01(value, "decoration_shadow")?),
             "misc_disable_autoreload" => {
-                misc_disable_autoreload = Some(parse_bool01(value, "misc_disable_autoreload")?);
+                misc_disable_autoreload = Some(b01(value, "misc_disable_autoreload")?)
             }
             "debug_suppress_errors" => {
-                debug_suppress_errors = Some(parse_bool01(value, "debug_suppress_errors")?);
+                debug_suppress_errors = Some(b01(value, "debug_suppress_errors")?)
             }
-            "keymap_layout" => {
-                keymap_layout = Some(if value == "-" {
-                    None
-                } else {
-                    Some(validate_layout_value(value, false, "keymap_layout")?)
-                });
-            }
-            "keymap_variant" => {
-                keymap_variant = Some(if value == "-" {
-                    None
-                } else {
-                    Some(validate_layout_value(value, true, "keymap_variant")?)
-                });
-            }
+            "keymap_layout" => keymap_layout = Some(layout_opt(value, false, "keymap_layout")?),
+            "keymap_variant" => keymap_variant = Some(layout_opt(value, true, "keymap_variant")?),
             "usable_area" => {
                 let fields = split_fields(value, 4, "usable_area")?;
                 let x = parse_u32_digits(fields[0], MAX_DIM, "usable x")? as i32;
@@ -1284,36 +1277,36 @@ fn parse_state_response_inner(response: &str) -> Result<Snapshot, StateError> {
             }
             "window_pin" => {
                 let fields = split_fields(value, 2, "window_pin")?;
-                let key = validate_key(fields[0])?;
-                let pinned = parse_bool01(fields[1], "window pinned")?;
-                let window = windows
-                    .iter_mut()
-                    .find(|window| window.key == key)
-                    .ok_or(StateError::fixed("window_pin unknown window"))?;
+                let pinned = b01(fields[1], "window pinned")?;
+                let window = window_mut(
+                    &mut windows,
+                    &validate_key(fields[0])?,
+                    "window_pin unknown window",
+                )?;
                 window.pinned = pinned;
             }
             "window_opacity" => {
                 let fields = split_fields(value, 4, "window_opacity")?;
-                let key = validate_key(fields[0])?;
-                let active = parse_u32_digits(fields[1], 1000, "window opacity")? as u16;
-                let inactive = parse_u32_digits(fields[2], 1000, "window opacity")? as u16;
-                let opaque = parse_bool01(fields[3], "window opaque")?;
-                let window = windows
-                    .iter_mut()
-                    .find(|window| window.key == key)
-                    .ok_or(StateError::fixed("window_opacity unknown window"))?;
+                let active = u32v(fields[1], 1000, "window opacity")? as u16;
+                let inactive = u32v(fields[2], 1000, "window opacity")? as u16;
+                let opaque = b01(fields[3], "window opaque")?;
+                let window = window_mut(
+                    &mut windows,
+                    &validate_key(fields[0])?,
+                    "window_opacity unknown window",
+                )?;
                 window.opacity_active_milli = active;
                 window.opacity_inactive_milli = inactive;
                 window.opaque = opaque;
             }
             "window_pid" => {
                 let fields = split_fields(value, 2, "window_pid")?;
-                let key = validate_key(fields[0])?;
-                let pid = parse_u32_digits(fields[1], u32::MAX, "window pid")?;
-                let window = windows
-                    .iter_mut()
-                    .find(|window| window.key == key)
-                    .ok_or(StateError::fixed("window_pid unknown window"))?;
+                let pid = u32v(fields[1], u32::MAX, "window pid")?;
+                let window = window_mut(
+                    &mut windows,
+                    &validate_key(fields[0])?,
+                    "window_pid unknown window",
+                )?;
                 window.pid = pid;
             }
             "windows_total" => {
