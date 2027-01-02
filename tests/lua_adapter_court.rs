@@ -3463,7 +3463,7 @@ fn external_real_lua_startup_hooks_env_and_autostart_contract() {
 }
 
 const HYPR_SIG: &str = "pikes-lua-reload";
-const HYPR_STATUS_JSON: &str = "{\"configProvider\":\"lua\"}";
+const HYPR_STATUS_JSON: &str = "{\"configProvider\":\"lua\",\"backend\":\"error\"}";
 
 fn try_hypr_request(path: &Path, request: &str) -> Result<String, String> {
     let mut stream = UnixStream::connect(path).map_err(|e| e.to_string())?;

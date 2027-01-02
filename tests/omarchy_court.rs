@@ -4279,7 +4279,7 @@ fn unmodified_omarchy_shell_layer_ipc_menu_worker_recovery() {
 // ---------------------------------------------------------------------------
 
 const HYPR_SIGNATURE: &str = "pikes-hypr-court";
-const HYPR_STATUS_JSON: &str = "{\"configProvider\":\"lua\"}";
+const HYPR_STATUS_JSON: &str = "{\"configProvider\":\"lua\",\"backend\":\"error\"}";
 const HYPR_WIN_COL: [u8; 4] = [0x30, 0x60, 0x90, 0xFF];
 const REAL_SHELL_DOCK_NAME_LEN: usize = 12; // "omarchy-dock"
 

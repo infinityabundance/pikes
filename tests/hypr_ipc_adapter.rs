@@ -35,7 +35,7 @@ const REQUEST_CLIENT_CAPACITY: usize = 128;
 const COL_A: [u8; 4] = [0x10, 0x20, 0x30, 0xFF];
 const COL_B: [u8; 4] = [0x40, 0x50, 0x60, 0xFF];
 const LOCK_COL: [u8; 4] = [0x12, 0x34, 0x56, 0xFF];
-const STATUS_JSON: &str = "{\"configProvider\":\"lua\"}";
+const STATUS_JSON: &str = "{\"configProvider\":\"lua\",\"backend\":\"error\"}";
 
 fn file_mode(path: &Path) -> u32 {
     fs::metadata(path)
@@ -91,6 +91,16 @@ impl AdapterProc {
     }
 
     fn spawn_in(runtime_dir: &Path, xdg: &Path, signature: &str, interval_ms: Option<u64>) -> Self {
+        Self::spawn_in_expecting(runtime_dir, xdg, signature, interval_ms, STATUS_JSON)
+    }
+
+    fn spawn_in_expecting(
+        runtime_dir: &Path,
+        xdg: &Path,
+        signature: &str,
+        interval_ms: Option<u64>,
+        expected_status: &str,
+    ) -> Self {
         let log_path = xdg.join(format!("adapter-{signature}.log"));
         let mut command = Command::new(env!("CARGO_BIN_EXE_pikes-compat-hypr"));
         command
@@ -119,7 +129,7 @@ impl AdapterProc {
                 && event_socket.exists()
                 && UnixStream::connect(&event_socket).is_ok()
                 && try_raw_request(&request_socket, b"j/status", false).as_deref()
-                    == Ok(STATUS_JSON)
+                    == Ok(expected_status)
             {
                 break;
             }
@@ -2535,6 +2545,7 @@ fn hyprctl_shim_serves_closed_subset_and_forwards_adapter_requests() {
         );
     }
     for (args, request) in [
+        (&["status"][..], "status"),
         (&["monitors"][..], "monitors"),
         (&["monitors", "all"][..], "monitors all"),
         (&["-j", "monitors", "all"][..], "j/monitors all"),
@@ -2554,6 +2565,23 @@ fn hyprctl_shim_serves_closed_subset_and_forwards_adapter_requests() {
     assert!(ok, "forwarded plain cursorpos failed: {stderr}");
     assert!(stderr.is_empty());
     assert_eq!(stdout, "42, 84\n");
+    let (ok, stdout, stderr) = run_shim(&link, &work, &["status"], Some(&xdg), Some(&signature));
+    assert!(ok, "plain status failed: {stderr}");
+    assert!(stderr.is_empty());
+    assert_eq!(stdout, "configProvider: lua\nbackend: error\n");
+    let (ok, stdout, stderr) = run_shim(
+        &link,
+        &work,
+        &["-j", "status"],
+        Some(&xdg),
+        Some(&signature),
+    );
+    assert!(ok, "json status failed: {stderr}");
+    assert!(stderr.is_empty());
+    assert_eq!(
+        stdout,
+        "{\"configProvider\":\"lua\",\"backend\":\"error\"}\n"
+    );
 
     // Dispatch forwards to the existing closed mapping and lock/authority path.
     let (ok, stdout, stderr) = run_shim(
@@ -6512,7 +6540,7 @@ fn hypr_ipc_exact_stock_shell_launcher_dispatch_marks_locker_launcher_role() {
 
 fn fake_authority_state(output: &str) -> String {
     format!(
-        "ok\nv=1\nsession_id=0123456789abcdef\npid=1000\nwl_socket=wayland-0\nsession_time=1700000000\noutput_name={output}\noutput_width=320\noutput_height=240\noutput_scale=1\nwm=1\nworkspace=1\nworkspace_count=1\nworkspace_entry=1,1,0\nfocus_key=-\nfocus_app_hex=\nfocus_title_hex=\npointer_x=-1\npointer_y=-1\nlocked=0\nlock_phase=unlocked\ndpms_status=1\nwm_layout=dwindle\nwm_gaps_in=0\nwm_gaps_out=0\nwm_border_size=0\ndecoration_rounding=0\nanimations_enabled=0\ndecoration_blur=0\ndecoration_shadow=0\nmisc_disable_autoreload=1\ndebug_suppress_errors=0\nkeymap_layout=us\nkeymap_variant=\nusable_area=0,0,320,240\nwindows_total=0\nwindows_emitted=0\ntruncated=0\nend\n"
+        "ok\nv=1\nsession_id=0123456789abcdef\npid=1000\nwl_socket=wayland-0\nsession_time=1700000000\noutput_name={output}\noutput_width=320\noutput_height=240\noutput_scale=1\nwm=1\nworkspace=1\nworkspace_count=1\nworkspace_entry=1,1,0\nfocus_key=-\nfocus_app_hex=\nfocus_title_hex=\npointer_x=-1\npointer_y=-1\nlocked=0\nlock_phase=unlocked\ndpms_status=1\nbackend=error\nwm_layout=dwindle\nwm_gaps_in=0\nwm_gaps_out=0\nwm_border_size=0\ndecoration_rounding=0\nanimations_enabled=0\ndecoration_blur=0\ndecoration_shadow=0\nmisc_disable_autoreload=1\ndebug_suppress_errors=0\nkeymap_layout=us\nkeymap_variant=\nusable_area=0,0,320,240\nwindows_total=0\nwindows_emitted=0\ntruncated=0\nend\n"
     )
 }
 
@@ -6524,7 +6552,7 @@ fn selector_authority_state(locked: bool) -> String {
     let app_c = hex_lower(b"other");
     let title_c = hex_lower(b"Other");
     format!(
-        "ok\nv=1\nsession_id=0123456789abcdef\npid=1000\nwl_socket=wayland-0\nsession_time=1700000000\noutput_name=HEADLESS-1\noutput_width=320\noutput_height=240\noutput_scale=1\nwm=1\nworkspace=1\nworkspace_count=1\nworkspace_entry=1,1,3\nfocus_key=1:11\nfocus_app_hex=\nfocus_title_hex=\npointer_x=-1\npointer_y=-1\nlocked={}\nlock_phase={}\ndpms_status=1\nwm_layout=dwindle\nwm_gaps_in=0\nwm_gaps_out=0\nwm_border_size=0\ndecoration_rounding=0\nanimations_enabled=0\ndecoration_blur=0\ndecoration_shadow=0\nmisc_disable_autoreload=1\ndebug_suppress_errors=0\nkeymap_layout=us\nkeymap_variant=\nusable_area=0,0,320,240\nwindow=1:10,1,0,0,160,240,0,1,{app_a},{title_a}\nwindow_meta=1:10,26,0,0\nwindow_tags=1:10,portal\nwindow_pin=1:10,0\nwindow_pid=1:10,77\nwindow=1:11,1,0,0,160,240,1,1,{app_b},{title_b}\nwindow_meta=1:11,27,1,0\nwindow_tags=1:11,terminal*\nwindow_pin=1:11,0\nwindow_pid=1:11,78\nwindow=1:12,1,0,0,160,240,0,1,{app_c},{title_c}\nwindow_meta=1:12,28,0,0\nwindow_pin=1:12,0\nwindow_pid=1:12,79\nwindows_total=3\nwindows_emitted=3\ntruncated=0\nend\n",
+        "ok\nv=1\nsession_id=0123456789abcdef\npid=1000\nwl_socket=wayland-0\nsession_time=1700000000\noutput_name=HEADLESS-1\noutput_width=320\noutput_height=240\noutput_scale=1\nwm=1\nworkspace=1\nworkspace_count=1\nworkspace_entry=1,1,3\nfocus_key=1:11\nfocus_app_hex=\nfocus_title_hex=\npointer_x=-1\npointer_y=-1\nlocked={}\nlock_phase={}\ndpms_status=1\nbackend=error\nwm_layout=dwindle\nwm_gaps_in=0\nwm_gaps_out=0\nwm_border_size=0\ndecoration_rounding=0\nanimations_enabled=0\ndecoration_blur=0\ndecoration_shadow=0\nmisc_disable_autoreload=1\ndebug_suppress_errors=0\nkeymap_layout=us\nkeymap_variant=\nusable_area=0,0,320,240\nwindow=1:10,1,0,0,160,240,0,1,{app_a},{title_a}\nwindow_meta=1:10,26,0,0\nwindow_tags=1:10,portal\nwindow_pin=1:10,0\nwindow_pid=1:10,77\nwindow=1:11,1,0,0,160,240,1,1,{app_b},{title_b}\nwindow_meta=1:11,27,1,0\nwindow_tags=1:11,terminal*\nwindow_pin=1:11,0\nwindow_pid=1:11,78\nwindow=1:12,1,0,0,160,240,0,1,{app_c},{title_c}\nwindow_meta=1:12,28,0,0\nwindow_pin=1:12,0\nwindow_pid=1:12,79\nwindows_total=3\nwindows_emitted=3\ntruncated=0\nend\n",
         u8::from(locked),
         if locked { "locked" } else { "unlocked" },
     )
@@ -6536,7 +6564,7 @@ fn full_window_set_authority_state(locked: bool) -> String {
     let app = hex_lower(b"close-all");
     let title = hex_lower(b"Close All");
     let mut state = format!(
-        "ok\nv=1\nsession_id=0123456789abcdef\npid=1000\nwl_socket=wayland-0\nsession_time=1700000000\noutput_name=HEADLESS-1\noutput_width=320\noutput_height=240\noutput_scale=1\nwm=1\nworkspace=1\nworkspace_count=1\nworkspace_entry=1,1,32\nfocus_key=1:1\nfocus_app_hex=\nfocus_title_hex=\npointer_x=-1\npointer_y=-1\nlocked={}\nlock_phase={}\ndpms_status=1\nwm_layout=dwindle\nwm_gaps_in=0\nwm_gaps_out=0\nwm_border_size=0\ndecoration_rounding=0\nanimations_enabled=0\ndecoration_blur=0\ndecoration_shadow=0\nmisc_disable_autoreload=1\ndebug_suppress_errors=0\nkeymap_layout=us\nkeymap_variant=\nusable_area=0,0,320,240\n",
+        "ok\nv=1\nsession_id=0123456789abcdef\npid=1000\nwl_socket=wayland-0\nsession_time=1700000000\noutput_name=HEADLESS-1\noutput_width=320\noutput_height=240\noutput_scale=1\nwm=1\nworkspace=1\nworkspace_count=1\nworkspace_entry=1,1,32\nfocus_key=1:1\nfocus_app_hex=\nfocus_title_hex=\npointer_x=-1\npointer_y=-1\nlocked={}\nlock_phase={}\ndpms_status=1\nbackend=error\nwm_layout=dwindle\nwm_gaps_in=0\nwm_gaps_out=0\nwm_border_size=0\ndecoration_rounding=0\nanimations_enabled=0\ndecoration_blur=0\ndecoration_shadow=0\nmisc_disable_autoreload=1\ndebug_suppress_errors=0\nkeymap_layout=us\nkeymap_variant=\nusable_area=0,0,320,240\n",
         u8::from(locked),
         if locked { "locked" } else { "unlocked" },
     );
@@ -6624,6 +6652,61 @@ fn spawn_recording_authority_with_state(
         }
     });
     (stop, requests, handle)
+}
+
+#[test]
+fn hypr_ipc_status_reports_pinned_fields_and_truthful_backend() {
+    // Real software-headless authority: omarchy-state reports backend=error and
+    // both adapter status forms match pinned Hyprland 0.57.2 getStatus fields.
+    let sess = SessionProc::launch_wm(1000, 3000, None);
+    sess.wait_epoch_running(1, T);
+    let state = sess.ctl("omarchy-state");
+    assert!(state.contains("backend=error\n"), "omarchy-state={state}");
+    let xdg = create_private_xdg(&sess);
+    let signature = format!("hypr-status-{}", std::process::id());
+    let mut adapter = AdapterProc::spawn(&sess, &xdg, &signature);
+    assert_eq!(
+        adapter.request("j/status", false),
+        "{\"configProvider\":\"lua\",\"backend\":\"error\"}"
+    );
+    assert_eq!(
+        adapter.request("status", false),
+        "configProvider: lua\nbackend: error\n"
+    );
+    adapter.kill();
+
+    // A nested parent-Wayland presenter snapshot reports backend=wayland.
+    let runtime =
+        std::env::temp_dir().join(format!("pikes-hypr-status-nested-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&runtime);
+    fs::create_dir_all(&runtime).expect("create fake authority runtime");
+    let state = fake_authority_state("HEADLESS-1").replace("backend=error", "backend=wayland");
+    let (stop, _requests, handle) = spawn_recording_authority_with_state(&runtime, false, state);
+    let xdg = runtime.join("xdg");
+    DirBuilder::new()
+        .mode(0o700)
+        .create(&xdg)
+        .expect("create fake xdg dir");
+    let signature = format!("hypr-status-nested-{}", std::process::id());
+    let mut adapter = AdapterProc::spawn_in_expecting(
+        &runtime,
+        &xdg,
+        &signature,
+        Some(20),
+        "{\"configProvider\":\"lua\",\"backend\":\"wayland\"}",
+    );
+    assert_eq!(
+        adapter.request("j/status", false),
+        "{\"configProvider\":\"lua\",\"backend\":\"wayland\"}"
+    );
+    assert_eq!(
+        adapter.request("status", false),
+        "configProvider: lua\nbackend: wayland\n"
+    );
+    adapter.kill();
+    stop.store(true, Ordering::Relaxed);
+    let _ = handle.join();
+    let _ = fs::remove_dir_all(&runtime);
 }
 
 #[test]

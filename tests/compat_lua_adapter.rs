@@ -8712,6 +8712,7 @@ fn test_snapshot(
         locked: false,
         lock_phase: "unlocked".to_string(),
         dpms_status: true,
+        backend: "error".to_string(),
         wm_layout: "dwindle".to_string(),
         wm_gaps_in: 0,
         wm_gaps_out: 0,

@@ -23649,3 +23649,44 @@ Omarchy edit, no diagnose schema change (`field_count=76`), no minification.
 - **Non-claims.** No blur/effects use of opacity, no visible-region
   clipping/damage optimisation, no differential/live desktop run in this
   increment; `requirements-v3.tsv`, `lab/budgets.env` and ceilings untouched.
+
+## D307 — Truthful pinned `j/status` backend and plain `status` (Q01)
+
+- **Decision.** Pinned Hyprland 0.57.2 `getStatus`
+  (`src/helpers/SystemInfo.cpp`) emits exactly `configProvider` and `backend`.
+  The authority `omarchy-state` response now adds `backend=` derived from the
+  actual current presenter: nested Wayland maps to `wayland`,
+  software/accelerated/guest presenters map to `error` (no DRM presenter
+  exists yet; a future DRM presenter maps to `drm`). The adapter
+  `Snapshot` carries a required strict `backend` field parsed as the closed
+  token set `wayland|error|drm`; missing or invalid values are rejected rather
+  than defaulted so the adapter can never report a presenter the authority
+  did not observe. `j/status` returns compact JSON
+  `{"configProvider":"lua","backend":"<token>"}`; plain `status` returns
+  `configProvider: lua\nbackend: <token>\n`. `hyprctl status`,
+  `hyprctl -j status` and `hyprctl status -j` map to
+  `QueryPlain(Status)` / `Query(Status)`; extra arguments fail as usage
+  errors; the shim forwards `status`.
+- **Consolidation.** Adapter Rust fell 13,448 → 13,421 (27 lines) by removing
+  single-use helpers, sharing the `json_only`/`plain_only` response helpers
+  and `is_json_object`/`is_json_array`, collapsing duplicate lock arms, and
+  dropping `StateError::invalid_flag`/`malformed`; no behaviour other than
+  the status additions changed.
+- **Acceptance.** `tests/hypr_ipc_adapter.rs`
+  `hypr_ipc_status_reports_pinned_fields_and_truthful_backend` plus unit
+  tests for strict backend parsing and both status forms; fixtures updated
+  only for the new required field. Fresh orchestrator gates: fmt PASS;
+  focused (`shell-1798876931`): hypr bin 50/0, `hypr_ipc_adapter` 57/0,
+  `compat_lua_adapter` 100/0, `--lib session` 64/0; full `./lab/run test`
+  (`test-1798876977`) 1,298 passed / 0 failed / 61 ignored; budget PASS
+  (`budget-1798877054`): authority 52,371/52,400, renderer 2,399/2,400,
+  adapter 13,421/13,450, deployment 72,704/72,800, stripped authority
+  4,257,544/4,700,000 B, deployment stripped 5,988,792/6,650,000 B, RSS
+  5,428/6,656 KiB, idle 0/0; consumer audit PASS (`shell-1798877061`,
+  rows=107 citations=188 content_matches=107 citation_matches=188
+  evidence_symbols=50 uncovered 0/0). Inventory now 85 Implemented / 12
+  Partial / 10 Missing / 0 Verified parity.
+- **Non-claims.** No DRM presenter exists and none is claimed; the nested
+  mapping was unit/integration tested, not observed in a live nested session;
+  compact JSON whitespace is not claimed byte-identical to upstream's
+  formatter; `requirements-v3.tsv`, `lab/budgets.env` and ceilings untouched.

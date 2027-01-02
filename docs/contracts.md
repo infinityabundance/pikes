@@ -16665,3 +16665,41 @@ IPC request coverage baseline (D224)
   exact conversion/rounding range (including NaN), double-buffering/destroy/
   reconnection, bounded hint metadata/overflow and per-connection/session
   bounds.
+
+## 153. Truthful Hyprland `status` config provider and backend mapping (D307)
+
+- **Pinned reference.** Hyprland 0.57.2 commit
+  `11cbc6c577b84ffb1edf4df3fc5b6128c3ae6947`, `src/helpers/SystemInfo.cpp::getStatus`
+  emits exactly two fields: `configProvider` (`lua` or `legacy`) and `backend`
+  (`drm`, `wayland` or `error`; upstream selects `drm` for a DRM backend,
+  `wayland` for the Wayland backend and `error` otherwise, skipping
+  NULL/headless backends). Upstream pretty-prints `j/status` with whitespace;
+  JSON consumers parse the object semantics.
+- **Exact adapter shapes.** `j/status` returns compact valid JSON
+  `{"configProvider":"lua","backend":"<wayland|error|drm>"}` (whitespace
+  differs from upstream pretty-printing, field names/order/values are exact).
+  Plain `status` (socket request and `hyprctl status`) returns
+  `configProvider: lua\nbackend: <wayland|error|drm>\n`, one field per line
+  like upstream. `-j status` remains the JSON form; plain `status` with extra
+  arguments is rejected as a usage error.
+- **Truthful backend mapping.** The authority emits `backend=<token>` in the
+  bounded `omarchy-state` response from the actual current presenter
+  (`self.presenter.current`): `Nested` (presentation into a parent Wayland
+  compositor) maps to `wayland`; `Software`, `Accelerated` and `Guest` are not
+  a physical DRM or parent-Wayland backend and map to `error`. No DRM
+  presenter exists yet; a future DRM presenter would map to `drm`. The
+  adapter state parser requires the closed token `wayland|error|drm` (missing,
+  empty or any other value is rejected like `dpms_status`/`keymap_layout`) and
+  status formatting uses the parsed snapshot value.
+- **Non-claims.** No physical DRM backend is claimed or advertised; Pikes does
+  not claim Hyprland's headless/NULL backend exclusion beyond this truthful
+  mapping. Compact JSON versus upstream whitespace is semantically equivalent
+  for JSON parsers and is not claimed as byte-identical output. No general
+  `hyprctl status` option surface, no `configProvider=legacy`, and no new
+  compatibility protocol or authority state authority beyond the bounded
+  `backend` field. Evidence: `tests/hypr_ipc_adapter.rs`
+  (`hypr_ipc_status_reports_pinned_fields_and_truthful_backend`, covering real
+  software/headless `backend=error` and a nested-snapshot `backend=wayland`
+  adapter path plus plain/JSON `hyprctl status`), `src/compat_adapter/hypr_ipc.rs`
+  unit tests (`status_json`/`status_plain` mapping and strict backend parsing),
+  and the Q01 row in `lab/compat-requirements/ipc-consumer-requests.tsv`.

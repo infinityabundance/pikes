@@ -11,6 +11,8 @@
 //! * `-j monitors|clients|workspaces|status|activewindow|activeworkspace`
 //!   (flag before or after the command) forwarded unchanged over the existing
 //!   `.socket.sock` requests.
+//! * `status` (no `-j`) forwarded as the truthful plain `status` query
+//!   (`configProvider: lua` and `backend: <wayland|error>` lines).
 //! * `version` and `-j version` forwarded as the truthful bounded adapter
 //!   `version`/`j/version` queries (Pikes identity, unknown commit/date).
 //! * `cursorpos [-j]` forwarding `cursorpos`/`j/cursorpos` (optional flag
@@ -224,6 +226,14 @@ pub enum Command {
     Version { json: bool },
     Reload,
     ConfigErrors,
+}
+
+fn json_only(json: bool) -> Result<(), ShmError> {
+    json.then_some(()).ok_or(ShmError::MissingJson)
+}
+
+fn plain_only(json: bool) -> Result<(), ShmError> {
+    (!json).then_some(()).ok_or(ShmError::UnexpectedJson)
 }
 
 fn batch_chunk(raw: &str) -> Result<&str, ShmError> {
@@ -475,11 +485,13 @@ pub fn parse_args(args: &[String]) -> Result<Command, ShmError> {
             _ => Err(ShmError::Usage),
         },
         "activewindow" if !json && words.len() == 1 => Ok(Command::QueryPlain(Query::ActiveWindow)),
-        "clients" | "workspaces" | "status" | "activewindow" | "activeworkspace" | "layers"
-        | "instances" => {
-            if !json {
-                return Err(ShmError::MissingJson);
-            }
+        "status" => match (words.len(), json) {
+            (1, true) => Ok(Command::Query(Query::Status)),
+            (1, false) => Ok(Command::QueryPlain(Query::Status)),
+            _ => Err(ShmError::Usage),
+        },
+        "clients" | "workspaces" | "activewindow" | "activeworkspace" | "layers" | "instances" => {
+            json_only(json)?;
             if words.len() != 1 {
                 return Err(ShmError::Usage);
             }
@@ -495,9 +507,7 @@ pub fn parse_args(args: &[String]) -> Result<Command, ShmError> {
             Ok(Command::Query(query))
         }
         "plugin" => {
-            if !json {
-                return Err(ShmError::MissingJson);
-            }
+            json_only(json)?;
             if words.len() != 2 || words[1] != "list" {
                 return Err(ShmError::Unsupported);
             }
@@ -509,9 +519,7 @@ pub fn parse_args(args: &[String]) -> Result<Command, ShmError> {
         "cursorpos" if words.len() == 1 => Ok(Command::CursorPos { json }),
         "cursorpos" => Err(ShmError::Usage),
         "getoption" => {
-            if !json {
-                return Err(ShmError::MissingJson);
-            }
+            json_only(json)?;
             if words.len() != 2 {
                 return Err(ShmError::Usage);
             }
@@ -529,9 +537,7 @@ pub fn parse_args(args: &[String]) -> Result<Command, ShmError> {
             }
         }
         "getprop" => {
-            if json {
-                return Err(ShmError::UnexpectedJson);
-            }
+            plain_only(json)?;
             if words.len() != 3 {
                 return Err(ShmError::Usage);
             }
@@ -550,9 +556,7 @@ pub fn parse_args(args: &[String]) -> Result<Command, ShmError> {
             Command::DevicesPlain
         }),
         "reload" | "configerrors" => {
-            if json {
-                return Err(ShmError::UnexpectedJson);
-            }
+            plain_only(json)?;
             if words.len() != 1 {
                 return Err(ShmError::Usage);
             }
@@ -563,18 +567,14 @@ pub fn parse_args(args: &[String]) -> Result<Command, ShmError> {
             })
         }
         "dispatch" => {
-            if json {
-                return Err(ShmError::UnexpectedJson);
-            }
+            plain_only(json)?;
             if words.len() < 2 {
                 return Err(ShmError::Usage);
             }
             Ok(Command::Dispatch(words[1..].join(" ")))
         }
         "switchxkblayout" => {
-            if json {
-                return Err(ShmError::UnexpectedJson);
-            }
+            plain_only(json)?;
             let tokens = words[1..].strip_prefix(&["--"][..]).unwrap_or(&words[1..]);
             let [device, index] = tokens else {
                 return Err(ShmError::Usage);
@@ -588,9 +588,7 @@ pub fn parse_args(args: &[String]) -> Result<Command, ShmError> {
             Ok(Command::SwitchXkbLayout { device, index })
         }
         "eval" => {
-            if json {
-                return Err(ShmError::UnexpectedJson);
-            }
+            plain_only(json)?;
             if words.len() != 2 {
                 return Err(ShmError::Usage);
             }
@@ -771,6 +769,18 @@ mod tests {
         assert_eq!(
             parse_args(&args(&["-j", "status"])),
             Ok(Command::Query(Query::Status))
+        );
+        assert_eq!(
+            parse_args(&args(&["status", "-j"])),
+            Ok(Command::Query(Query::Status))
+        );
+        assert_eq!(
+            parse_args(&args(&["status"])),
+            Ok(Command::QueryPlain(Query::Status))
+        );
+        assert_eq!(
+            parse_args(&args(&["status", "extra"])),
+            Err(ShmError::Usage)
         );
         assert_eq!(
             parse_args(&args(&["monitors", "-j"])),

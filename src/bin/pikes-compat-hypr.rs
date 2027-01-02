@@ -548,7 +548,13 @@ fn handle_request(
 ) -> Option<String> {
     Some(match request {
         Request::Reload => return None,
-        Request::Status => hypr::STATUS_JSON.to_string(),
+        Request::Status { json } => {
+            if json {
+                hypr::status_json(snapshot)
+            } else {
+                hypr::status_plain(snapshot)
+            }
+        }
         Request::Monitors => monitor_response(&opts.runtime_dir, logger, None),
         Request::MonitorsPlain { all } => monitor_response(&opts.runtime_dir, logger, Some(all)),
         Request::Workspaces => hypr::workspaces_json(snapshot),
@@ -584,15 +590,10 @@ fn handle_request(
                 hypr::version_plain()
             }
         }
-        Request::Locked { json } => {
-            if json {
-                format!("{{\"locked\":{}}}", snapshot.locked)
-            } else if snapshot.locked {
-                "true".to_string()
-            } else {
-                "false".to_string()
-            }
-        }
+        Request::Locked { json } => match (json, snapshot.locked) {
+            (true, locked) => format!("{{\"locked\":{locked}}}"),
+            (false, locked) => locked.to_string(),
+        },
         Request::GetProp { window, prop } => {
             hypr::getprop_response(snapshot, &window, prop).unwrap_or_else(|code| code.to_string())
         }
@@ -1653,6 +1654,14 @@ fn shim_checked<F: FnOnce(&str) -> bool>(
     }
 }
 
+fn is_json_object(response: &str) -> bool {
+    response.starts_with('{') && response.ends_with('}')
+}
+
+fn is_json_array(response: &str) -> bool {
+    response.starts_with('[') && response.ends_with(']')
+}
+
 /// One bounded private eval-socket exchange: resolve the live socket for
 /// `$XDG_RUNTIME_DIR` and send exactly one request line. Out of line so that
 /// every eval caller shares one implementation instead of inlining copies.
@@ -1687,9 +1696,7 @@ fn shim_getoption(path: Option<&Path>, option: hyprctl::OptionName) -> Result<St
             .map_err(|code| code.to_string());
     };
     let request = format!("j/getoption {}", option.canonical());
-    shim_checked(path, &request, "getoption", |r| {
-        r.starts_with('{') && r.ends_with('}')
-    })
+    shim_checked(path, &request, "getoption", is_json_object)
 }
 
 fn shim_devices(instance: Option<&str>, plain: bool) -> Result<String, String> {
@@ -1698,9 +1705,7 @@ fn shim_devices(instance: Option<&str>, plain: bool) -> Result<String, String> {
         if plain {
             shim_request_text(&path, "devices").map_err(|code| code.to_string())
         } else {
-            shim_checked(&path, "j/devices", "devices", |r| {
-                r.starts_with('{') && r.ends_with('}')
-            })
+            shim_checked(&path, "j/devices", "devices", is_json_object)
         }
     } else {
         let snapshot = shim_authority_snapshot()?;
@@ -1754,9 +1759,7 @@ fn execute_shim(command: hyprctl::Command, instance: Option<&str>) -> Result<Str
         hyprctl::Command::Binds { json } => {
             let path = resolve(false)?;
             if json {
-                shim_checked(&path, "j/binds", "binds", |r| {
-                    r.starts_with('[') && r.ends_with(']')
-                })
+                shim_checked(&path, "j/binds", "binds", is_json_array)
             } else {
                 let response = shim_request_text(&path, "binds").map_err(|e| e.to_string())?;
                 if response.is_empty() || response.starts_with("bind") {
@@ -1769,9 +1772,7 @@ fn execute_shim(command: hyprctl::Command, instance: Option<&str>) -> Result<Str
         hyprctl::Command::Version { json } => {
             let path = resolve(false)?;
             if json {
-                shim_checked(&path, "j/version", "version", |r| {
-                    r.starts_with('{') && r.ends_with('}')
-                })
+                shim_checked(&path, "j/version", "version", is_json_object)
             } else {
                 shim_request_text(&path, "version").map_err(|code| code.to_string())
             }
@@ -1832,6 +1833,7 @@ fn execute_shim(command: hyprctl::Command, instance: Option<&str>) -> Result<Str
             let request = match query {
                 hyprctl::Query::Monitors => "monitors",
                 hyprctl::Query::ActiveWindow => "activewindow",
+                hyprctl::Query::Status => "status",
                 _ => return Err("unsupported query".to_string()),
             };
             shim_request_text(&path, request).map_err(|code| code.to_string())
@@ -1839,9 +1841,7 @@ fn execute_shim(command: hyprctl::Command, instance: Option<&str>) -> Result<Str
         hyprctl::Command::MonitorsAll { json } => {
             let path = resolve(false)?;
             if json {
-                shim_checked(&path, "j/monitors all", "query", |response| {
-                    response.starts_with('[')
-                })
+                shim_checked(&path, "j/monitors all", "query", is_json_array)
             } else {
                 shim_request_text(&path, "monitors all").map_err(|code| code.to_string())
             }

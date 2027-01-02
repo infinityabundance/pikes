@@ -7,13 +7,17 @@
 //!
 //! Closed compatibility subset
 //! ---------------------------
-//! Request socket (`j/status`, `j/monitors`, `monitors`/`monitors all`,
+//! Request socket (`j/status`, `status`, `j/monitors`, `monitors`/`monitors all`,
 //! `j/workspaces`, `j/clients`, `j/activewindow`, `activewindow`,
 //! `j/activeworkspace`, `j/layers`, `j/instances`, `j/devices`, `devices`,
 //! `plugin list[-j]`, `j/locked`, `locked`, `j/cursorpos`, `cursorpos`,
 //! `j/version`, `version`, `binds`, `j/binds`, `dispatch <expr>`) is served
 //! from a live authority `omarchy-state` snapshot (lock-sensitive monitor/
-//! option/device queries and the installed `omarchy-binds` table fetch live). `j/version`/`version` report truthful Pikes identity only
+//! option/device queries and the installed `omarchy-binds` table fetch live).
+//! `j/status`/`status` report the exact pinned Hyprland 0.57.2 `getStatus`
+//! fields (`configProvider="lua"` and the authority-reported truthful backend
+//! `wayland` for the nested parent-Wayland presenter or `error` otherwise; no
+//! DRM presenter exists yet). `j/version`/`version` report truthful Pikes identity only
 //! (`compositor=pikes`, Cargo package version, unknown commit/date; no
 //! fabricated Hyprland metadata). Plain
 //! `activewindow` returns the Hyprland window text or `Invalid`, plain
@@ -188,8 +192,6 @@
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
-pub const STATUS_JSON: &str = "{\"configProvider\":\"lua\"}";
-
 pub const MONITOR_DESCRIPTION: &str = "Pikes Software Headless";
 
 #[path = "rule_match.rs"]
@@ -245,7 +247,7 @@ impl GetPropKind {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Request {
-    Status,
+    Status { json: bool },
     Monitors,
     MonitorsPlain { all: bool },
     Workspaces,
@@ -489,6 +491,18 @@ impl DispatchAction {
             DispatchAction::Exit => Some("quit".to_string()),
         }
     }
+}
+
+/// Truthful `j/status` object with the exact pinned Hyprland 0.57.2
+/// `getStatus` fields: `configProvider` and the authority-reported `backend`.
+pub fn status_json(snapshot: &Snapshot) -> String {
+    let backend = json_string(&snapshot.backend);
+    format!("{{\"configProvider\":\"lua\",\"backend\":{backend}}}")
+}
+
+/// Truthful plain `status` reply: the same two pinned fields, one per line.
+pub fn status_plain(snapshot: &Snapshot) -> String {
+    format!("configProvider: lua\nbackend: {}\n", snapshot.backend)
 }
 
 /// Truthful `j/version` object: Pikes identity only. This build embeds no VCS
@@ -858,24 +872,11 @@ fn push_workspace_name_json(out: &mut String, snapshot: &Snapshot, workspace: u3
 }
 
 fn workspace_stats(snapshot: &Snapshot, id: u32) -> (u32, bool) {
-    let windows = snapshot
-        .workspaces
-        .iter()
-        .find(|entry| entry.id == id)
-        .map_or(0, |entry| entry.windows);
-    let fullscreen = snapshot
-        .windows
-        .iter()
-        .any(|window| window.workspace == id && window.fullscreen != 0);
+    let found = snapshot.workspaces.iter().find(|e| e.id == id);
+    let windows = found.map_or(0, |e| e.windows);
+    let list = &snapshot.windows;
+    let fullscreen = list.iter().any(|w| w.workspace == id && w.fullscreen != 0);
     (windows, fullscreen)
-}
-
-fn workspace_kind(id: i32) -> &'static str {
-    if id < 0 {
-        "special"
-    } else {
-        "normal"
-    }
 }
 
 /// Pinned Hyprland workspace object identity prefix: `address`, `id`, `type`
@@ -883,22 +884,10 @@ fn workspace_kind(id: i32) -> &'static str {
 /// workspace identity string (`<id>` for numbered workspaces, the
 /// `special:<name>` identity for special workspaces).
 fn push_workspace_identity(out: &mut String, snapshot: &Snapshot, workspace: u32, id: i32) {
+    let kind = if id < 0 { "special" } else { "normal" };
     out.push_str("{\"address\":");
-    match snapshot
-        .specials
-        .iter()
-        .find(|special| special.workspace == workspace)
-    {
-        Some(special) => push_json_string(out, &special.name),
-        None => {
-            let _ = write!(out, "\"{id}\"");
-        }
-    }
-    let _ = write!(
-        out,
-        ",\"id\":{id},\"type\":\"{}\",\"name\":",
-        workspace_kind(id)
-    );
+    push_workspace_name_json(out, snapshot, workspace);
+    let _ = write!(out, ",\"id\":{id},\"type\":\"{kind}\",\"name\":");
     push_workspace_name_json(out, snapshot, workspace);
 }
 
@@ -1174,16 +1163,10 @@ pub fn getoption_json(snapshot: &Snapshot, name: &str) -> Result<String, &'stati
 }
 
 fn active_workspace_fullscreen(snapshot: &Snapshot) -> bool {
-    let workspace = snapshot
-        .specials
-        .iter()
-        .find(|special| special.active)
-        .map(|special| special.workspace)
-        .unwrap_or(snapshot.workspace);
-    snapshot
-        .windows
-        .iter()
-        .any(|window| window.workspace == workspace && window.fullscreen != 0)
+    let special = snapshot.specials.iter().find(|s| s.active);
+    let ws = special.map_or(snapshot.workspace, |s| s.workspace);
+    let list = &snapshot.windows;
+    list.iter().any(|w| w.workspace == ws && w.fullscreen != 0)
 }
 
 /// Deterministic bounded Hyprland event lines (`event>>data`, no newline).
@@ -1360,7 +1343,8 @@ pub fn classify_request(bytes: &[u8]) -> Request {
         };
     }
     match text {
-        "j/status" => Request::Status,
+        "j/status" => Request::Status { json: true },
+        "status" => Request::Status { json: false },
         "j/monitors" | "j/monitors all" => Request::Monitors,
         "monitors" => Request::MonitorsPlain { all: false },
         "monitors all" => Request::MonitorsPlain { all: true },
@@ -2555,7 +2539,7 @@ mod tests {
         out.push_str("focus_app_hex=\nfocus_title_hex=\n");
         out.push_str("pointer_x=-1\npointer_y=-1\n");
         out.push_str(&format!(
-            "locked={}\nlock_phase={}\ndpms_status=1\n",
+            "locked={}\nlock_phase={}\ndpms_status=1\nbackend=error\n",
             u8::from(locked),
             if locked { "locked" } else { "unlocked" }
         ));
@@ -2662,6 +2646,7 @@ mod tests {
             locked: false,
             lock_phase: "unlocked".to_string(),
             dpms_status: true,
+            backend: "error".to_string(),
             wm_layout: "dwindle".to_string(),
             wm_gaps_in: 0,
             wm_gaps_out: 0,
@@ -2909,6 +2894,15 @@ mod tests {
         let dpms_off = parse_state_response(&base.replace("dpms_status=1", "dpms_status=0"))
             .expect("dpms off state");
         assert!(!dpms_off.dpms_status);
+        // Backend is required and strictly one of the closed Hyprland tokens.
+        assert!(parse_state_response(&base.replace("backend=error\n", "")).is_err());
+        assert!(parse_state_response(&base.replace("backend=error", "backend=unknown")).is_err());
+        let wayland = parse_state_response(&base.replace("backend=error", "backend=wayland"))
+            .expect("wayland backend state");
+        assert_eq!(wayland.backend, "wayland");
+        let drm = parse_state_response(&base.replace("backend=error", "backend=drm"))
+            .expect("drm backend state");
+        assert_eq!(drm.backend, "drm");
         // Pointer coordinates are required, signed, bounded and digits-only.
         assert!(parse_state_response(&base.replace("pointer_x=-1\n", "")).is_err());
         assert!(parse_state_response(&base.replace("pointer_y=-1\n", "")).is_err());
@@ -2924,7 +2918,6 @@ mod tests {
     fn formats_status_monitors_workspaces_and_clients_json() {
         // Lock phase truthfulness (`lost` carries LOCK, unlock clears it) is
         // exercised below across parsed live snapshots.
-        assert_eq!(STATUS_JSON, "{\"configProvider\":\"lua\"}");
         let mut snapshot = snap(
             "s1",
             1,
@@ -2935,6 +2928,30 @@ mod tests {
                 win(3, "1:12", 3, "pikes.gamma", "gamma", false, false),
             ],
         );
+        // Status has the exact pinned getStatus fields with the truthful backend.
+        assert_eq!(
+            status_json(&snapshot),
+            "{\"configProvider\":\"lua\",\"backend\":\"error\"}"
+        );
+        assert_eq!(
+            status_plain(&snapshot),
+            "configProvider: lua\nbackend: error\n"
+        );
+        snapshot.backend = "wayland".to_string();
+        assert_eq!(
+            status_json(&snapshot),
+            "{\"configProvider\":\"lua\",\"backend\":\"wayland\"}"
+        );
+        assert_eq!(
+            status_plain(&snapshot),
+            "configProvider: lua\nbackend: wayland\n"
+        );
+        snapshot.backend = "drm".to_string();
+        assert_eq!(
+            status_json(&snapshot),
+            "{\"configProvider\":\"lua\",\"backend\":\"drm\"}"
+        );
+        snapshot.backend = "error".to_string();
         let monitors = monitors_json(&snapshot);
         assert!(monitors.starts_with("[{\"id\":0,\"name\":\"HEADLESS-1\""));
         assert!(monitors.contains("\"description\":\"Pikes Software Headless\""));
@@ -4705,7 +4722,15 @@ mod tests {
 
     #[test]
     fn request_classification_is_bounded_and_strict() {
-        assert_eq!(classify_request(b"j/status"), Request::Status);
+        assert_eq!(
+            classify_request(b"j/status"),
+            Request::Status { json: true }
+        );
+        assert_eq!(classify_request(b"status"), Request::Status { json: false });
+        assert_eq!(classify_request(b"status extra"), Request::Unknown);
+        assert_eq!(classify_request(b"status\n"), Request::Invalid);
+        assert_eq!(classify_request(b"status\t"), Request::Invalid);
+        assert_eq!(classify_request(b"status\r"), Request::Invalid);
         assert_eq!(classify_request(b"j/monitors"), Request::Monitors);
         assert_eq!(classify_request(b"j/monitors all"), Request::Monitors);
         assert_eq!(
@@ -4769,6 +4794,7 @@ mod tests {
         assert_eq!(classify_request(b"j/unknown"), Request::Unknown);
         assert_eq!(classify_request(b"workspace 2"), Request::Unknown);
         assert_eq!(classify_request(b"j/status\n"), Request::Invalid);
+        assert_eq!(classify_request(b"j/status\t"), Request::Invalid);
         assert_eq!(classify_request(b"cursorpos\n"), Request::Invalid);
         assert_eq!(classify_request(b"j/status\r"), Request::Invalid);
         assert_eq!(classify_request(b"j/status\0"), Request::Invalid);

@@ -256,7 +256,7 @@ impl AdapterProc {
             || {
                 request_socket.exists()
                     && try_request(&request_socket, "j/status").as_deref()
-                        == Ok("{\"configProvider\":\"lua\"}")
+                        == Ok("{\"configProvider\":\"lua\",\"backend\":\"error\"}")
             },
             T,
             "compat adapter request socket",

@@ -995,7 +995,7 @@ fn hyprland_global_shortcuts_adapter_global_dispatch_activates_live_shortcut() {
     };
     let deadline = Instant::now() + T;
     loop {
-        if send("j/status").as_deref() == Ok("{\"configProvider\":\"lua\"}") {
+        if send("j/status").as_deref() == Ok("{\"configProvider\":\"lua\",\"backend\":\"error\"}") {
             break;
         }
         if Instant::now() >= deadline {

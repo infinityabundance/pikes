@@ -21770,3 +21770,30 @@ no host devices, no Python). Artifacts are fresh under `lab/artifacts/`.
   suites pass unchanged.
 - **Non-claims.** No visible-region rendering optimisation, no differential
   or live run, no ceiling/budget edits.
+
+## D307 — Truthful pinned `j/status` backend and plain `status` (Q01)
+
+- **Commands run (orchestrator, bounded lab).** `./lab/run fmt`; focused
+  (`shell-1798876931`, exit 0): `--bin pikes-compat-hypr` 50/0,
+  `--test hypr_ipc_adapter` 57/0, `--test compat_lua_adapter` 100/0,
+  `--lib session` 64/0; full `./lab/run test` (`test-1798876977`, exit 0,
+  1,298 passed / 0 failed / 61 ignored); budget (`budget-1798877054`,
+  `budget_verdict=PASS`); consumer audit (`shell-1798877061`,
+  `verdict=PASS`, rows=107 citations=188 content_matches=107
+  citation_matches=188 evidence_symbols=50 uncovered_dynamic=0
+  uncovered_companion=0). No live desktop/oracle/comparison run in this
+  increment.
+- **Budget evidence (`budget-1798877054`).** Authority SLOC 52,371/52,400;
+  renderer 2,399/2,400; adapter Rust 13,421/13,450; Lua shim 2,244/2,250;
+  deployment 72,704/72,800; authority stripped 4,257,544/4,700,000 B;
+  deployment stripped 5,988,792/6,650,000 B; ready RSS 5,428/6,656 KiB;
+  idle 0 ns / 0 ctx.
+- **Provenance and behaviour-preservation.** Field set taken from pinned
+  Hyprland 0.57.2 `src/helpers/SystemInfo.cpp::getStatus` (`configProvider`,
+  `backend`). Existing fixtures changed only to add the now-required `backend`
+  field (`error` for software/accelerated/guest, `wayland` where nested is
+  simulated); wrapper removals in the adapter expand to identical expressions
+  and all pre-existing suites pass unchanged; authority change is additive
+  (one `backend=` line in `omarchy-state`), no renderer or WM behaviour change.
+- **Non-claims.** No DRM presenter claim, no live nested-session status
+  observation, no byte-level JSON whitespace parity, no ceiling/budget edits.

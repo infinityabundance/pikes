@@ -1131,7 +1131,7 @@ impl HyprAdapterProc {
                 && event_socket.exists()
                 && UnixStream::connect(&event_socket).is_ok()
                 && try_raw_request(&request_socket, b"j/status").as_deref()
-                    == Ok("{\"configProvider\":\"lua\"}")
+                    == Ok("{\"configProvider\":\"lua\",\"backend\":\"error\"}")
             {
                 break;
             }
@@ -2079,7 +2079,10 @@ fn whole_deployment_performance_baseline_court() {
     let t_hypr = Instant::now();
     let mut hypr = HyprAdapterProc::spawn(&sess, HYPR_SIGNATURE);
     let hypr_startup_ns = t_hypr.elapsed().as_nanos() as u64;
-    assert_eq!(hypr.request("j/status"), "{\"configProvider\":\"lua\"}");
+    assert_eq!(
+        hypr.request("j/status"),
+        "{\"configProvider\":\"lua\",\"backend\":\"error\"}"
+    );
     let monitors_json = hypr.request("j/monitors");
     assert!(
         monitors_json.contains("\"width\":320") && monitors_json.contains("\"height\":240"),
@@ -3036,7 +3039,10 @@ fn whole_deployment_performance_baseline_court() {
         stub_count_before_reload,
         "configuration reload must not replay startup stubs"
     );
-    assert_eq!(hypr.request("j/status"), "{\"configProvider\":\"lua\"}");
+    assert_eq!(
+        hypr.request("j/status"),
+        "{\"configProvider\":\"lua\",\"backend\":\"error\"}"
+    );
     let clients_after_reload = hypr.request("j/clients");
     for pid in [gtk_pid, foot_pid] {
         assert!(

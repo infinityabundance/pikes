@@ -85,7 +85,7 @@ fn split_fields<'a>(
 ) -> Result<Vec<&'a str>, StateError> {
     let fields: Vec<&str> = value.split(',').collect();
     if fields.len() != len {
-        return Err(StateError::malformed(what));
+        return Err(StateError::new("malformed ", what, ""));
     }
     Ok(fields)
 }
@@ -329,6 +329,8 @@ pub struct Snapshot {
     pub locked: bool,
     pub lock_phase: String,
     pub dpms_status: bool,
+    /// Truthful Hyprland status backend token: `wayland`, `error` or `drm`.
+    pub backend: String,
     pub wm_layout: String,
     pub wm_gaps_in: u32,
     pub wm_gaps_out: u32,
@@ -742,14 +744,6 @@ impl StateError {
         Self::new("invalid ", what, "")
     }
 
-    const fn invalid_flag(what: &'static str) -> Self {
-        Self::new("invalid ", what, " flag")
-    }
-
-    const fn malformed(what: &'static str) -> Self {
-        Self::new("malformed ", what, "")
-    }
-
     const fn out_of_range(what: &'static str) -> Self {
         Self::new("", what, " out of range")
     }
@@ -805,7 +799,7 @@ pub fn parse_bool01(value: &str, what: &'static str) -> Result<bool, StateError>
     match value {
         "0" => Ok(false),
         "1" => Ok(true),
-        _ => Err(StateError::invalid_flag(what)),
+        _ => Err(StateError::new("invalid ", what, " flag")),
     }
 }
 
@@ -976,6 +970,7 @@ fn parse_state_response_inner(response: &str) -> Result<Snapshot, StateError> {
     let mut locked: Option<bool> = None;
     let mut lock_phase: Option<String> = None;
     let mut dpms_status: Option<bool> = None;
+    let mut backend: Option<String> = None;
     let mut wm_layout: Option<String> = None;
     let mut wm_gaps_in: Option<u32> = None;
     let mut wm_gaps_out: Option<u32> = None;
@@ -1125,6 +1120,12 @@ fn parse_state_response_inner(response: &str) -> Result<Snapshot, StateError> {
                 lock_phase = Some(value.to_string());
             }
             "dpms_status" => dpms_status = Some(parse_bool01(value, "dpms_status")?),
+            "backend" => {
+                if !matches!(value, "wayland" | "error" | "drm") {
+                    return Err(StateError::fixed("invalid backend"));
+                }
+                backend = Some(value.to_string());
+            }
             "wm_layout" => wm_layout = Some(tok(value, 32, "wm_layout")?),
             "wm_gaps_in" => wm_gaps_in = Some(u32v(value, 100, "wm gaps_in")?),
             "wm_gaps_out" => wm_gaps_out = Some(u32v(value, 100, "wm gaps_out")?),
@@ -1402,6 +1403,7 @@ fn parse_state_response_inner(response: &str) -> Result<Snapshot, StateError> {
         return Err(StateError::fixed("locked flag disagrees with lock_phase"));
     }
     let dpms_status = dpms_status.ok_or(StateError::fixed("missing dpms_status"))?;
+    let backend = backend.ok_or(StateError::fixed("missing backend"))?;
     let keymap_layout = keymap_layout.ok_or(StateError::fixed("missing keymap_layout"))?;
     let keymap_variant = keymap_variant.ok_or(StateError::fixed("missing keymap_variant"))?;
     if keymap_layout.is_none() != keymap_variant.is_none() {
@@ -1428,6 +1430,7 @@ fn parse_state_response_inner(response: &str) -> Result<Snapshot, StateError> {
         locked,
         lock_phase,
         dpms_status,
+        backend,
         wm_layout: wm_layout.ok_or(StateError::fixed("missing wm_layout"))?,
         wm_gaps_in: wm_gaps_in.ok_or(StateError::fixed("missing wm_gaps_in"))?,
         wm_gaps_out: wm_gaps_out.ok_or(StateError::fixed("missing wm_gaps_out"))?,

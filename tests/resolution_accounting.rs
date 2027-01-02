@@ -700,7 +700,7 @@ impl HyprAdapterProc {
                 && event_socket.exists()
                 && UnixStream::connect(&event_socket).is_ok()
                 && try_raw_request(&request_socket, b"j/status").as_deref()
-                    == Ok("{\"configProvider\":\"lua\"}")
+                    == Ok("{\"configProvider\":\"lua\",\"backend\":\"error\"}")
             {
                 break;
             }

@@ -279,6 +279,15 @@ impl SessionState {
         write_field!(out, "locked", v);
         write_field!(out, "lock_phase", self.lock_phase.label());
         write_field!(out, "dpms_status", u8::from(!self.core.dpms_off));
+        // Truthful Hyprland status backend: only the parent-Wayland (nested)
+        // presenter is a `wayland` backend; no DRM presenter exists yet
+        // (a future DRM presenter would report `drm`).
+        let backend = if self.presenter.current == PresenterMode::Nested {
+            "wayland"
+        } else {
+            "error"
+        };
+        write_field!(out, "backend", backend);
         write_field!(out, "theme_source", self.theme_source_label());
         let v = self.theme_background.as_deref().unwrap_or("-");
         write_field!(out, "theme_background", v);

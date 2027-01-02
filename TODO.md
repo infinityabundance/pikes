@@ -4711,6 +4711,31 @@ claim without evidence. Keep classifications honest and the authority razor-thin
   PASS (`shell-1798876152`, evidence_symbols=50). Non-claims: no blur/effects
   opacity use, no visible-region clipping/damage optimisation, no
   differential/live run.
+  **D307 Q01 truthful `j/status` backend and plain `status`:** the pinned
+  Hyprland 0.57.2 `getStatus` contract (`src/helpers/SystemInfo.cpp`) reports
+  `configProvider` and `backend`; authority `omarchy-state` now emits
+  `backend=wayland` only from the nested presenter and `backend=error` from
+  software/accelerated/guest presenters (no DRM presenter exists yet; future
+  DRM maps to `drm`). Adapter `Snapshot` carries a required closed
+  `wayland|error|drm` token (missing/invalid rejected); `j/status` returns
+  compact `{"configProvider":"lua","backend":"..."}` and plain `status`
+  returns `configProvider: lua\nbackend: ...\n`; `hyprctl status` and
+  `hyprctl [-j] status` map to `QueryPlain(Status)`/`Query(Status)` with
+  extra-argument usage errors. Consolidation freed 27 adapter lines (adapter
+  Rust 13,421/13,450). Tests:
+  `hypr_ipc_status_reports_pinned_fields_and_truthful_backend` plus strict
+  backend unit tests; fixtures updated for the new required field only.
+  Fresh verification: fmt PASS; focused (`shell-1798876931`): hypr bin 50/0,
+  hypr_ipc_adapter 57/0, compat_lua 100/0, session 64/0; full
+  `./lab/run test` 1,298/0/61 (`test-1798876977`); budget PASS
+  (`budget-1798877054`): authority 52,371/52,400, renderer 2,399/2,400,
+  adapter 13,421/13,450, deployment 72,704/72,800, stripped authority
+  4,257,544 B, deployment stripped 5,988,792 B, RSS 5,428, idle 0/0; audit
+  PASS (`shell-1798877061`, rows=107 citations=188 content_matches=107
+  citation_matches=188 evidence_symbols=50 uncovered 0/0). Manifest: 85
+  Implemented / 12 Partial / 10 Missing / 0 Verified parity. Non-claims: no
+  DRM presenter, no live nested-session status observation, compact JSON
+  whitespace not matched to upstream.
 - [ ] **Full-resolution real applications and capture.** Prove at 1440p, 4K and
   5K with real full-screen GTK, Qt, Chromium, wallpaper layer surfaces and
   multiple tiled/overlapping windows, plus capture, resizing, renderer recovery

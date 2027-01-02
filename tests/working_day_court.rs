@@ -153,7 +153,7 @@ const KEY_DELETE: u32 = 111;
 const LOCK_COL: [u8; 4] = [0x12, 0x34, 0x56, 0xFF];
 
 const HYPR_SIGNATURE: &str = "pikes-working-day";
-const HYPR_STATUS_JSON: &str = "{\"configProvider\":\"lua\"}";
+const HYPR_STATUS_JSON: &str = "{\"configProvider\":\"lua\",\"backend\":\"error\"}";
 
 const REAL_SHELL_BAR_ROWS: usize = 26;
 const REAL_SHELL_BAR_NAME_LEN: usize = 11; // "omarchy-bar"
