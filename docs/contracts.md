@@ -16963,3 +16963,17 @@ IPC request coverage baseline (D224)
 - **Evidence.** See `docs/evidence.md` D319 and `docs/decisions.md` D319
   (new WM/adapter/integration tests, full suite 1,338/0/61, budget PASS,
   audit PASS; Q54 Implemented).
+
+## 161. Per-snapshot pending-target rewrite gating (D320)
+
+- **Contract.** A deferred WM/layer scene target pins only the snapshot id in
+  its optional committed layer (`PendingLayerCommit.layer.snapshot`); its `Wm`,
+  `LayerRegistry` metadata and surface-key removals contain no snapshot ids.
+  In-place incremental snapshot rewrites are blocked only for a snapshot referenced
+  by such a pending target, not for every snapshot while any target is pending.
+  All other rewrite gates (copy transport, non-in-process, retired-worker
+  delivery, queued messages, pending captures/screencopy, session lock, pending
+  maps, running worker phase, reader tracking) remain unchanged.
+- **Evidence.** See `docs/evidence.md` D320 and `docs/decisions.md` D320 (new
+  `tests/snapshot_incremental.rs` pending-target test, full suite 1,339/0/61,
+  budget PASS, audit PASS).

@@ -482,13 +482,22 @@ impl SessionState {
             .any(|record| entry.sent_epochs.contains(&record.epoch))
     }
 
+    /// True when the single bounded pending scene target holds a committed
+    /// layer whose snapshot is `id`. `Wm` and `LayerRegistry` carry only
+    /// surface metadata, so `commit.layer.snapshot` is the only snapshot id a
+    /// deferred transaction pins.
+    fn pending_target_references_snapshot(&self, id: SnapshotId) -> bool {
+        let pending = self.pending_target.as_ref().and_then(|t| t.commit.as_ref());
+        pending.is_some_and(|commit| commit.layer.snapshot == id)
+    }
+
     /// True only when `id` may be rewritten in place: default copy transport,
     /// no live retired/quarantined worker that was delivered `id`'s backing
     /// storage, no queued message referencing `id`, no pending
     /// capture/screencopy referencing `id` (captures pin only the ids they
-    /// sent), no pending target, lock Unlocked, no non-present reader of `id`,
-    /// and every in-flight Present of `id` carried the compact patch descriptor
-    /// (so it does not read the mutable master).
+    /// sent), no pending target referencing `id`, lock Unlocked, no non-present
+    /// reader of `id`, and every in-flight Present of `id` carried the compact
+    /// patch descriptor (so it does not read the mutable master).
     fn snapshot_rewrite_allowed(&self, key: SurfaceKey, id: SnapshotId) -> bool {
         let blocks = |p: &PendingMap| p.key == key || p.layer.snapshot == id;
         (self.config.snapshot_transport == SnapshotTransport::Copy
@@ -507,7 +516,7 @@ impl SessionState {
                     .pending
                     .values()
                     .all(|p| !p.snapshots.contains(&id))
-                && self.pending_target.is_none())
+                && !self.pending_target_references_snapshot(id))
             && (self.lock_phase == SessionLockPhase::Unlocked
                 && !self.pending_maps.iter().any(blocks))
             && self.core.phase == WorkerPhase::Running

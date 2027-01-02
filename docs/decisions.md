@@ -24425,3 +24425,41 @@ Omarchy edit, no diagnose schema change (`field_count=76`), no minification.
   a pre-existing failure at the unrelated D210 malformed-eval assertion
   (`tests/working_day_court.rs:9419`) before reaching the D319 scenario, not
   fixed here.
+
+## D320 — Per-snapshot pending-target gating for incremental snapshots
+
+- **Decision.** `snapshot_rewrite_allowed` still blocked every snapshot whenever
+  the single bounded pending scene target existed. `PendingTarget` carries only
+  metadata (`Wm`, `LayerRegistry`, `removals`) plus an optional committed layer;
+  only `commit.layer.snapshot` can reference retained snapshot storage. Replace
+  the global `pending_target.is_none()` condition with a per-snapshot
+  `pending_target_references_snapshot(id)` check, so a deferred scene target
+  pins only the snapshot of its committed layer and unrelated windows remain
+  damage-proportional. A pending WM/geometry-only target with `commit: None`
+  now blocks no snapshot rewrites. Lock, pending-map, capture/screencopy,
+  retired-worker, queued-message, phase and reader gates are unchanged.
+- **Tests.** Added
+  `tests/snapshot_incremental.rs::pending_target_pins_only_its_snapshot_and_unrelated_window_stays_incremental`:
+  with the worker stalled at the recv boundary and a top-layer first commit
+  deferred into the pending target, a second partial layer commit on the same
+  surface still allocates a full snapshot, while an unrelated window's 4x4
+  partial commit copies exactly 64 bytes (incremental +1, no full copy, no new
+  snapshot) while the pending target still exists under DPMS blanking; the
+  pending target then drains, exact pixels match, the layer resumes incremental,
+  and worker SIGKILL recovery restores the exact output. Layer fixture helpers
+  (`write_region`, `begin_solid_region`, `wait_released`) are test-only.
+- **Verification (bounded lab).** fmt PASS (`fmt-1798894560`); full
+  `./lab/run test` (`test-1798894566`) 1,339 passed / 0 failed / 61 ignored;
+  budget (`budget-1798894711`) `budget_verdict=PASS`: authority
+  53,295/53,300, renderer 2,399/2,400, nested presenter 1,339/1,365, adapter
+  Rust 13,796/13,800, Lua shim 2,343/2,345, deployment 74,003/74,050, client
+  presentation 3,174/3,300, authority stripped 4,392,608/4,700,000 B, Lua
+  adapter 1,081,408/1,220,000 B, Hypr adapter 675,192/695,800 B, deployment
+  stripped 6,149,208/6,650,000 B, ready RSS 5,788/6,656 KiB, idle 0 ns / 0
+  context switches; consumer audit (`shell-1798894816`) PASS rows=107
+  citations=188 content_matches=107 citation_matches=188 evidence_symbols=56
+  uncovered 0/0.
+- **Non-claims.** The session-lock gate remains (existing lock test still
+  requires a hidden commit while locked to allocate a full snapshot); the test
+  is copy-transport only and does not change arena/GL/guest paths; no live
+  deployment/oracle refresh or differential parity claim.

@@ -5464,6 +5464,67 @@ impl LayerFixtureClient {
         Ok((seq, released_before))
     }
 
+    fn write_region(
+        &self,
+        color: [u8; 4],
+        width: u32,
+        height: u32,
+        region: (u32, u32, u32, u32),
+    ) -> Result<(), String> {
+        let (x, y, w, h) = region;
+        if w == 0 || h == 0 || x.saturating_add(w) > width || y.saturating_add(h) > height {
+            return Err(format!(
+                "invalid layer solid region {x},{y} {w}x{h} in {width}x{height}"
+            ));
+        }
+        let row = vec![color; w as usize];
+        let row_bytes: Vec<u8> = row.iter().flat_map(|pixel| pixel.iter().copied()).collect();
+        for oy in y..y + h {
+            let offset = ((oy as usize) * width as usize + x as usize) * 4;
+            self.file
+                .write_all_at(&row_bytes, offset as u64)
+                .map_err(|e| format!("write layer region row: {e}"))?;
+        }
+        Ok(())
+    }
+
+    /// Commit a partial damage region (creating a fresh pool buffer) without
+    /// waiting for callback/release. Returns `(seq, released_before)`.
+    pub fn begin_solid_region(
+        &mut self,
+        color: [u8; 4],
+        width: u32,
+        height: u32,
+        region: (u32, u32, u32, u32),
+    ) -> Result<(u64, u64), String> {
+        let (x, y, w, h) = region;
+        self.ensure_capacity(width, height)?;
+        self.write_region(color, width, height, region)?;
+        let buffer = self.pool.create_buffer(
+            0,
+            width as i32,
+            height as i32,
+            (width * 4) as i32,
+            wl_shm::Format::Xrgb8888,
+            &self.qh,
+            (),
+        );
+        self.buffers.push(buffer.clone());
+        let seq = self.next_frame;
+        self.next_frame += 1;
+        let released_before = self.state.released;
+        self.surface.attach(Some(&buffer), 0, 0);
+        self.surface.damage(x as i32, y as i32, w as i32, h as i32);
+        let _callback = self.surface.frame(&self.qh, seq);
+        self.surface.commit();
+        self.conn.flush().map_err(|e| format!("flush: {e:?}"))?;
+        Ok((seq, released_before))
+    }
+
+    pub fn wait_released(&mut self, count: u64, timeout: Duration) -> Result<(), String> {
+        self.pump_state_until(timeout, "layer buffer release", |s| s.released >= count)
+    }
+
     pub fn wait_callback_and_release(
         &mut self,
         seq: u64,

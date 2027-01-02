@@ -22325,3 +22325,32 @@ no host devices, no Python). Artifacts are fresh under `lab/artifacts/`.
   no fresh live deployment/oracle/comparison run or differential parity claim;
   heavy ignored `working_day_court` not re-run to completion (subagent observed
   a pre-existing unrelated D210 malformed-eval failure at line 9419).
+
+## D320 — Per-snapshot pending-target gating for incremental snapshots
+
+- **Implementation.** `src/session/snapshot.rs` adds
+  `pending_target_references_snapshot` (checking the pending committed layer's
+  snapshot) and uses it in `snapshot_rewrite_allowed` in place of the global
+  `pending_target.is_none()` gate. `PendingTarget` (`src/session/mod.rs`)
+  verified to hold only `Wm`, `LayerRegistry` and surface-key removals plus
+  `Option<PendingLayerCommit>`; only `commit.layer.snapshot` carries a
+  `SnapshotId`.
+- **Tests.** New
+  `tests/snapshot_incremental.rs::pending_target_pins_only_its_snapshot_and_unrelated_window_stays_incremental`
+  plus test-only LayerFixtureClient helpers in `tests/common/mod.rs`. The test
+  defers a layer commit into the pending target while the worker is paused,
+  proves the pinned snapshot stays full-copy, proves an unrelated window's 4x4
+  update copies 64 bytes incrementally with no full copy/new snapshot, then
+  drains, checks exact pixels, incremental resumption and worker SIGKILL
+  recovery.
+- **Verification (bounded lab).** `./lab/run fmt` PASS (`fmt-1798894560`);
+  full `./lab/run test` (`test-1798894566`) 1,339 passed / 0 failed / 61
+  ignored; `./lab/run budget` (`budget-1798894711`) `budget_verdict=PASS`:
+  authority 53,295/53,300, adapter Rust 13,796/13,800, deployment
+  74,003/74,050, renderer 2,399/2,400, Lua shim 2,343/2,345, authority stripped
+  4,392,608/4,700,000 B, deployment stripped 6,149,208/6,650,000 B, ready RSS
+  5,788/6,656 KiB, idle 0/0; consumer audit (`shell-1798894816`) PASS rows=107
+  citations=188 content_matches=107 citation_matches=188 evidence_symbols=56
+  uncovered_dynamic=0 uncovered_companion=0.
+- **Non-claims.** Session-lock gate unchanged; copy transport only; no live
+  deployment/oracle refresh or differential parity; test helpers only.

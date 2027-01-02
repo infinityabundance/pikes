@@ -5081,6 +5081,24 @@ claim without evidence. Keep classifications honest and the authority razor-thin
   5,568/6,656 KiB, idle 0/0), audit PASS (`shell-1798886466`). Remaining global
   gates: `pending_target`, session lock; copy/mapped path only (arena/GL/guest
   unchanged); no live deployment/oracle refresh.
+  **D320 per-snapshot pending-target gating:** `snapshot_rewrite_allowed` no
+  longer blocks every snapshot while any deferred scene target exists;
+  `PendingTarget` (`Wm` + `LayerRegistry` + removals + optional commit layer)
+  carries a snapshot id only in `commit.layer.snapshot`, so
+  `pending_target_references_snapshot(id)` pins only that snapshot while
+  unrelated windows stay incremental (64-byte 4×4 patch, no full copy/new
+  snapshot) and WM/geometry-only pending targets block none. New real-process
+  `tests/snapshot_incremental.rs::pending_target_pins_only_its_snapshot_and_unrelated_window_stays_incremental`
+  defers a layer commit while the worker is paused, proves the pinned snapshot
+  stays full-copy, updates an unrelated window incrementally, drains under
+  blanking, verifies exact pixels/incremental resumption and worker-SIGKILL
+  recovery. Fresh gates: fmt PASS (`fmt-1798894560`), full `test-1798894566`
+  1,339/0/61, budget `budget-1798894711` PASS (authority 53,295/53,300,
+  adapter 13,796/13,800, deployment 74,003/74,050, stripped authority
+  4,392,608/4,700,000 B, deployment 6,149,208/6,650,000 B, RSS 5,788/6,656
+  KiB, idle 0/0), audit `shell-1798894816` PASS rows=107 citations=188
+  evidence_symbols=56 uncovered 0/0. Remaining global gate: session lock;
+  copy transport only; no live deployment/oracle refresh.
 - [x] **Fault-injection court for renderer stall timeout.** Prove a genuinely
   stalled worker is fenced and recovered, a slow-but-progressing worker is not
   unnecessarily fenced, input/authority stay responsive during stalls, and

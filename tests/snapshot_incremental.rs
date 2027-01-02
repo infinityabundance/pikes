@@ -15,8 +15,8 @@ use std::time::Duration;
 
 use common::capture::{array_field, capture_request_json};
 use common::{
-    expected_empty_output, make_memfd, BufferSpec, FixtureClient, LockFixtureClient, SessionProc,
-    WmFixtureClient,
+    expected_empty_output, make_memfd, BufferSpec, FixtureClient, FixtureLayer, LayerFixtureClient,
+    LockFixtureClient, SessionProc, WmFixtureClient,
 };
 use pikes::core::control::{ControlCommand, InspectTarget};
 use pikes::core::OUTPUT_WIDTH;
@@ -35,6 +35,8 @@ const F: [u8; 4] = [0xE0, 0xE0, 0x40, 0xFF];
 const G: [u8; 4] = [0x40, 0xE0, 0xE0, 0xFF];
 const H_COL: [u8; 4] = [0xE0, 0x40, 0xE0, 0xFF];
 const LOCK_COL: [u8; 4] = [0x12, 0x34, 0x56, 0xFF];
+const LAYER_ANCHOR_TOP_LEFT: u32 = 1 | 4;
+const LAYER_SIZE: u32 = 8;
 
 fn set_pixel(out: &mut [u8], x: u32, y: u32, color: [u8; 4]) {
     let index = ((y * OUTPUT_WIDTH + x) * 4) as usize;
@@ -1408,5 +1410,212 @@ fn pending_capture_of_one_window_keeps_unrelated_window_snapshot_incremental() {
         "capture drained and retired reaped",
     );
     b.wait_callback(seq_b, T).expect("callback B");
+    sess.quit();
+}
+
+#[test]
+fn pending_target_pins_only_its_snapshot_and_unrelated_window_stays_incremental() {
+    let mut sess = SessionProc::launch(5000, 3000, None);
+    sess.wait_epoch_running(1, T);
+    let mut b = WmFixtureClient::connect(&sess.socket_path, false).expect("window B");
+    b.commit_solid(D, W, H, T).expect("initial B");
+    let mut expected = solid_output(D, W, H);
+    sess.wait_output_raw(1, &expected, T, "initial B");
+    quiet(&sess, "initial B quiet");
+
+    // Configure layer surface A without mapping it yet; its first buffer commit
+    // will be deferred into the single pending target while the worker is stalled.
+    let mut a =
+        LayerFixtureClient::connect(&sess.socket_path, FixtureLayer::Top, "pikes-test", false)
+            .expect("layer A");
+    a.set_anchor(LAYER_ANCHOR_TOP_LEFT);
+    a.set_size(LAYER_SIZE, LAYER_SIZE);
+    a.set_margin(0, 0, 0, 0);
+    a.set_exclusive_zone(0);
+    a.set_keyboard_interactivity(0);
+    a.handshake(T).expect("layer A handshake");
+    assert_eq!(sess.status()["wm_tx_pending"], "0");
+
+    // Restart the worker so the next incoming Present stalls at the recv boundary.
+    let epoch0 = sess.epoch();
+    sess.arm_fault("recv_pause");
+    sess.kill_worker(Signal::KILL);
+    sess.wait_epoch_running(epoch0 + 1, T);
+    sess.wait_status(
+        |s| s["restoring"] == "0" && s["in_flight"] == "0" && s["retired_workers"] == "0",
+        T,
+        "replacement restored and retired reaped",
+    );
+    sess.wait_output_raw(epoch0 + 1, &expected, T, "restored B");
+    quiet(&sess, "restored B quiet");
+
+    // Fill the in-flight budget with compact incremental Presents of window B
+    // while the paused worker cannot acknowledge them.
+    let sat_rect = (10u32, 10u32, 4u32, 4u32);
+    let mut marker = None;
+    for i in 0..64 {
+        let (_, rel) = b
+            .begin_solid_region(C, W, H, sat_rect)
+            .expect("saturate B partial");
+        b.wait_released(rel + 1, T).expect("saturate release");
+        if i == 0 {
+            let path = sess.wait_fault_marker(T);
+            assert!(path.exists(), "worker must pause at recv boundary");
+            marker = Some(path);
+        }
+    }
+    let marker = marker.expect("recv pause marker");
+    let saturated = sess.wait_status(
+        |s| s["in_flight"] == "64" && s["pending_callbacks"] == "64",
+        T,
+        "64 compact presents in flight",
+    );
+    assert_eq!(saturated["wm_tx_pending"], "0");
+
+    // A's first buffer commit cannot be admitted: the single pending target now
+    // references A's snapshot.
+    let a_full_bytes = u64::from(LAYER_SIZE * LAYER_SIZE * 4);
+    let before_copied = sess.val_u64("snapshot_bytes_copied");
+    let before_inc = sess.val_u64("snapshot_incremental_updates");
+    let before_full = sess.val_u64("snapshot_full_copies");
+    let before_created = sess.val_u64("snapshots_created");
+    let deferred_before_a = sess.val_u64("wm_tx_deferred");
+    let (_, rel_a1) = a
+        .begin_solid(F, LAYER_SIZE, LAYER_SIZE)
+        .expect("layer A first buffer commit");
+    a.wait_released(rel_a1 + 1, T).expect("layer A release");
+    sess.wait_status(
+        |s| s["wm_tx_deferred"].parse::<u64>().unwrap_or(0) > deferred_before_a,
+        T,
+        "layer A commit deferred into pending target",
+    );
+    assert_eq!(sess.status()["wm_tx_pending"], "1");
+    assert_eq!(sess.val_u64("wm_tx_deferred"), deferred_before_a + 1);
+    assert_eq!(
+        sess.val_u64("snapshot_bytes_copied") - before_copied,
+        a_full_bytes
+    );
+    assert_eq!(sess.val_u64("snapshot_full_copies"), before_full + 1);
+    assert_eq!(sess.val_u64("snapshots_created"), before_created + 1);
+    assert_eq!(sess.val_u64("snapshot_incremental_updates"), before_inc);
+
+    // A second partial commit on A while the pending target references A's
+    // snapshot must still allocate a full snapshot (not damage-proportional).
+    let before_copied = sess.val_u64("snapshot_bytes_copied");
+    let before_inc = sess.val_u64("snapshot_incremental_updates");
+    let before_full = sess.val_u64("snapshot_full_copies");
+    let before_created = sess.val_u64("snapshots_created");
+    let deferred_before_a2 = sess.val_u64("wm_tx_deferred");
+    let coalesced_before_a2 = sess.val_u64("wm_tx_coalesced");
+    let (_, rel_a2) = a
+        .begin_solid_region(G, LAYER_SIZE, LAYER_SIZE, (0, 0, 4, 4))
+        .expect("layer A second partial commit");
+    a.wait_released(rel_a2 + 1, T)
+        .expect("layer A second release");
+    sess.wait_status(
+        |s| s["wm_tx_deferred"].parse::<u64>().unwrap_or(0) > deferred_before_a2,
+        T,
+        "layer A update deferred while pending target pins its snapshot",
+    );
+    assert_eq!(sess.status()["wm_tx_pending"], "1");
+    assert_eq!(sess.val_u64("wm_tx_deferred"), deferred_before_a2 + 1);
+    assert_eq!(sess.val_u64("wm_tx_coalesced"), coalesced_before_a2 + 1);
+    assert_eq!(
+        sess.val_u64("snapshot_bytes_copied") - before_copied,
+        a_full_bytes,
+        "pending target referencing A's snapshot must force a full copy for A"
+    );
+    assert_eq!(sess.val_u64("snapshot_full_copies"), before_full + 1);
+    assert_eq!(sess.val_u64("snapshots_created"), before_created + 1);
+    assert_eq!(sess.val_u64("snapshot_incremental_updates"), before_inc);
+
+    // Blank the output while the pending target remains deferred. Blanked scene
+    // admission bypasses queue saturation without retrying the pending target.
+    let response = sess.ctl("omarchy-dpms disable");
+    assert!(
+        response.starts_with("ok"),
+        "dpms disable failed: {response}"
+    );
+    let off = sess.wait_status(|s| s["dpms_status"] == "0", T, "dpms off");
+    assert_eq!(
+        off["wm_tx_pending"], "1",
+        "dpms disable must not retry the pending target"
+    );
+
+    // Window B's unrelated 4x4 partial update is now evaluated while the
+    // pending target still references A's snapshot: only its 64 bytes may copy.
+    let before_copied = sess.val_u64("snapshot_bytes_copied");
+    let before_inc = sess.val_u64("snapshot_incremental_updates");
+    let before_full = sess.val_u64("snapshot_full_copies");
+    let before_created = sess.val_u64("snapshots_created");
+    let accepted_before_b = sess.val_u64("wm_tx_accepted");
+    let deferred_before_b = sess.val_u64("wm_tx_deferred");
+    let b_rect = (14u32, 14u32, 4u32, 4u32);
+    b.commit_solid_region(E, W, H, b_rect, T)
+        .expect("B partial while pending target references A");
+    let after_b = sess.status();
+    assert_eq!(
+        after_b["wm_tx_pending"], "0",
+        "pending target drains when B's commit retries it under blanking"
+    );
+    assert_eq!(
+        sess.val_u64("snapshot_bytes_copied") - before_copied,
+        patch_bytes(b_rect),
+        "pending target referencing A must not force a full copy for unrelated B"
+    );
+    assert_eq!(sess.val_u64("snapshot_incremental_updates"), before_inc + 1);
+    assert_eq!(sess.val_u64("snapshot_full_copies"), before_full);
+    assert_eq!(sess.val_u64("snapshots_created"), before_created);
+    assert_eq!(sess.val_u64("wm_tx_deferred"), deferred_before_b);
+    assert!(sess.val_u64("wm_tx_accepted") > accepted_before_b);
+
+    let response = sess.ctl("omarchy-dpms enable");
+    assert!(response.starts_with("ok"), "dpms enable failed: {response}");
+    sess.wait_status(|s| s["dpms_status"] == "1", T, "dpms on");
+    release_from_marker(&marker);
+
+    // Final pixels: B (initial D, saturation patch C, unrelated patch E) with
+    // top layer A (F background, G patch) overlaid at the output origin.
+    apply_patch(&mut expected, sat_rect, C);
+    apply_patch(&mut expected, b_rect, E);
+    fill_surface(&mut expected, LAYER_SIZE, LAYER_SIZE, F);
+    apply_patch(&mut expected, (0, 0, 4, 4), G);
+    sess.wait_output_raw(epoch0 + 1, &expected, T, "drained pending target output");
+    quiet(&sess, "after pending target drained");
+    assert_eq!(sess.status()["wm_tx_pending"], "0");
+
+    // Once the pending target drained, A's own partial updates resume incremental.
+    let before_copied = sess.val_u64("snapshot_bytes_copied");
+    let before_inc = sess.val_u64("snapshot_incremental_updates");
+    let before_full = sess.val_u64("snapshot_full_copies");
+    let before_created = sess.val_u64("snapshots_created");
+    let a_rect = (4u32, 4u32, 4u32, 4u32);
+    let (seq_a3, rel_a3) = a
+        .begin_solid_region(H_COL, LAYER_SIZE, LAYER_SIZE, a_rect)
+        .expect("layer A partial after drain");
+    a.wait_callback_and_release(seq_a3, rel_a3, T)
+        .expect("layer A callback after drain");
+    apply_patch(&mut expected, a_rect, H_COL);
+    sess.wait_output_raw(
+        epoch0 + 1,
+        &expected,
+        T,
+        "A incremental after pending drain",
+    );
+    quiet(&sess, "A incremental quiet");
+    assert_eq!(
+        sess.val_u64("snapshot_bytes_copied") - before_copied,
+        patch_bytes(a_rect)
+    );
+    assert_eq!(sess.val_u64("snapshot_incremental_updates"), before_inc + 1);
+    assert_eq!(sess.val_u64("snapshot_full_copies"), before_full);
+    assert_eq!(sess.val_u64("snapshots_created"), before_created);
+
+    let epoch = sess.epoch();
+    sess.kill_worker(Signal::KILL);
+    sess.wait_epoch_running(epoch + 1, T);
+    sess.wait_output_raw(epoch + 1, &expected, T, "recovery after pending target");
+    quiet(&sess, "recovery quiet");
+    assert_eq!(sess.status()["wm_tx_pending"], "0");
     sess.quit();
 }
