@@ -55,6 +55,7 @@ pub(super) struct PendingCapture {
     worker_epoch: u64,
     output_fd: OwnedFd,
     started: Instant,
+    pub(super) snapshots: Vec<SnapshotId>,
 }
 
 pub(super) struct CaptureStartError {
@@ -555,6 +556,7 @@ impl SessionState {
             worker_epoch: self.core.epoch.0,
             output_fd,
             started: Instant::now(),
+            snapshots: layers.iter().map(|l| l.snapshot).collect(),
         };
         self.capture_pending.insert(capture_id, pending);
         self.capture_journal(CaptureOutcome::Requested, window_id, width, height);

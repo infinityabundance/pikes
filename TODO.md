@@ -4827,6 +4827,22 @@ claim without evidence. Keep classifications honest and the authority razor-thin
   budget PASS with deployment 72,600/72,600 (funded by simplifying the
   snapshot byte-length computation). Remaining global gates: captures,
   pending_target/scene/override, pending removes, retired workers and lock.
+  **D310 pending captures scoped per snapshot:** `PendingCapture` and
+  `PendingScreencopy` now record the exact snapshot ids from the layer slice
+  sent to the worker, and `snapshot_rewrite_allowed` blocks only snapshots
+  referenced by a pending capture/screencopy instead of all snapshots while
+  any capture is pending. Real two-window test
+  `pending_capture_of_one_window_keeps_unrelated_window_snapshot_incremental`
+  holds a capture of A pending, updates B by 4×4 (exactly 64 bytes,
+  incremental+1, full copies/created unchanged, capture still pending), then
+  worker SIGKILL recovery byte-exact and drain/reap; same-surface capture
+  fallback test passes unchanged. `snapshot_incremental` 14/0,
+  `capture_window` 14/0, `screencopy` 14/0; full `./lab/run test` 1,301/0/61
+  (`test-1798879084`); budget PASS (`budget-1798879084`): authority
+  52,382/52,400, renderer 2,399, adapter 13,432, deployment 72,726, stripped
+  authority 4,260,456 B, deployment 5,992,760 B, RSS 5,292, idle 0/0; audit
+  PASS (`shell-1798879236`). Remaining global gates: pending_target, retired
+  workers, lock and pending removes (no live run).
   **D257 single-layer Present reuse accounting:** the content-only
   `Present`/`PresentArena` path (in `worker.rs`, `gles_worker.rs` and the
   in-process control) now reports all retained unchanged layers as reused,

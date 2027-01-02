@@ -1209,3 +1209,95 @@ fn lock_and_pending_capture_block_mutation_and_recover_byte_exact() {
     assert_eq!(sess.val_u64("snapshot_incremental_updates"), before_inc + 1);
     sess.quit();
 }
+
+#[test]
+fn pending_capture_of_one_window_keeps_unrelated_window_snapshot_incremental() {
+    let exe = std::fs::canonicalize(std::env::current_exe().expect("test exe"))
+        .expect("canonical test exe");
+    let mut sess = SessionProc::launch_with_capture_controller_stall(5000, 3000, &exe);
+    sess.wait_epoch_running(1, T);
+    let mut a = WmFixtureClient::connect(&sess.socket_path, false).expect("capture client A");
+    a.set_title("d310-capture");
+    a.set_app_id("pikes.d310.capture");
+    a.commit_solid(A, W, H, T).expect("initial A");
+    sess.wait_output_raw(1, &solid_output(A, W, H), T, "capture initial A");
+    quiet(&sess, "capture initial quiet");
+    let scene = sess.control_cmd(&ControlCommand::Inspect {
+        target: InspectTarget::Scene,
+    });
+    let window_id = array_field(&scene, "layers")
+        .iter()
+        .filter_map(|layer| layer.field("window_id").and_then(|value| value.as_u64()))
+        .find(|window_id| *window_id != 0)
+        .expect("scene layer window id");
+    let mut b = WmFixtureClient::connect(&sess.socket_path, false).expect("capture client B");
+    b.commit_solid(D, 10, 10, T).expect("initial B");
+    let mut expected = solid_output(A, W, H);
+    apply_patch(&mut expected, (0, 0, 10, 10), D);
+    sess.wait_output_raw(1, &expected, T, "two-window initial");
+    quiet(&sess, "two-window quiet");
+
+    sess.kill_worker(Signal::STOP);
+    let dir = sess.runtime_dir.clone();
+    let request = capture_request_json(window_id, None, None);
+    let capture_thread =
+        std::thread::spawn(move || pikes::ctl::control_request_with_fd(&dir, &request));
+    sess.wait_status(
+        |s| s["capture_pending"].parse::<u64>().unwrap_or(0) >= 1,
+        T,
+        "capture A pending",
+    );
+    let before_copied = sess.val_u64("snapshot_bytes_copied");
+    let before_inc = sess.val_u64("snapshot_incremental_updates");
+    let before_full = sess.val_u64("snapshot_full_copies");
+    let before_created = sess.val_u64("snapshots_created");
+    let rect_b = (2u32, 2u32, 4u32, 4u32);
+    let (seq_b, rel_b) = b
+        .begin_solid_region(C, 10, 10, rect_b)
+        .expect("incremental B while A capture pending");
+    b.wait_released(rel_b + 1, T).expect("release B");
+    sess.wait_status(
+        |s| {
+            s["snapshot_incremental_updates"]
+                .parse::<u64>()
+                .unwrap_or(0)
+                > before_inc
+        },
+        T,
+        "B incremental while capture of A pending",
+    );
+    assert_eq!(
+        sess.val_u64("snapshot_bytes_copied") - before_copied,
+        u64::from(rect_b.2 * rect_b.3 * 4),
+        "capture of A must not force a full copy for unrelated window B"
+    );
+    assert_eq!(sess.val_u64("snapshot_incremental_updates"), before_inc + 1);
+    assert_eq!(sess.val_u64("snapshot_full_copies"), before_full);
+    assert_eq!(sess.val_u64("snapshots_created"), before_created);
+    assert!(
+        sess.status()["capture_pending"].parse::<u64>().unwrap_or(0) >= 1,
+        "capture of A remains pending after B incremental update"
+    );
+    apply_patch(&mut expected, rect_b, C);
+
+    let epoch0 = sess.epoch();
+    sess.kill_worker(Signal::KILL);
+    sess.wait_epoch_running(epoch0 + 1, T);
+    let capture_result = capture_thread.join().expect("capture thread");
+    assert!(
+        match &capture_result {
+            Ok((_, fd)) => fd.is_none(),
+            Err(_) => true,
+        },
+        "pending capture must not return an image after worker replacement"
+    );
+    sess.wait_output_raw(epoch0 + 1, &expected, T, "capture recovery output");
+    quiet(&sess, "capture recovery quiet");
+    sess.wait_status(
+        |s| s["capture_pending"] == "0" && s["retired_workers"] == "0",
+        T,
+        "capture drained and retired reaped",
+    );
+    b.wait_callback(seq_b, T).expect("callback B");
+    sess.quit();
+}

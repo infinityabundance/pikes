@@ -21886,3 +21886,28 @@ no host devices, no Python). Artifacts are fresh under `lab/artifacts/`.
   claim, no host-device or physical-GPU claim; scripts are deployment
   infrastructure, no authority/renderer/adapter/adapter-shim/Lua-shim change
   and no budget ceiling touched.
+
+## D310 — Per-snapshot pending capture pinning (concurrent damage ownership)
+
+- **Commands run (orchestrator, bounded lab).** `./lab/run fmt`
+  (`fmt-1798879073`, exit 0); focused (`shell-1798879078`, exit 0):
+  `--test snapshot_incremental` 14/0, `--test capture_window` 14/0,
+  `--test screencopy` 14/0; full `./lab/run test` (`test-1798879084`, exit 0,
+  1,301 passed / 0 failed / 61 ignored); budget (`budget-1798879084`,
+  `budget_verdict=PASS`); consumer audit (`shell-1798879236`,
+  `verdict=PASS`, rows=107 citations=188 content_matches=107
+  citation_matches=188 evidence_symbols=54 uncovered 0/0). No live
+  desktop/comparison run in this increment.
+- **Budget evidence (`budget-1798879084`).** Authority SLOC 52,382/52,400;
+  renderer 2,399/2,400; adapter Rust 13,432/13,450; Lua shim 2,244/2,250;
+  deployment 72,726/72,800; authority stripped 4,260,456/4,700,000 B;
+  deployment stripped 5,992,760/6,650,000 B; ready RSS 5,292/6,656 KiB;
+  idle 0 ns / 0 ctx.
+- **Behaviour-preservation.** Pending captures/screencopies store the exact
+  snapshot ids from the already-bounded `layers` slice passed to
+  `send_capture_request`; same-surface updates and any capture referencing the
+  snapshot still take the full-snapshot fallback (existing test unchanged;
+  `capture_window`/`screencopy` suites 14/0 each). No other gate, wire format
+  or renderer/adapter code changed.
+- **Non-claims.** `pending_target`, retired workers, lock phase and pending
+  map policy remain conservative; no live run or ceiling/budget edits.

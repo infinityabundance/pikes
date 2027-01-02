@@ -65,7 +65,7 @@ use super::presentation::monotonic_timestamp;
 use super::{
     capture, resource_alive_for_client, ConnectionId, SessionLockPhase, SessionState, WorkerPhase,
 };
-use crate::core::{capture_geometry_fits, capture_payload_bytes, Layer};
+use crate::core::{capture_geometry_fits, capture_payload_bytes, Layer, SnapshotId};
 
 pub(super) const SCREENCOPY_MANAGER_VERSION: u32 = 3;
 const MAX_SCREENCOPY_FRAMES: usize = 32;
@@ -95,6 +95,7 @@ pub(super) struct PendingScreencopy {
     worker_epoch: u64,
     pub(super) started: Instant,
     canceled: bool,
+    pub(super) snapshots: Vec<SnapshotId>,
 }
 
 #[derive(Default)]
@@ -464,6 +465,7 @@ impl SessionState {
                 worker_epoch: self.core.epoch.0,
                 started: Instant::now(),
                 canceled: false,
+                snapshots: layers.iter().map(|l| l.snapshot).collect(),
             },
         );
     }

@@ -23809,3 +23809,37 @@ Omarchy edit, no diagnose schema change (`field_count=76`), no minification.
   launch + comparison covers accepted config reload); no X11/Wayland pixel
   or visual parity claim; no performance certification; raw evidence remains
   in the deployment volumes, not committed.
+
+## D310 — Per-snapshot pending capture pinning (concurrent damage ownership)
+
+- **Decision.** `snapshot_rewrite_allowed` previously blocked in-place
+  snapshot rewrite whenever *any* `capture_pending` or `screencopy.pending`
+  entry existed, forcing full-window snapshot copies for unrelated surfaces
+  while a capture was pending. `PendingCapture` and `PendingScreencopy` now
+  record the exact snapshot ids in the layer slice sent to the worker
+  (`layers.iter().map(|l| l.snapshot)`) and the rewrite gate rejects `id`
+  only when a pending capture/screencopy references that `id`. Window capture
+  therefore pins only its own hierarchy snapshots; output screencopy pins the
+  visible layer snapshots it sent; unrelated snapshots remain incrementally
+  rewritable. Lock, pending target/map policy, retired worker, queued-message
+  and reader gates are unchanged and stay conservative.
+- **Acceptance.** New real-client test `tests/snapshot_incremental.rs::
+  pending_capture_of_one_window_keeps_unrelated_window_snapshot_incremental`
+  pauses the worker, holds a real capture of window A pending, commits a
+  4×4 partial update on window B and asserts exactly 64 snapshot bytes copied,
+  `snapshot_incremental_updates` +1, unchanged `snapshot_full_copies`/
+  `snapshots_created`, capture still pending, then worker SIGKILL recovery
+  byte-exact and capture drained with retired workers reaped. Existing
+  pending-capture fallback test (capture of A + update of A still forces a
+  full copy) passes unchanged. Fresh gates: fmt PASS
+  (`fmt-1798879073`); focused (`shell-1798879078`): `snapshot_incremental`
+  14/0, `capture_window` 14/0, `screencopy` 14/0; full `./lab/run test`
+  1,301 passed / 0 failed / 61 ignored (`test-1798879084`); budget PASS
+  (`budget-1798879084`): authority 52,382/52,400, renderer 2,399/2,400,
+  adapter 13,432/13,450, deployment 72,726/72,800, stripped authority
+  4,260,456/4,700,000 B, deployment stripped 5,992,760/6,650,000 B, RSS
+  5,292/6,656 KiB, idle 0/0; consumer audit PASS (`shell-1798879236`).
+- **Non-claims.** Pending `pending_target`, retired-worker quarantine, lock
+  phase and pending map policy remain global/conservative gates; no live
+  differential/desktop run in this increment; `requirements-v3.tsv`,
+  `lab/budgets.env` and ceilings untouched.
