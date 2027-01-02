@@ -22035,3 +22035,55 @@ no host devices, no Python). Artifacts are fresh under `lab/artifacts/`.
   made); `omarchy_court`/`working-day-court` and clippy were not rerun here
   (clippy has 63 pre-existing unrelated lints; zero diagnostics in changed
   files).
+
+## D314 — Recover 12 skipped stock binds (monitor focus/move, z-order, shared-chord order)
+
+- **Pinned provenance.** Hyprland 0.57.2 `keybinds/Manager.cpp::processEvent`,
+  `Registry.cpp::add`, `MatchResolver.cpp::resolveChordMatches`,
+  `ConfigActions.cpp::alterZOrder`/`cycleNext`; stock Omarchy
+  `default/hypr/bindings/tiling.lua:42-45,50-53,59-62,64-65` and
+  `default/hypr/monitor-workspaces.lua:477-536`.
+- **Implemented.** Authority `WmCommand::{FocusMonitorRelative,
+  MoveWorkspaceToMonitor, MoveWindowToMonitor}` single-output identity commands
+  (consume chord, retain direction), `alter_zorder_top|bottom` reuse existing
+  `AlterZorder`, bounded `BindingAction::NativeSequence` (`+`-joined 2..=4
+  native tokens) executed in declaration order; adapter `NativeAction` new
+  tokens + `WireAction::NativeSequence` + duplicate-native declaration-order
+  combination (overflow >4 fail closed) with non-native shadowing unchanged;
+  Lua shim exact stock expression/table classification for the 12 recovered
+  binds. Pinned counts: bind calls 252, records 242, native 96, aliases 95,
+  globals 51, skipped 8 (`keys_unsupported:8`), duplicate_shadows 0.
+- **Tests.** `core::bindings` monitor/zorder/sequence parsing, validation,
+  bounds, options and matching; `core::wm::tests::monitor_identity_commands_leave_single_output_state_unchanged`;
+  `protocol` translation order/overflow/encoding tests; `tests/compat_lua_adapter.rs`
+  real-Lua shim forms; `tests/input_source.rs::configured_monitor_zorder_and_shared_chord_bindings_consume_keys_and_preserve_order`
+  (synthetic input: ten identity monitor/focus commands consume without
+  state/key leak; unbound-key positive control; tiled z-order no-op; floating
+  z-order top/bottom; three-window declaration-order for
+  `focus_next+alter_zorder_top` and `alter_zorder_bottom+focus_prev`). Updated
+  pinned count expectations across `lua_adapter_court`, `omarchy_court`,
+  `working_day_court`, `perf_baseline`, `usability_court`,
+  `resolution_accounting` (242/96/95/51/skipped 8).
+- **Verification (bounded lab).** `./lab/run fmt` PASS (`fmt-1798884420`);
+  focused tests PASS (core bindings 13/0, wm identity 1/0, protocol/shim,
+  input_source integration); `sh lab/lua_audit.sh` PASS with `bind_calls=252`,
+  shim classes native=98/exec=96/global=51/callback=7 and recovered 12 native
+  payloads; full `./lab/run test` (`test-1798884425`) 1,316 passed / 0 failed /
+  61 ignored (88 targets); `./lab/run lua-adapter-court`
+  (`lua-adapter-court-1798884612`) 7 passed / 0 failed / 3 filtered with
+  `bindings_initial_records=242 native=96 aliases=95 globals=51 skipped=8`,
+  `unsupported_skipped_explicit=keys_unsupported:8`; `./lab/run budget`
+  (`budget-1798884506`) `budget_verdict=PASS`: authority 52,814/53,300,
+  renderer 2,399/2,400, adapter Rust 13,754/13,800, Lua shim 2,343/2,345,
+  deployment 73,480/74,050, client presentation 3,174/3,300, authority
+  stripped 4,277,184/4,700,000 B, Lua adapter 1,081,160/1,220,000 B, Hypr
+  adapter 674,080/695,800 B, deployment stripped 6,032,424/6,650,000 B, ready
+  RSS 5,444/6,656 KiB, idle 0/0; consumer audit (`shell-1798884608`) PASS:
+  rows=107 citations=188 content_matches=107 citation_matches=188
+  evidence_symbols=55 uncovered 0/0. Inventory remains 86 Implemented / 15
+  Partial / 6 Missing / 0 Verified parity (Q19 note updated).
+- **Non-claims.** Multi-output commands remain single-output identity; tiled
+  z-order remains a no-op; 8 virtual switch binds remain unsupported; binds
+  count 242 vs reference 252; no live deployment/comparison/oracle refresh;
+  heavy court binaries beyond lua-adapter-court updated/compiled but not run;
+  clippy still has pre-existing unrelated diagnostics.

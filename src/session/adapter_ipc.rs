@@ -963,6 +963,7 @@ impl AdapterBridge {
                 matches!(
                     r.action,
                     BindingAction::Native(_)
+                        | BindingAction::NativeSequence(_)
                         | BindingAction::WindowDrag
                         | BindingAction::WindowResize
                 )
@@ -2015,6 +2016,11 @@ impl SessionState {
     fn dispatch_adapter_action(&mut self, keycode: u32, action: BindingAction, allow_locked: bool) {
         match action {
             BindingAction::Native(command) => self.wm_handle_command(command),
+            BindingAction::NativeSequence(commands) => {
+                for command in commands {
+                    self.wm_handle_command(command);
+                }
+            }
             BindingAction::WindowDrag | BindingAction::WindowResize => {}
             BindingAction::DispatchAlias(alias) => {
                 if self.adapter.dispatch_alias(&alias) && allow_locked {
@@ -2099,7 +2105,10 @@ impl SessionState {
         if options & BINDING_OPTION_LOCKED == 0
             || matches!(
                 action,
-                BindingAction::Native(_) | BindingAction::WindowDrag | BindingAction::WindowResize
+                BindingAction::Native(_)
+                    | BindingAction::NativeSequence(_)
+                    | BindingAction::WindowDrag
+                    | BindingAction::WindowResize
             )
         {
             return false;
@@ -2138,6 +2147,7 @@ impl SessionState {
                 || matches!(
                     action,
                     BindingAction::Native(_)
+                        | BindingAction::NativeSequence(_)
                         | BindingAction::WindowDrag
                         | BindingAction::WindowResize
                 )

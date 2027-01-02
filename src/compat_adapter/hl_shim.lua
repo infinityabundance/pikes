@@ -350,6 +350,7 @@ local function valid_global_target(target)
 end
 
 local function classify_dispatch(dispatcher)
+  local directions = { l = "left", r = "right", u = "up", d = "down" }
   if type(dispatcher) == "string" then
     return "exec", dispatcher
   end
@@ -363,6 +364,10 @@ local function classify_dispatch(dispatcher)
       local expressions = o.bind_expressions
       if type(expressions) == "table" and type(expressions[dispatcher]) == "string" then
         local expr = expressions[dispatcher]
+        local dir = expr:match('^o%.workspaces%.move_to_monitor%(%s*"([lrud])"%s*%)$')
+        if dir then return "native", "move_to_monitor:" .. directions[dir] end
+        dir = expr:match('^o%.workspaces%.move_window_to_monitor%(%s*"([lrud])"%s*%)$')
+        if dir then return "native", "move_window_to_monitor:" .. directions[dir] end
         local slot = expr:match("^o%.workspaces%.focus%(%s*(%d+)%s*%)$")
         if slot then
           local n = tonumber(slot)
@@ -413,7 +418,6 @@ local function classify_dispatch(dispatcher)
     end
     return "unsupported", "exec_cmd_non_string"
   end
-  local directions = { l = "left", r = "right", u = "up", d = "down" }
   if kind == "workspace.toggle_special" then
     local name = special_name(arg)
     if name then return "native", "toggle_special:" .. name end
@@ -440,6 +444,12 @@ local function classify_dispatch(dispatcher)
     elseif arg.window ~= nil then
       return "unsupported", "focus_window"
     elseif arg.monitor ~= nil then
+      local fields = 0
+      for _ in pairs(arg) do fields = fields + 1 end
+      local monitor = tostring(arg.monitor)
+      if args[2] == nil and fields == 1 and (monitor == "+1" or monitor == "-1") then
+        return "native", monitor == "+1" and "focus_monitor_next" or "focus_monitor_prev"
+      end
       return "unsupported", "focus_monitor"
     end
     return "unsupported", "focus_args"
@@ -496,6 +506,18 @@ local function classify_dispatch(dispatcher)
       return "native", "window_drag"
     end
     return "unsupported", "window_drag"
+  end
+  if kind == "window.bring_to_top" then
+    if next(args) == nil then return "native", "alter_zorder_top" end
+    return "unsupported", "bring_to_top"
+  end
+  if kind == "window.alter_zorder" then
+    local fields = 0
+    for _ in pairs(type(arg) == "table" and arg or {}) do fields = fields + 1 end
+    if args[2] == nil and type(arg) == "table" and fields == 1 and (arg.mode == "top" or arg.mode == "bottom") then
+      return "native", arg.mode == "top" and "alter_zorder_top" or "alter_zorder_bottom"
+    end
+    return "unsupported", "alter_zorder"
   end
   if kind == "window.cycle_next" then
     if type(arg) == "table" and arg.next == false then

@@ -975,6 +975,15 @@ pub enum WmCommand {
         window: Option<SurfaceKey>,
         top: bool,
     },
+    /// Focus the next/previous output by relative step (±1 only).
+    FocusMonitorRelative(i32),
+    /// Move the active workspace to the adjacent output in one direction.
+    MoveWorkspaceToMonitor(Direction),
+    /// Move the focused/explicit window to the adjacent output in one direction.
+    MoveWindowToMonitor {
+        window: Option<SurfaceKey>,
+        direction: Direction,
+    },
 }
 
 /// Outcome of applying one shared native command to pure WM state.
@@ -4588,6 +4597,11 @@ impl Wm {
             }
             WmCommand::CenterFloat(window) => outcome(self.center_float_in(window)),
             WmCommand::AlterZorder { window, top } => outcome(self.alter_zorder_in(window, top)),
+            // Single-output authority identity operations: retain step/direction
+            // for future multi-output support and never drop the bound chord.
+            WmCommand::FocusMonitorRelative(_step) => CommandOutcome::Unchanged,
+            WmCommand::MoveWorkspaceToMonitor(_direction) => CommandOutcome::Unchanged,
+            WmCommand::MoveWindowToMonitor { .. } => CommandOutcome::Unchanged,
             WmCommand::TagWindow { window, add, tag } => {
                 outcome(self.tag_window_in(window, add, &tag))
             }
@@ -8799,5 +8813,38 @@ mod tests {
         assert_eq!(hidden.current, 0);
         assert_eq!(hidden.active_special(), Some("scratchpad"));
         assert_eq!(hidden.workspace_of(key(3)), Some(3));
+    }
+
+    #[test]
+    fn monitor_identity_commands_leave_single_output_state_unchanged() {
+        let output = TileRect::new(0, 0, 320, 240);
+        let mut wm = Wm::new();
+        assert!(wm.map_window_in(key(1), output, output));
+        assert!(wm.map_window_in(key(2), output, output));
+        let before_order = wm.workspace_windows(0).to_vec();
+        let before_focus = wm.focused();
+        let before_layout_version = wm.layout_version;
+        for command in [
+            WmCommand::FocusMonitorRelative(1),
+            WmCommand::FocusMonitorRelative(-1),
+            WmCommand::MoveWorkspaceToMonitor(Direction::Left),
+            WmCommand::MoveWindowToMonitor {
+                window: None,
+                direction: Direction::Down,
+            },
+            WmCommand::MoveWindowToMonitor {
+                window: Some(key(1)),
+                direction: Direction::Up,
+            },
+        ] {
+            assert_eq!(
+                wm.apply_command_in(command, output, output),
+                CommandOutcome::Unchanged
+            );
+            assert_eq!(wm.workspace_windows(0), before_order.as_slice());
+            assert_eq!(wm.focused(), before_focus);
+            assert_eq!(wm.layout_version, before_layout_version);
+            assert_eq!(wm.current, 0);
+        }
     }
 }

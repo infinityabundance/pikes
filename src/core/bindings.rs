@@ -45,6 +45,8 @@ pub const KEYCODE_MOUSE_UP: u32 = 0x3fe;
 
 /// Bounded number of installed configured binding records.
 pub const MAX_BINDINGS: usize = 1024;
+/// Bounded declaration-order native command sequence for shared stock chords.
+pub const MAX_NATIVE_SEQUENCE: usize = 4;
 /// Bounded opaque adapter dispatch alias length (ASCII token).
 pub const MAX_ALIAS_BYTES: usize = 64;
 /// Bounded global-shortcut target (`app_id:name`) length and part limits.
@@ -68,6 +70,9 @@ pub const BINDING_OPTIONS_MASK: u8 = BINDING_OPTION_LOCKED
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum BindingAction {
     Native(WmCommand),
+    /// Bounded declaration-order native sequence for chords shared by two
+    /// pinned stock bindings (order preserved exactly as declared).
+    NativeSequence(Vec<WmCommand>),
     /// Native interactive pointer drag of a floating window (Hyprland
     /// `hl.dsp.window.drag()` with `{ mouse = true }`).
     WindowDrag,
@@ -262,15 +267,44 @@ pub fn validate_global_target(target: &str) -> Result<(), BindError> {
 /// `fullscreen`, `maximized`, `toggle_split`, `previous_workspace`, `workspace_rel:-9..-1|1..9`,
 /// `workspace:<0-based N>`, `move_workspace:<0-based N>` (no-follow),
 /// `move_workspace_follow:<0-based N>` (follow), `toggle_special:<name>`,
-/// `move_special:<name>` (no-follow), `move_special_follow:<name>` (follow)
-/// and `resize:<x>:<y>` (bounded relative pixels, not both zero).
+/// `move_special:<name>` (no-follow), `move_special_follow:<name>` (follow),
+/// `resize:<x>:<y>` (bounded relative pixels, not both zero),
+/// `focus_monitor_next`, `focus_monitor_prev`, `alter_zorder_top`,
+/// `alter_zorder_bottom`, `move_to_monitor:left|right|up|down`,
+/// `move_window_to_monitor:left|right|up|down` and 2..=4 single native
+/// command tokens joined by `+` for a bounded declaration-order sequence.
 pub fn parse_action_token(token: &str) -> Result<BindingAction, BindError> {
+    if token.contains('+') {
+        return parse_native_sequence(token);
+    }
     if token == "window_drag" {
         return Ok(BindingAction::WindowDrag);
     }
     if token == "window_resize" {
         return Ok(BindingAction::WindowResize);
     }
+    let command = parse_command_token(token)?;
+    validate_native_command(&command)?;
+    Ok(BindingAction::Native(command))
+}
+
+fn parse_native_sequence(token: &str) -> Result<BindingAction, BindError> {
+    let mut commands = Vec::new();
+    for part in token.split('+') {
+        if part.is_empty() || commands.len() >= MAX_NATIVE_SEQUENCE {
+            return Err(BindError::InvalidAction);
+        }
+        let command = parse_command_token(part)?;
+        validate_native_command(&command)?;
+        commands.push(command);
+    }
+    if commands.len() < 2 {
+        return Err(BindError::InvalidAction);
+    }
+    Ok(BindingAction::NativeSequence(commands))
+}
+
+fn parse_command_token(token: &str) -> Result<WmCommand, BindError> {
     let command = match token {
         "focus_prev" => WmCommand::FocusPrev,
         "focus_next" => WmCommand::FocusNext,
@@ -302,6 +336,16 @@ pub fn parse_action_token(token: &str) -> Result<BindingAction, BindError> {
         "maximized" => WmCommand::ToggleMaximized(None),
         "toggle_split" => WmCommand::ToggleSplit,
         "previous_workspace" => WmCommand::SwitchWorkspacePrevious,
+        "focus_monitor_next" => WmCommand::FocusMonitorRelative(1),
+        "focus_monitor_prev" => WmCommand::FocusMonitorRelative(-1),
+        "alter_zorder_top" => WmCommand::AlterZorder {
+            window: None,
+            top: true,
+        },
+        "alter_zorder_bottom" => WmCommand::AlterZorder {
+            window: None,
+            top: false,
+        },
         "group_toggle" => WmCommand::GroupToggle,
         "group_next" => WmCommand::GroupNext,
         "group_prev" => WmCommand::GroupPrev,
@@ -348,13 +392,21 @@ pub fn parse_action_token(token: &str) -> Result<BindingAction, BindError> {
             } else if let Some(raw) = other.strip_prefix("move_into_group:") {
                 let direction = Direction::from_label(raw).ok_or(BindError::InvalidAction)?;
                 WmCommand::MoveIntoGroup(direction)
+            } else if let Some(raw) = other.strip_prefix("move_to_monitor:") {
+                let direction = Direction::from_label(raw).ok_or(BindError::InvalidAction)?;
+                WmCommand::MoveWorkspaceToMonitor(direction)
+            } else if let Some(raw) = other.strip_prefix("move_window_to_monitor:") {
+                let direction = Direction::from_label(raw).ok_or(BindError::InvalidAction)?;
+                WmCommand::MoveWindowToMonitor {
+                    window: None,
+                    direction,
+                }
             } else {
                 return Err(BindError::InvalidAction);
             }
         }
     };
-    validate_native_command(&command)?;
-    Ok(BindingAction::Native(command))
+    Ok(command)
 }
 
 fn parse_resize_delta(raw: &str) -> Result<i32, BindError> {
@@ -443,6 +495,9 @@ fn validate_native_command(command: &WmCommand) -> Result<(), BindError> {
         WmCommand::GroupActive(index) if *index >= MAX_GROUP_MEMBERS => {
             return Err(BindError::InvalidAction);
         }
+        WmCommand::FocusMonitorRelative(step) if !matches!(step, -1 | 1) => {
+            return Err(BindError::InvalidAction);
+        }
         _ => {}
     }
     Ok(())
@@ -516,6 +571,7 @@ impl BindingTable {
                 matches!(
                     r.action,
                     BindingAction::Native(_)
+                        | BindingAction::NativeSequence(_)
                         | BindingAction::WindowDrag
                         | BindingAction::WindowResize
                 )
@@ -556,7 +612,7 @@ impl BindingTable {
                     is_pointer_button_keycode(record.keycode)
                         && record.options == BINDING_OPTION_MOUSE
                 }
-                BindingAction::Native(_) => {
+                BindingAction::Native(_) | BindingAction::NativeSequence(_) => {
                     record.options == 0 && !is_pointer_button_keycode(record.keycode)
                 }
                 BindingAction::DispatchAlias(_) | BindingAction::GlobalShortcut(_) => {
@@ -570,6 +626,14 @@ impl BindingTable {
             keys.push(packed_key(record.keycode, record.modifiers));
             match &record.action {
                 BindingAction::Native(command) => validate_native_command(command)?,
+                BindingAction::NativeSequence(commands) => {
+                    if commands.len() < 2 || commands.len() > MAX_NATIVE_SEQUENCE {
+                        return Err(BindError::InvalidAction);
+                    }
+                    for command in commands {
+                        validate_native_command(command)?;
+                    }
+                }
                 BindingAction::WindowDrag | BindingAction::WindowResize => {}
                 BindingAction::DispatchAlias(alias) => validate_alias(alias)?,
                 BindingAction::GlobalShortcut(target) => validate_global_target(target)?,
@@ -1431,5 +1495,223 @@ mod tests {
             action: BindingAction::Native(command),
             options,
         }
+    }
+
+    #[test]
+    fn monitor_zorder_tokens_and_native_sequences_parse_and_validate() {
+        for (token, command) in [
+            ("focus_monitor_next", WmCommand::FocusMonitorRelative(1)),
+            ("focus_monitor_prev", WmCommand::FocusMonitorRelative(-1)),
+            (
+                "move_to_monitor:left",
+                WmCommand::MoveWorkspaceToMonitor(Direction::Left),
+            ),
+            (
+                "move_to_monitor:right",
+                WmCommand::MoveWorkspaceToMonitor(Direction::Right),
+            ),
+            (
+                "move_to_monitor:up",
+                WmCommand::MoveWorkspaceToMonitor(Direction::Up),
+            ),
+            (
+                "move_to_monitor:down",
+                WmCommand::MoveWorkspaceToMonitor(Direction::Down),
+            ),
+            (
+                "move_window_to_monitor:left",
+                WmCommand::MoveWindowToMonitor {
+                    window: None,
+                    direction: Direction::Left,
+                },
+            ),
+            (
+                "move_window_to_monitor:down",
+                WmCommand::MoveWindowToMonitor {
+                    window: None,
+                    direction: Direction::Down,
+                },
+            ),
+            (
+                "alter_zorder_top",
+                WmCommand::AlterZorder {
+                    window: None,
+                    top: true,
+                },
+            ),
+            (
+                "alter_zorder_bottom",
+                WmCommand::AlterZorder {
+                    window: None,
+                    top: false,
+                },
+            ),
+        ] {
+            assert_eq!(
+                parse_action_token(token),
+                Ok(BindingAction::Native(command)),
+                "{token}"
+            );
+        }
+        for bad in [
+            "move_to_monitor:",
+            "move_to_monitor:l",
+            "move_to_monitor:left ",
+            "move_to_monitor:LEFT",
+            "move_to_monitor:diagonal",
+            "move_window_to_monitor:",
+            "move_window_to_monitor:x",
+            "focus_monitor:1",
+            "alter_zorder_top:true",
+        ] {
+            assert_eq!(
+                parse_action_token(bad),
+                Err(BindError::InvalidAction),
+                "{bad}"
+            );
+        }
+        assert_eq!(
+            parse_action_token("focus_next+alter_zorder_top"),
+            Ok(BindingAction::NativeSequence(vec![
+                WmCommand::FocusNext,
+                WmCommand::AlterZorder {
+                    window: None,
+                    top: true,
+                }
+            ]))
+        );
+        assert_eq!(
+            parse_action_token("alter_zorder_bottom+focus_prev"),
+            Ok(BindingAction::NativeSequence(vec![
+                WmCommand::AlterZorder {
+                    window: None,
+                    top: false,
+                },
+                WmCommand::FocusPrev
+            ]))
+        );
+        assert_eq!(
+            parse_action_token("focus_next+alter_zorder_top+focus_prev+alter_zorder_bottom"),
+            Ok(BindingAction::NativeSequence(vec![
+                WmCommand::FocusNext,
+                WmCommand::AlterZorder {
+                    window: None,
+                    top: true,
+                },
+                WmCommand::FocusPrev,
+                WmCommand::AlterZorder {
+                    window: None,
+                    top: false,
+                }
+            ]))
+        );
+        for bad in [
+            "focus_next+",
+            "+focus_next",
+            "focus_next++focus_prev",
+            "focus_next+focus_next+focus_next+focus_next+focus_next",
+            "window_drag+focus_next",
+            "focus_next+window_resize",
+            "focus_next+unknown",
+            "focus_next+move_to_monitor:diagonal",
+        ] {
+            assert_eq!(
+                parse_action_token(bad),
+                Err(BindError::InvalidAction),
+                "{bad}"
+            );
+        }
+        assert_eq!(
+            parse_action_token("focus_next+workspace:999999999999999999999999"),
+            Err(BindError::InvalidWorkspace)
+        );
+
+        let mut table = BindingTable::new();
+        let summary = table
+            .install(vec![
+                BindingRecord {
+                    keycode: 15,
+                    modifiers: MOD_ALT,
+                    action: parse_action_token("focus_next+alter_zorder_top").unwrap(),
+                    options: 0,
+                },
+                native(105, MOD_SUPER, WmCommand::FocusMonitorRelative(1)),
+            ])
+            .expect("native sequence install");
+        assert_eq!(summary.records, 2);
+        assert_eq!(summary.native, 2);
+        assert_eq!(
+            table.match_action(15, MOD_ALT),
+            Some(BindingAction::NativeSequence(vec![
+                WmCommand::FocusNext,
+                WmCommand::AlterZorder {
+                    window: None,
+                    top: true,
+                }
+            ]))
+        );
+        // Sequence bounds, inner-command validation and options are closed.
+        for bad in [
+            vec![WmCommand::FocusNext],
+            vec![WmCommand::FocusNext; MAX_NATIVE_SEQUENCE + 1],
+            vec![WmCommand::FocusNext, WmCommand::FocusMonitorRelative(2)],
+        ] {
+            assert_eq!(
+                table.install(vec![BindingRecord {
+                    keycode: 15,
+                    modifiers: MOD_ALT,
+                    action: BindingAction::NativeSequence(bad),
+                    options: 0,
+                }]),
+                Err(BindError::InvalidAction)
+            );
+        }
+        assert_eq!(
+            table.install(vec![BindingRecord {
+                keycode: 15,
+                modifiers: MOD_ALT,
+                action: BindingAction::NativeSequence(vec![
+                    WmCommand::FocusNext,
+                    WmCommand::SwitchWorkspace(WORKSPACE_COUNT),
+                ]),
+                options: 0,
+            }]),
+            Err(BindError::InvalidWorkspace)
+        );
+        assert_eq!(
+            table.install(vec![BindingRecord {
+                keycode: 15,
+                modifiers: MOD_ALT,
+                action: BindingAction::Native(WmCommand::FocusMonitorRelative(0)),
+                options: 0,
+            }]),
+            Err(BindError::InvalidAction)
+        );
+        for options in [BINDING_OPTION_LOCKED, BINDING_OPTION_REPEATING] {
+            assert_eq!(
+                table.install(vec![BindingRecord {
+                    keycode: 15,
+                    modifiers: MOD_ALT,
+                    action: BindingAction::NativeSequence(vec![
+                        WmCommand::FocusNext,
+                        WmCommand::FocusPrev,
+                    ]),
+                    options,
+                }]),
+                Err(BindError::InvalidOptions)
+            );
+        }
+        assert_eq!(
+            table.install(vec![BindingRecord {
+                keycode: KEYCODE_MOUSE_LEFT,
+                modifiers: MOD_SUPER,
+                action: BindingAction::NativeSequence(vec![
+                    WmCommand::FocusNext,
+                    WmCommand::FocusPrev,
+                ]),
+                options: 0,
+            }]),
+            Err(BindError::InvalidOptions)
+        );
     }
 }

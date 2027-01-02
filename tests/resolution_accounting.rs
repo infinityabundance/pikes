@@ -625,11 +625,11 @@ fn wait_lua_configured(sess: &SessionProc, adapter: &mut LuaAdapterProc) {
             && status
                 .get("bindings_records")
                 .and_then(|v| v.parse::<usize>().ok())
-                == Some(232)
+                == Some(242)
             && status
                 .get("bindings_native")
                 .and_then(|v| v.parse::<usize>().ok())
-                == Some(86)
+                == Some(96)
             && status
                 .get("bindings_rejected")
                 .and_then(|v| v.parse::<usize>().ok())

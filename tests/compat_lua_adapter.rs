@@ -568,6 +568,143 @@ fn native_special_workspace_payloads_translate_the_four_pinned_records() {
 }
 
 #[test]
+fn native_monitor_zorder_and_duplicate_stock_chords_translate_in_declaration_order() {
+    for (payload, wire) in [
+        ("focus_monitor_next", "focus_monitor_next"),
+        ("focus_monitor_prev", "focus_monitor_prev"),
+        ("move_to_monitor:left", "move_to_monitor:left"),
+        ("move_to_monitor:right", "move_to_monitor:right"),
+        ("move_to_monitor:up", "move_to_monitor:up"),
+        ("move_to_monitor:down", "move_to_monitor:down"),
+        ("move_window_to_monitor:left", "move_window_to_monitor:left"),
+        (
+            "move_window_to_monitor:right",
+            "move_window_to_monitor:right",
+        ),
+        ("move_window_to_monitor:up", "move_window_to_monitor:up"),
+        ("move_window_to_monitor:down", "move_window_to_monitor:down"),
+        ("alter_zorder_top", "alter_zorder_top"),
+        ("alter_zorder_bottom", "alter_zorder_bottom"),
+    ] {
+        let action = NativeAction::from_shim_payload(payload)
+            .unwrap_or_else(|| panic!("monitor/zorder payload {payload:?} rejected"));
+        assert_eq!(action.wire_token(), wire);
+    }
+    for rejected in [
+        "move_to_monitor:",
+        "move_to_monitor:l",
+        "move_to_monitor:left ",
+        "move_to_monitor:diagonal",
+        "move_window_to_monitor:",
+        "move_window_to_monitor:side",
+        "move_window_to_monitor:left ",
+        "focus_monitor:1",
+        "alter_zorder_top:true",
+    ] {
+        assert_eq!(
+            NativeAction::from_shim_payload(rejected),
+            None,
+            "payload {rejected:?}"
+        );
+    }
+
+    // Pinned stock declaration order for the two shared chords plus the
+    // recovered monitor/focus/zorder records.
+    let text = shim_text(&[
+        "bind\tALT + SHIFT + TAB\tReveal active window on top\tnative\talter_zorder_bottom\tdescription",
+        "bind\tALT + SHIFT + TAB\tFocus on previous window\tnative\tfocus_prev\tdescription",
+        "bind\tALT + TAB\tFocus on next window\tnative\tfocus_next\tdescription",
+        "bind\tALT + TAB\tReveal active window on top\tnative\talter_zorder_top\tdescription",
+        "bind\tCTRL + ALT + TAB\tFocus on next monitor\tnative\tfocus_monitor_next\tdescription",
+        "bind\tCTRL + ALT + SHIFT + TAB\tFocus on previous monitor\tnative\tfocus_monitor_prev\tdescription",
+        "bind\tSUPER + SHIFT + ALT + LEFT\tMove workspace to left monitor\tnative\tmove_to_monitor:left\tdescription",
+        "bind\tSUPER + SHIFT + CTRL + LEFT\tMove window to left monitor\tnative\tmove_window_to_monitor:left\tdescription",
+    ]);
+    let report = parse_shim_output(&text).expect("parse monitor shim");
+    let translation = translate(&report, "t1").expect("translate monitor binds");
+    assert_eq!(translation.raw_binds, 8);
+    assert_eq!(translation.bindings.len(), 6);
+    assert_eq!(translation.native_count, 6);
+    assert_eq!(translation.alias_count, 0);
+    assert_eq!(translation.global_count, 0);
+    assert_eq!(translation.skipped_total, 0);
+    assert_eq!(translation.duplicate_shadows, 0);
+    assert_eq!(
+        translation.bindings[0].action,
+        WireAction::NativeSequence(vec![
+            NativeAction::AlterZorderBottom,
+            NativeAction::FocusPrev,
+        ])
+    );
+    assert_eq!(
+        translation.bindings[1].action,
+        WireAction::NativeSequence(vec![NativeAction::FocusNext, NativeAction::AlterZorderTop])
+    );
+    assert_eq!(
+        translation.bindings[2].action,
+        WireAction::Native(NativeAction::FocusMonitorNext)
+    );
+    assert_eq!(
+        translation.bindings[3].action,
+        WireAction::Native(NativeAction::FocusMonitorPrev)
+    );
+    assert_eq!(
+        translation.bindings[4].action,
+        WireAction::Native(NativeAction::MoveToMonitor("left"))
+    );
+    assert_eq!(
+        translation.bindings[5].action,
+        WireAction::Native(NativeAction::MoveWindowToMonitor("left"))
+    );
+    let (alt_shift, tab) = parse_chord("ALT + SHIFT + TAB").unwrap();
+    let (alt, _) = parse_chord("ALT + TAB").unwrap();
+    let wire = encode_install(11, &translation);
+    assert!(wire.contains(&format!(
+        "rec {alt_shift} {tab} native alter_zorder_bottom+focus_prev - 544142"
+    )));
+    assert!(wire.contains(&format!(
+        "rec {alt} {tab} native focus_next+alter_zorder_top - 544142"
+    )));
+    assert!(wire.contains("native focus_monitor_next -"));
+    assert!(wire.contains("native move_to_monitor:left -"));
+    assert!(wire.contains("native move_window_to_monitor:left -"));
+
+    // 2..=4 shared native commands combine; a fifth command fails closed.
+    let four = shim_text(&[
+        "bind\tALT + TAB\t1\tnative\tfocus_next\tdescription",
+        "bind\tALT + TAB\t2\tnative\tfocus_prev\tdescription",
+        "bind\tALT + TAB\t3\tnative\tfocus_next\tdescription",
+        "bind\tALT + TAB\t4\tnative\tfocus_prev\tdescription",
+    ]);
+    let report = parse_shim_output(&four).expect("parse four");
+    let translation = translate(&report, "t1").expect("translate four");
+    assert_eq!(translation.bindings.len(), 1);
+    assert_eq!(translation.native_count, 1);
+    assert_eq!(translation.duplicate_shadows, 0);
+    assert_eq!(
+        translation.bindings[0].action,
+        WireAction::NativeSequence(vec![
+            NativeAction::FocusNext,
+            NativeAction::FocusPrev,
+            NativeAction::FocusNext,
+            NativeAction::FocusPrev,
+        ])
+    );
+    let five = shim_text(&[
+        "bind\tALT + TAB\t1\tnative\tfocus_next\tdescription",
+        "bind\tALT + TAB\t2\tnative\tfocus_prev\tdescription",
+        "bind\tALT + TAB\t3\tnative\tfocus_next\tdescription",
+        "bind\tALT + TAB\t4\tnative\tfocus_prev\tdescription",
+        "bind\tALT + TAB\t5\tnative\tfocus_next\tdescription",
+    ]);
+    let report = parse_shim_output(&five).expect("parse five");
+    assert_eq!(
+        translate(&report, "t1"),
+        Err("native_sequence_overflow".to_string())
+    );
+}
+
+#[test]
 fn shim_output_translates_supported_subset_and_counts_explicit_gaps() {
     let text = shim_text(&[
         "bind\tSUPER + LEFT\tFocus left\tnative\tfocus_prev\tdescription",
@@ -10541,6 +10678,134 @@ fn run_shim_report(config_text: &str) -> String {
         report
     );
     report
+}
+
+#[cfg(feature = "lab-hooks")]
+#[test]
+fn shim_real_workspace_monitor_focus_and_zorder_forms_emit_native_payloads() {
+    let config = r#"
+o = o or { bind_expressions = {} }
+local function action(expr)
+  local fn = function() end
+  o.bind_expressions[fn] = expr
+  return fn
+end
+hl.bind("SUPER + SHIFT + ALT + LEFT", action('o.workspaces.move_to_monitor("l")'), { description = "Move workspace to left monitor" })
+hl.bind("SUPER + SHIFT + ALT + RIGHT", action('o.workspaces.move_to_monitor("r")'), { description = "Move workspace to right monitor" })
+hl.bind("SUPER + SHIFT + ALT + UP", action('o.workspaces.move_to_monitor("u")'), { description = "Move workspace to up monitor" })
+hl.bind("SUPER + SHIFT + ALT + DOWN", action('o.workspaces.move_to_monitor("d")'), { description = "Move workspace to down monitor" })
+hl.bind("SUPER + SHIFT + CTRL + LEFT", action('o.workspaces.move_window_to_monitor("l")'), { description = "Move window to left monitor" })
+hl.bind("SUPER + SHIFT + CTRL + RIGHT", action('o.workspaces.move_window_to_monitor("r")'), { description = "Move window to right monitor" })
+hl.bind("SUPER + SHIFT + CTRL + UP", action('o.workspaces.move_window_to_monitor("u")'), { description = "Move window to up monitor" })
+hl.bind("SUPER + SHIFT + CTRL + DOWN", action('o.workspaces.move_window_to_monitor("d")'), { description = "Move window to down monitor" })
+hl.bind("CTRL + ALT + TAB", hl.dsp.focus({ monitor = "+1" }), { description = "Focus on next monitor" })
+hl.bind("CTRL + ALT + SHIFT + TAB", hl.dsp.focus({ monitor = "-1" }), { description = "Focus on previous monitor" })
+hl.bind("ALT + SHIFT + TAB", hl.dsp.window.alter_zorder({ mode = "bottom" }), { description = "Reveal active window on top" })
+hl.bind("ALT + TAB", hl.dsp.window.cycle_next(), { description = "Focus on next window" })
+hl.bind("ALT + SHIFT + TAB", hl.dsp.window.cycle_next({ next = false }), { description = "Focus on previous window" })
+hl.bind("ALT + TAB", hl.dsp.window.bring_to_top(), { description = "Reveal active window on top" })
+"#;
+    let text = run_shim_report(config);
+    for expected in [
+        "bind\tSUPER + SHIFT + ALT + LEFT\tMove workspace to left monitor\tnative\tmove_to_monitor:left\t",
+        "bind\tSUPER + SHIFT + ALT + RIGHT\tMove workspace to right monitor\tnative\tmove_to_monitor:right\t",
+        "bind\tSUPER + SHIFT + ALT + UP\tMove workspace to up monitor\tnative\tmove_to_monitor:up\t",
+        "bind\tSUPER + SHIFT + ALT + DOWN\tMove workspace to down monitor\tnative\tmove_to_monitor:down\t",
+        "bind\tSUPER + SHIFT + CTRL + LEFT\tMove window to left monitor\tnative\tmove_window_to_monitor:left\t",
+        "bind\tSUPER + SHIFT + CTRL + RIGHT\tMove window to right monitor\tnative\tmove_window_to_monitor:right\t",
+        "bind\tSUPER + SHIFT + CTRL + UP\tMove window to up monitor\tnative\tmove_window_to_monitor:up\t",
+        "bind\tSUPER + SHIFT + CTRL + DOWN\tMove window to down monitor\tnative\tmove_window_to_monitor:down\t",
+        "bind\tCTRL + ALT + TAB\tFocus on next monitor\tnative\tfocus_monitor_next\t",
+        "bind\tCTRL + ALT + SHIFT + TAB\tFocus on previous monitor\tnative\tfocus_monitor_prev\t",
+        "bind\tALT + SHIFT + TAB\tReveal active window on top\tnative\talter_zorder_bottom\t",
+        "bind\tALT + SHIFT + TAB\tFocus on previous window\tnative\tfocus_prev\t",
+        "bind\tALT + TAB\tFocus on next window\tnative\tfocus_next\t",
+        "bind\tALT + TAB\tReveal active window on top\tnative\talter_zorder_top\t",
+    ] {
+        assert!(
+            text.lines().any(|line| line.starts_with(expected)),
+            "missing {expected}: {text}"
+        );
+    }
+    let report = parse_shim_output(&text).expect("parse recovered stock shim");
+    assert_eq!(report.bind_calls, 14);
+    let translation = translate(&report, "t1").expect("translate recovered stock");
+    assert_eq!(translation.bindings.len(), 12);
+    assert_eq!(translation.native_count, 12);
+    assert_eq!(translation.alias_count, 0);
+    assert_eq!(translation.skipped_total, 0);
+    assert_eq!(translation.duplicate_shadows, 0);
+    let action = |keys: &str| {
+        let (mods, keycode) = parse_chord(keys).unwrap();
+        translation
+            .bindings
+            .iter()
+            .find(|b| b.modifiers == mods && b.keycode == keycode)
+            .map(|b| b.action.clone())
+            .unwrap()
+    };
+    assert_eq!(
+        action("ALT + SHIFT + TAB"),
+        WireAction::NativeSequence(vec![
+            NativeAction::AlterZorderBottom,
+            NativeAction::FocusPrev,
+        ])
+    );
+    assert_eq!(
+        action("ALT + TAB"),
+        WireAction::NativeSequence(vec![NativeAction::FocusNext, NativeAction::AlterZorderTop])
+    );
+    assert_eq!(
+        action("CTRL + ALT + TAB"),
+        WireAction::Native(NativeAction::FocusMonitorNext)
+    );
+    assert_eq!(
+        action("CTRL + ALT + SHIFT + TAB"),
+        WireAction::Native(NativeAction::FocusMonitorPrev)
+    );
+    assert_eq!(
+        action("SUPER + SHIFT + ALT + LEFT"),
+        WireAction::Native(NativeAction::MoveToMonitor("left"))
+    );
+    assert_eq!(
+        action("SUPER + SHIFT + CTRL + LEFT"),
+        WireAction::Native(NativeAction::MoveWindowToMonitor("left"))
+    );
+
+    let other = r#"
+o = o or { bind_expressions = {} }
+local function action(expr)
+  local fn = function() end
+  o.bind_expressions[fn] = expr
+  return fn
+end
+hl.bind("SUPER + F1", hl.dsp.window.alter_zorder({ mode = "top" }), { description = "Raise" })
+hl.bind("SUPER + F2", hl.dsp.focus({ monitor = "+2" }), { description = "Bad monitor" })
+hl.bind("SUPER + F3", hl.dsp.focus({ monitor = "+1", other = true }), { description = "Extra field" })
+hl.bind("SUPER + F4", hl.dsp.window.alter_zorder({ mode = "side" }), { description = "Bad mode" })
+hl.bind("SUPER + F5", hl.dsp.window.alter_zorder({ mode = "top", window = "x" }), { description = "Bad window" })
+hl.bind("SUPER + F6", hl.dsp.window.bring_to_top("x"), { description = "Bad bring args" })
+hl.bind("SUPER + F7", hl.dsp.focus({ monitor = "+1" }, "x"), { description = "Bad monitor arg" })
+hl.bind("SUPER + F8", action('o.workspaces.move_to_monitor("x")'), { description = "Bad expr dir" })
+hl.bind("SUPER + F9", action('o.workspaces.move_window_to_monitor("left")'), { description = "Bad window expr" })
+"#;
+    let other_text = run_shim_report(other);
+    for expected in [
+        "bind\tSUPER + F1\tRaise\tnative\talter_zorder_top\t",
+        "bind\tSUPER + F2\tBad monitor\tunsupported\tfocus_monitor\t",
+        "bind\tSUPER + F3\tExtra field\tunsupported\tfocus_monitor\t",
+        "bind\tSUPER + F4\tBad mode\tunsupported\talter_zorder\t",
+        "bind\tSUPER + F5\tBad window\tunsupported\talter_zorder\t",
+        "bind\tSUPER + F6\tBad bring args\tunsupported\tbring_to_top\t",
+        "bind\tSUPER + F7\tBad monitor arg\tunsupported\tfocus_monitor\t",
+        "bind\tSUPER + F8\tBad expr dir\tunsupported\tcallback_expression:o.workspaces.move_to_monitor(\"x\")\t",
+        "bind\tSUPER + F9\tBad window expr\tunsupported\tcallback_expression:o.workspaces.move_window_to_monitor(\"left\")\t",
+    ] {
+        assert!(
+            other_text.lines().any(|line| line.starts_with(expected)),
+            "missing {expected}: {other_text}"
+        );
+    }
 }
 
 #[cfg(feature = "lab-hooks")]

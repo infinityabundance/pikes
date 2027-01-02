@@ -149,6 +149,12 @@ pub enum NativeAction {
     GroupActive(usize),
     GroupMoveOut,
     MoveIntoGroup(&'static str),
+    FocusMonitorNext,
+    FocusMonitorPrev,
+    MoveToMonitor(&'static str),
+    MoveWindowToMonitor(&'static str),
+    AlterZorderTop,
+    AlterZorderBottom,
     WindowDrag,
     WindowResize,
 }
@@ -176,6 +182,10 @@ const NATIVE_TOKENS: &[(&str, NativeAction)] = &[
     ("group_next", NativeAction::GroupNext),
     ("group_prev", NativeAction::GroupPrev),
     ("group_move_out", NativeAction::GroupMoveOut),
+    ("focus_monitor_next", NativeAction::FocusMonitorNext),
+    ("focus_monitor_prev", NativeAction::FocusMonitorPrev),
+    ("alter_zorder_top", NativeAction::AlterZorderTop),
+    ("alter_zorder_bottom", NativeAction::AlterZorderBottom),
     ("window_drag", NativeAction::WindowDrag),
     ("window_resize", NativeAction::WindowResize),
 ];
@@ -213,15 +223,13 @@ impl NativeAction {
             return (raw.len() == 1 && (1..=MAX_GROUP_MEMBERS).contains(&n))
                 .then(|| Self::GroupActive(n - 1));
         }
-        if kind == "move_into_group" {
-            let direction = match raw {
-                "left" => "left",
-                "right" => "right",
-                "up" => "up",
-                "down" => "down",
-                _ => return None,
-            };
-            return Some(Self::MoveIntoGroup(direction));
+        if let Some(direction) = direction_label(raw) {
+            match kind {
+                "move_into_group" => return Some(Self::MoveIntoGroup(direction)),
+                "move_to_monitor" => return Some(Self::MoveToMonitor(direction)),
+                "move_window_to_monitor" => return Some(Self::MoveWindowToMonitor(direction)),
+                _ => {}
+            }
         }
         let n = parse_slot(raw)?;
         match kind {
@@ -251,6 +259,8 @@ impl NativeAction {
             Self::Resize { x, y } => format!("resize:{x}:{y}"),
             Self::GroupActive(index) => format!("group_active:{}", index + 1),
             Self::MoveIntoGroup(direction) => format!("move_into_group:{direction}"),
+            Self::MoveToMonitor(direction) => format!("move_to_monitor:{direction}"),
+            Self::MoveWindowToMonitor(direction) => format!("move_window_to_monitor:{direction}"),
             _ => String::new(),
         }
     }
@@ -274,6 +284,16 @@ fn parse_resize_delta(raw: &str) -> Option<i32> {
         return None;
     }
     Some(if negative { -value } else { value })
+}
+
+fn direction_label(raw: &str) -> Option<&'static str> {
+    match raw {
+        "left" => Some("left"),
+        "right" => Some("right"),
+        "up" => Some("up"),
+        "down" => Some("down"),
+        _ => None,
+    }
 }
 
 fn parse_slot(raw: &str) -> Option<usize> {
@@ -301,6 +321,7 @@ fn parse_relative(raw: &str) -> Option<i32> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum WireAction {
     Native(NativeAction),
+    NativeSequence(Vec<NativeAction>),
     Alias(String),
     Global(String),
 }
@@ -2583,9 +2604,27 @@ fn bind_metadata(raw: &RawBind) -> (String, String) {
 
 enum CandidateAction {
     Native(NativeAction),
+    NativeSequence(Vec<NativeAction>),
     Exec(String),
     Callback(u32),
     Global(String),
+}
+
+const MAX_NATIVE_SEQUENCE: usize = 4;
+
+fn sequence_commands(action: &CandidateAction) -> Option<Vec<NativeAction>> {
+    match action {
+        CandidateAction::Native(native)
+            if !matches!(
+                native,
+                NativeAction::WindowDrag | NativeAction::WindowResize
+            ) =>
+        {
+            Some(vec![*native])
+        }
+        CandidateAction::NativeSequence(commands) => Some(commands.clone()),
+        _ => None,
+    }
 }
 
 /// Translate recorded declarative bindings into validated native/alias wire
@@ -2689,8 +2728,29 @@ pub fn translate(report: &ShimReport, alias_prefix: &str) -> Result<Translation,
             description,
         };
         if let Some(&existing) = index.get(&chord) {
-            candidates[existing] = candidate;
-            duplicate_shadows += 1;
+            let existing_native = sequence_commands(&candidates[existing].action);
+            let new_native = match &candidate.action {
+                CandidateAction::Native(native)
+                    if !matches!(
+                        native,
+                        NativeAction::WindowDrag | NativeAction::WindowResize
+                    ) =>
+                {
+                    Some(*native)
+                }
+                _ => None,
+            };
+            if let (Some(mut commands), Some(native)) = (existing_native, new_native) {
+                commands.push(native);
+                if commands.len() > MAX_NATIVE_SEQUENCE {
+                    return Err("native_sequence_overflow".to_string());
+                }
+                // Declaration order preserved; slot, options and first label stay.
+                candidates[existing].action = CandidateAction::NativeSequence(commands);
+            } else {
+                candidates[existing] = candidate;
+                duplicate_shadows += 1;
+            }
         } else {
             index.insert(chord, candidates.len());
             candidates.push(candidate);
@@ -2716,6 +2776,10 @@ pub fn translate(report: &ShimReport, alias_prefix: &str) -> Result<Translation,
             CandidateAction::Native(native) => {
                 native_count += 1;
                 WireAction::Native(native)
+            }
+            CandidateAction::NativeSequence(commands) => {
+                native_count += 1;
+                WireAction::NativeSequence(commands)
             }
             CandidateAction::Exec(command) => {
                 let alias = alias_for(&bindings.len().to_string())?;
@@ -2800,6 +2864,10 @@ pub fn encode_install_with_env_reload(
         match &binding.action {
             WireAction::Native(native) => {
                 let _ = write!(out, "native {}", native.wire_token());
+            }
+            WireAction::NativeSequence(commands) => {
+                let tokens: Vec<String> = commands.iter().map(|a| a.wire_token()).collect();
+                let _ = write!(out, "native {}", tokens.join("+"));
             }
             WireAction::Alias(alias) => {
                 let _ = write!(out, "alias {alias}");

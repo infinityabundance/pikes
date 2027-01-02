@@ -1069,7 +1069,7 @@ fn external_real_lua_adapter_and_native_bindings_vertical_slice() {
     let initial = wait_adapter_ready(
         &sess,
         &mut adapter,
-        (1, 232, 86, 95, 51),
+        (1, 242, 96, 95, 51),
         "initial Omarchy config",
     );
     sample(&mut fd_max, &mut rss_min, &mut rss_max);
@@ -1083,7 +1083,7 @@ fn external_real_lua_adapter_and_native_bindings_vertical_slice() {
         "raw_binds=252 bind_calls=252",
         "252 bind calls recorded",
     );
-    wait_log_contains(&adapter_log, "event install_ok reload=0 gen=1 records=232 native=86 aliases=95 skipped=20 duplicate_shadows=0 globals=51", "initial install summary");
+    wait_log_contains(&adapter_log, "event install_ok reload=0 gen=1 records=242 native=96 aliases=95 skipped=8 duplicate_shadows=0 globals=51", "initial install summary");
     wait_log_contains(
         &adapter_log,
         "keys_unsupported:8",
@@ -1091,7 +1091,7 @@ fn external_real_lua_adapter_and_native_bindings_vertical_slice() {
     );
     wait_log_contains(
         &adapter_log,
-        "event install_skipped total=20 reasons=callback_expression:8,dispatch:2,focus_monitor:2,keys_unsupported:8",
+        "event install_skipped total=8 reasons=keys_unsupported:8",
         "explicit skipped diagnostics",
     );
     assert!(!adapter.log_text().contains("option_unsupported"));
@@ -1372,8 +1372,8 @@ fn external_real_lua_adapter_and_native_bindings_vertical_slice() {
         "pinned SUPER+code:20 resize -100",
     );
     assert_eq!(resize_status["bindings_generation"], "1");
-    assert_eq!(resize_status["bindings_records"], "232");
-    assert_eq!(resize_status["bindings_native"], "86");
+    assert_eq!(resize_status["bindings_records"], "242");
+    assert_eq!(resize_status["bindings_native"], "96");
     assert_eq!(resize_status["adapter_dispatch_queued"], resize_queued);
     assert_ne!(resize_status["layout_generation"], resize_generation);
     assert!(resize_status["wm_commands"].parse::<u64>().unwrap_or(0) > resize_commands);
@@ -1411,7 +1411,7 @@ fn external_real_lua_adapter_and_native_bindings_vertical_slice() {
     );
     assert_eq!(resize_recovered["accepted_connections"], resize_accepted);
     assert_eq!(resize_recovered["bindings_generation"], "1");
-    assert_eq!(resize_recovered["bindings_records"], "232");
+    assert_eq!(resize_recovered["bindings_records"], "242");
     let (rec_layout_status, rec_layout) = wait_wm(
         &sess,
         |l| {
@@ -1470,7 +1470,7 @@ fn external_real_lua_adapter_and_native_bindings_vertical_slice() {
         |s| s.get("bindings_generation") == Some(&"1".to_string()),
         "generation retained after resize",
     );
-    assert_eq!(resize_done["bindings_records"], "232");
+    assert_eq!(resize_done["bindings_records"], "242");
     assert_eq!(resize_done["adapter_dispatch_queued"], resize_queued);
     // Workspace switch 2 and back.
     shortcut(&sess, MOD_SUPER, KEY_2);
@@ -1716,7 +1716,7 @@ fn external_real_lua_adapter_and_native_bindings_vertical_slice() {
         special_connections
     );
     assert_eq!(special_recovered["accepted_connections"], special_accepted);
-    assert_eq!(special_recovered["bindings_records"], "232");
+    assert_eq!(special_recovered["bindings_records"], "242");
     assert_eq!(special_recovered["wm_special_count"], "1");
     assert_eq!(special_recovered["wm_focus"], second_key);
     let recovered_layout = parse_wm_layout(&special_recovered).unwrap();
@@ -1962,7 +1962,7 @@ fn external_real_lua_adapter_and_native_bindings_vertical_slice() {
     );
     assert_eq!(idle_recovered["wm_windows"], "2");
     assert_eq!(idle_recovered["bindings_generation"], "1");
-    assert_eq!(idle_recovered["bindings_records"], "232");
+    assert_eq!(idle_recovered["bindings_records"], "242");
     assert_eq!(idle_recovered["adapter_connected"], "1");
     assert_eq!(idle_recovered["adapter_action_installed"], "1");
     assert_eq!(idle_recovered["adapter_installs_ok"], "1");
@@ -2042,7 +2042,7 @@ fn external_real_lua_adapter_and_native_bindings_vertical_slice() {
     );
     assert_eq!(active_recovered["wm_windows"], "2");
     assert_eq!(active_recovered["bindings_generation"], "1");
-    assert_eq!(active_recovered["bindings_records"], "232");
+    assert_eq!(active_recovered["bindings_records"], "242");
     assert_eq!(active_recovered["adapter_connected"], "1");
     assert_eq!(active_recovered["adapter_action_installed"], "1");
     assert_eq!(
@@ -2112,7 +2112,7 @@ fn external_real_lua_adapter_and_native_bindings_vertical_slice() {
     assert_eq!(locked_after["adapter_dispatch_queued"], queued_locked);
     assert_eq!(locked_after["wm_windows"], "2");
     assert_eq!(locked_after["workspace"], "1");
-    assert_eq!(locked_after["bindings_records"], "232");
+    assert_eq!(locked_after["bindings_records"], "242");
     let lock_dispatch_before = log_count(&adapter_log, "event dispatch");
     assert_eq!(lock_dispatch_before, dispatch_log_before_kill);
     lock.unlock_and_destroy().expect("unlock");
@@ -2137,7 +2137,7 @@ fn external_real_lua_adapter_and_native_bindings_vertical_slice() {
         |s| s.get("wm_focus") == Some(&first_key),
         "configured focus after unlock",
     );
-    assert_eq!(unlocked_focus["bindings_records"], "232");
+    assert_eq!(unlocked_focus["bindings_records"], "242");
     shortcut(&sess, MOD_SUPER, KEY_RIGHT);
     wait_status(
         &sess,
@@ -2155,7 +2155,7 @@ fn external_real_lua_adapter_and_native_bindings_vertical_slice() {
         |s| {
             s.get("adapter_connected") == Some(&"0".to_string())
                 && s.get("bindings_installed") == Some(&"1".to_string())
-                && s.get("bindings_records") == Some(&"232".to_string())
+                && s.get("bindings_records") == Some(&"242".to_string())
                 && s.get("wm_windows") == Some(&"2".to_string())
         },
         "adapter disconnected while bindings remain",
@@ -2216,15 +2216,15 @@ fn external_real_lua_adapter_and_native_bindings_vertical_slice() {
     let restarted = wait_adapter_ready(
         &sess,
         &mut adapter2,
-        (2, 232, 86, 95, 51),
+        (2, 242, 96, 95, 51),
         "restarted adapter",
     );
     assert_eq!(restarted["adapter_installs_ok"], "2");
-    assert_eq!(restarted["bindings_records"], "232");
+    assert_eq!(restarted["bindings_records"], "242");
     assert_eq!(restarted["adapter_action_installed"], "1");
     wait_log_contains(
         &adapter2_log,
-        "event install_ok reload=0 gen=2 records=232 native=86 aliases=95 skipped=20 duplicate_shadows=0 globals=51",
+        "event install_ok reload=0 gen=2 records=242 native=96 aliases=95 skipped=8 duplicate_shadows=0 globals=51",
         "restart install gen=2",
     );
     let queued_before_term3 = restarted["adapter_dispatch_queued"].clone();
@@ -2421,13 +2421,13 @@ fn external_real_lua_adapter_and_native_bindings_vertical_slice() {
         fs::read(format!("{PINNED_CONFIG}/hyprland.lua")).unwrap()
     );
     adapter2.send_line("reload");
-    wait_log_contains(&adapter2_log, "event install_ok reload=1 gen=5 records=232 native=86 aliases=95 skipped=20 duplicate_shadows=0 globals=51", "restored pinned config install");
+    wait_log_contains(&adapter2_log, "event install_ok reload=1 gen=5 records=242 native=96 aliases=95 skipped=8 duplicate_shadows=0 globals=51", "restored pinned config install");
     let restored = wait_status(
         &sess,
         |s| {
             s.get("bindings_generation") == Some(&"5".to_string())
-                && s.get("bindings_records") == Some(&"232".to_string())
-                && s.get("bindings_native") == Some(&"86".to_string())
+                && s.get("bindings_records") == Some(&"242".to_string())
+                && s.get("bindings_native") == Some(&"96".to_string())
                 && s.get("bindings_aliases") == Some(&"95".to_string())
                 && s.get("bindings_globals") == Some(&"51".to_string())
         },
@@ -2707,12 +2707,12 @@ fn external_real_lua_adapter_and_native_bindings_vertical_slice() {
          lua_executed=yes\n\
          lua_load_status=ok\n\
          lua_bind_calls=252\n\
-         bindings_initial_records=232\n\
-         bindings_initial_native=86\n\
+         bindings_initial_records=242\n\
+         bindings_initial_native=96\n\
          bindings_initial_aliases=95\n\
          bindings_initial_globals=51\n\
-         bindings_initial_skipped=20\n\
-         unsupported_skipped_explicit=callback_expression:8,dispatch:2,focus_monitor:2,keys_unsupported:8\n\
+         bindings_initial_skipped=8\n\
+         unsupported_skipped_explicit=keys_unsupported:8\n\
          super_return_terminal=foot\n\
          terminal1_key={first_key}\n\
          terminal2_key={second_key}\n\
@@ -2743,7 +2743,7 @@ fn external_real_lua_adapter_and_native_bindings_vertical_slice() {
          malformed_lua_last_known_good=yes explicit_error=yes\n\
          hostile_infinite_loop=timeout_bounded,last_known_good_retained\n\
          hostile_oversized=refused,last_known_good_retained\n\
-         config_restored_after_reload=gen 5 records=232 native=86 aliases=95 globals=51\n\
+         config_restored_after_reload=gen 5 records=242 native=96 aliases=95 globals=51\n\
          authority_fd_initial={fd_initial}\n\
          authority_fd_max={fd_max}\n\
          authority_fd_final={authority_final_fds}\n\
@@ -2782,7 +2782,7 @@ fn external_real_lua_event_callbacks_live_queries_and_closed_dispatch() {
     let fx = setup_fixture(&sess);
     let adapter_log = base.join("adapter.log");
     let mut adapter = AdapterProc::spawn(&sess, &fx, &adapter_log, 3000, "trusted");
-    let initial = wait_adapter_ready(&sess, &mut adapter, (1, 232, 86, 95, 51), "pinned D200");
+    let initial = wait_adapter_ready(&sess, &mut adapter, (1, 242, 96, 95, 51), "pinned D200");
     assert_eq!(initial["adapter_action_installed"], "1");
     wait_log_contains(
         &adapter_log,
@@ -3263,7 +3263,7 @@ hl.on("window.destroy", function() error("d200-secret-boom") end)
         "court=lua-adapter-d200\n\
          result=PASS\n\
          backend=software-headless\n\
-         pinned_install=records=232 native=86 aliases=95 globals=51 skipped=20\n\
+         pinned_install=records=242 native=96 aliases=95 globals=51 skipped=8\n\
          pinned_events=unique_events=16 registrations=23 deferred=0\n\
          pinned_callbacks=window.open,window.active,workspace.created,workspace.special_active,window.destroy ok no_errors=yes\n\
          runtime_ignored=workspace_rule runtime_rejected=none qconsole_runtime_exec=placement\n\
@@ -3297,7 +3297,7 @@ fn external_real_lua_startup_hooks_env_and_autostart_contract() {
     wait_adapter_ready(
         &sess,
         &mut adapter,
-        (1, 232, 86, 95, 51),
+        (1, 242, 96, 95, 51),
         "pinned D215 startup",
     );
     wait_log_contains(
@@ -3402,7 +3402,7 @@ fn external_real_lua_startup_hooks_env_and_autostart_contract() {
     adapter.send_line("reload");
     wait_log_contains(
         &adapter_log,
-        "event install_ok reload=1 gen=2 records=232 native=86 aliases=95 skipped=20 duplicate_shadows=0 globals=51",
+        "event install_ok reload=1 gen=2 records=242 native=96 aliases=95 skipped=8 duplicate_shadows=0 globals=51",
         "pinned startup reload install",
     );
     wait_until(
@@ -3435,7 +3435,7 @@ fn external_real_lua_startup_hooks_env_and_autostart_contract() {
     wait_adapter_ready(
         &sess,
         &mut adapter2,
-        (2, 232, 86, 95, 51),
+        (2, 242, 96, 95, 51),
         "restarted D215 adapter",
     );
     wait_log_contains(
@@ -3630,7 +3630,7 @@ fn external_real_lua_hyprctl_reload_transaction_configerrors_and_isolation() {
     let fx = setup_fixture(&sess);
     let adapter_log = base.join("adapter.log");
     let mut adapter = AdapterProc::spawn(&sess, &fx, &adapter_log, 3000, "trusted");
-    wait_adapter_ready(&sess, &mut adapter, (1, 232, 86, 95, 51), "pinned D203");
+    wait_adapter_ready(&sess, &mut adapter, (1, 242, 96, 95, 51), "pinned D203");
     let mut hypr = HyprProc::spawn(&sess, HYPR_SIG);
     assert!(hypr.alive(), "hypr adapter alive");
     assert!(
@@ -4032,7 +4032,7 @@ fn external_real_lua_hyprctl_reload_transaction_configerrors_and_isolation() {
 
     // Restore unmodified pinned config: accepted reload, clean configerrors,
     // old timer/callback replaced and old callback tag never applied to a new
-    // window. Pinned cleanup: records 232, rules 74.
+    // window. Pinned cleanup: records 242, rules 74.
     let loads_before_restore = log_count(&adapter_log, "event lua_loaded");
     fs::write(&fx.config, &config_backup).expect("restore pinned config copy");
     let (ok, out, err) = run_hyprctl(&sess, &fx, &["--instance", HYPR_SIG, "reload"]);
@@ -4042,14 +4042,14 @@ fn external_real_lua_hyprctl_reload_transaction_configerrors_and_isolation() {
     );
     wait_log_contains(
         &adapter_log,
-        "event install_ok reload=1 gen=3 records=232 native=86 aliases=95 skipped=20 duplicate_shadows=0 globals=51",
+        "event install_ok reload=1 gen=3 records=242 native=96 aliases=95 skipped=8 duplicate_shadows=0 globals=51",
         "D203 restored pinned install",
     );
     wait_status(
         &sess,
         |s| {
             s.get("bindings_generation") == Some(&"3".to_string())
-                && s.get("bindings_records") == Some(&"232".to_string())
+                && s.get("bindings_records") == Some(&"242".to_string())
                 && s.get("adapter_reloads_ok") == Some(&"2".to_string())
                 && s.get("adapter_config_error") == Some(&"-".to_string())
         },
@@ -4124,7 +4124,7 @@ fn external_real_lua_hyprctl_reload_transaction_configerrors_and_isolation() {
                 && s.get("in_flight").is_some_and(|v| v == "0")
                 && s.get("adapter_connected") == Some(&"1".to_string())
                 && s.get("bindings_generation") == Some(&"3".to_string())
-                && s.get("bindings_records") == Some(&"232".to_string())
+                && s.get("bindings_records") == Some(&"242".to_string())
         },
         "D203 worker recovery preserves adapter and bindings",
     );
@@ -4185,7 +4185,7 @@ fn external_real_lua_hyprctl_reload_transaction_configerrors_and_isolation() {
     assert_eq!(locked_status["lock_phase"], "locked");
     assert_eq!(locked_status["locked"], "1");
     assert_eq!(locked_status["bindings_generation"], "3");
-    assert_eq!(locked_status["bindings_records"], "232");
+    assert_eq!(locked_status["bindings_records"], "242");
     assert_eq!(locked_status["adapter_reload_pending"], "0");
     synth_modifiers(&sess, 0);
     let press = sess.ctl("synthetic-key 30 pressed");
@@ -4231,14 +4231,14 @@ fn external_real_lua_hyprctl_reload_transaction_configerrors_and_isolation() {
     );
     wait_log_contains(
         &adapter_log,
-        "event install_ok reload=1 gen=4 records=232 native=86 aliases=95 skipped=20 duplicate_shadows=0 globals=51",
+        "event install_ok reload=1 gen=4 records=242 native=96 aliases=95 skipped=8 duplicate_shadows=0 globals=51",
         "D203 post-unlock pinned install",
     );
     wait_status(
         &sess,
         |s| {
             s.get("bindings_generation") == Some(&"4".to_string())
-                && s.get("bindings_records") == Some(&"232".to_string())
+                && s.get("bindings_records") == Some(&"242".to_string())
                 && s.get("adapter_reloads_ok") == Some(&"3".to_string())
                 && s.get("adapter_config_error") == Some(&"-".to_string())
         },
@@ -4270,10 +4270,10 @@ fn external_real_lua_hyprctl_reload_transaction_configerrors_and_isolation() {
          malformed=lua_error exit_nonzero bounded=yes last_known_good=yes old_runtime_alive=yes configerrors=lua_error\n\
          hostile=lua_timeout exit_nonzero bounded=yes authority_input_ms={} last_known_good=yes old_runtime_alive=yes configerrors=lua_timeout\n\
          d207_hostile_query_max_ms={} d207_dispatch_ms={} d207_event_ms={} d207_restore_ms={} pending_after=yes\n\
-         restore=gen3 records=232 rules=74 old_timer_cancelled=yes old_callback_cancelled=yes configerrors_clean=yes\n\
+         restore=gen3 records=242 rules=74 old_timer_cancelled=yes old_callback_cancelled=yes configerrors_clean=yes\n\
          worker_sigkill=adapter_connected=yes generation=3 bindings_preserved=yes no_reload_reeval=yes input=ok\n\
          locked_reload=rejected_locked lock_frame_exact=yes input_isolated=yes bindings_unchanged=yes\n\
-         post_unlock=gen4 records=232 configerrors_clean=yes input=ok\n\
+         post_unlock=gen4 records=242 configerrors_clean=yes input=ok\n\
          duration_ms={}\n",
         input_elapsed.as_millis(),
         hostile_query_max.as_millis(),

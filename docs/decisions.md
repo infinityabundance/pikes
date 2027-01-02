@@ -24030,3 +24030,80 @@ Omarchy edit, no diagnose schema change (`field_count=76`), no minification.
   refresh, no differential oracle run, no visual/performance claim in this
   increment; heavy `omarchy_court`/`working-day-court` were updated and compiled
   but not run here.
+
+## D314 — Recover 12 skipped stock binds (monitor focus/move, z-order, shared-chord order)
+
+- **Decision.** Recover every skipped pinned stock bind that the current
+  authority can represent truthfully, leaving only the 8 virtual switch binds
+  (`switch:on:Lid Switch` etc.) explicitly skipped because Pikes has no lid
+  switch event source. Recovered: 4 `o.workspaces.move_to_monitor("l|r|u|d")`,
+  4 `o.workspaces.move_window_to_monitor("l|r|u|d")`, 2
+  `hl.dsp.focus({ monitor = "+1"|"-1" })`, and the 2 z-order binds
+  `hl.dsp.window.alter_zorder({ mode = "bottom" })` /
+  `hl.dsp.window.bring_to_top()`.
+- **Pinned semantics.** `default/hypr/bindings/tiling.lua:42-45,50-53,59-62,64-65`
+  and `monitor-workspaces.lua:477-536` define the exact stock forms. Pinned
+  `keybinds/Manager.cpp::processEvent`, `Registry.cpp::add` and
+  `MatchResolver.cpp::resolveChordMatches` execute *every* matching bind on a
+  shared chord in declaration order (no dedupe/shadowing): `ALT + TAB` runs
+  `cycle_next()` then `bring_to_top()`; `ALT + SHIFT + TAB` runs
+  `alter_zorder({mode="bottom"})` then `cycle_next({next=false})`.
+- **Authority vocabulary (generic).** `WmCommand` gains typed
+  `FocusMonitorRelative(±1)`, `MoveWorkspaceToMonitor(Direction)` and
+  `MoveWindowToMonitor { window, direction }`; with one authority output each is
+  a truthful identity returning `CommandOutcome::Unchanged` while consuming the
+  bound chord, retaining step/direction for future multi-output routing (the
+  same semantics as the existing dispatch-path `DispatchAction::Noop`).
+  `alter_zorder_top`/`alter_zorder_bottom` reuse `WmCommand::AlterZorder {
+  window: None, top }` (focused target; existing floating-only z-order
+  behavior, tiled no-op). `BindingAction::NativeSequence(Vec<WmCommand>)`
+  (2..=4 single native tokens joined by `+`, e.g.
+  `focus_next+alter_zorder_top`) preserves pinned declaration order for shared
+  chords and counts as one native record; `SessionState` executes its commands
+  in order. Authority validates every token/sequence member, options and
+  locked/repeat treatment (native sequences are refused under lock/repeat like
+  native commands). No Hyprland syntax enters the authority.
+- **Adapter/shim boundary.** `protocol.rs` adds `NativeAction::{FocusMonitorNext,
+  FocusMonitorPrev, MoveToMonitor, MoveWindowToMonitor, AlterZorderTop,
+  AlterZorderBottom}` and `WireAction::NativeSequence`; `translate` combines
+  duplicate native candidates in declaration order into a bounded sequence
+  (overflow >4 fails closed `native_sequence_overflow`), preserving the
+  existing last-wins shadowing and `duplicate_shadows` semantics for non-native
+  duplicates. `encode_install` writes one `native` field with `+`-joined
+  tokens. `hl_shim.lua` classifies the exact stock expression strings and
+  closed option tables only; other forms stay explicit unsupported categories.
+- **Pinned stock counts.** 252 bind calls → 244 representable → 242 installed
+  records (two shared-chord pairs combine 4 binds into 2 ordered records),
+  native 96 (86 + 8 monitor expressions + 2 focus-monitor; shared chords stay
+  two native records as sequences), aliases 95, globals 51, skipped 8
+  (`keys_unsupported:8`), `duplicate_shadows=0`. The differential `binds_count`
+  is now honestly 242 vs reference 252 (8 virtual switch binds unsupported +
+  2 shared-chord pairs represented as one ordered record each).
+- **Acceptance.** Unit: `core::bindings` monitor/zorder tokens/sequences/
+  bounds/options; `core::wm` single-output identity; protocol translation order/
+  overflow/duplicate-alias preservation; real-Lua shim exact 12 stock forms and
+  explicit unsupported forms; real synthetic-input integration
+  `tests/input_source.rs::configured_monitor_zorder_and_shared_chord_bindings_consume_keys_and_preserve_order`
+  proves all ten monitor/focus commands consume chords without state change or
+  key leak (plus unbound-key positive control), tiled z-order no-op, floating
+  z-order top/bottom, and declaration-order sequences across three floating
+  windows for both shared stock chords. Fresh gates: fmt PASS
+  (`fmt-1798884420`); full `./lab/run test` (`test-1798884425`) 1,316 passed /
+  0 failed / 61 ignored across 88 targets; real-Lua court
+  (`lua-adapter-court-1798884612`) 7 passed / 0 failed with records=242,
+  native=96, aliases=95, globals=51, skipped=8, `keys_unsupported:8`; budget
+  PASS (`budget-1798884506`): authority 52,814/53,300, adapter Rust
+  13,754/13,800, Lua shim 2,343/2,345, deployment 73,480/74,050, authority
+  stripped 4,277,184/4,700,000 B, Lua adapter 1,081,160/1,220,000 B, Hypr
+  adapter 674,080/695,800 B, deployment stripped 6,032,424/6,650,000 B, RSS
+  5,444/6,656 KiB, idle 0/0; audit PASS (`shell-1798884608`, rows=107
+  citations=188 evidence_symbols=55 uncovered 0/0). Inventory Q19 note updated
+  (86 Implemented / 15 Partial / 6 Missing / 0 Verified parity unchanged).
+- **Non-claims.** Multi-output monitor focus/workspace/window moves remain
+  identity no-ops on the single-output authority; `alter_zorder`/`bring_to_top`
+  keep the existing floating-only behavior (tiled windows are no-ops like
+  pinned z-order has no tiled visual effect); 8 virtual switch binds remain
+  unsupported; no live deployment/comparison/oracle refresh, no visual/
+  performance claim; heavy `omarchy_court`/`working-day_court`/`usability_court`/
+  `perf_baseline` runs were not executed here (expectations updated and
+  compiled; the default suite passes).

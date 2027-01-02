@@ -4808,6 +4808,36 @@ claim without evidence. Keep classifications honest and the authority razor-thin
   explicitly skipped/unsupported; `HL_EXEC_RULE_TOKEN` is not exported
   (generic Pikes token only); live deployment/comparison/oracle refresh and
   heavy `omarchy_court`/`working-day-court` were not run in this increment.
+  **D314 recovered 12 skipped stock binds:** the remaining recoverable pinned
+  stock binds are now native (`monitor-workspaces.lua:477-536`
+  `o.workspaces.move_to_monitor`/`move_window_to_monitor` ×8;
+  `tiling.lua:64-65` `hl.dsp.focus({ monitor = "+1"|"-1" })` ×2;
+  `tiling.lua:59,62` `alter_zorder({mode="bottom"})`/`bring_to_top()` ×2),
+  leaving only the 8 virtual switch binds (`switch:on:Lid Switch` etc.)
+  skipped. Authority adds generic single-output identity commands
+  `WmCommand::{FocusMonitorRelative,MoveWorkspaceToMonitor,MoveWindowToMonitor}`
+  (consume chord, retain direction for future multi-output) and bounded
+  `BindingAction::NativeSequence` (`+`-joined 2..=4 tokens; pinned
+  `Registry.cpp`/`MatchResolver.cpp`/`Manager.cpp` execute every matching bind
+  in declaration order: ALT+TAB = `focus_next+alter_zorder_top`,
+  ALT+SHIFT+TAB = `alter_zorder_bottom+focus_prev`); non-native duplicate
+  shadowing unchanged. Shim/adapter classify and combine exactly the stock
+  forms; real synthetic-input test
+  `tests/input_source.rs::configured_monitor_zorder_and_shared_chord_bindings_consume_keys_and_preserve_order`
+  proves identity consumption/no key leak/positive control, floating vs tiled
+  z-order, and three-window sequence order. Pinned counts now bind_calls=252,
+  records=242 (native=96/aliases=95/globals=51), skipped=8
+  (`keys_unsupported:8`), duplicate_shadows=0; real-Lua court 7/0; full default
+  suite 1,316/0/61 (`test-1798884425`); budget PASS (`budget-1798884506`):
+  authority 52,814/53,300, adapter 13,754/13,800, Lua shim 2,343/2,345,
+  deployment 73,480/74,050; audit PASS (`shell-1798884608`). Remaining:
+  multi-output monitor commands stay single-output identity until multi-output
+  exists; tiled `alter_zorder` stays no-op (existing semantics); 8 virtual
+  switch binds still unsupported; differential `binds_count` is now honestly
+  242 vs reference 252 (8 switch binds + 2 shared-chord pairs represented as one
+  ordered record each) and needs a fresh live comparison run; heavy
+  `omarchy_court`/`working_day_court`/`usability_court`/`perf_baseline`
+  expectations updated/compiled but not run in this increment.
 - [ ] **Full-resolution real applications and capture.** Prove at 1440p, 4K and
   5K with real full-screen GTK, Qt, Chromium, wallpaper layer surfaces and
   multiple tiled/overlapping windows, plus capture, resizing, renderer recovery

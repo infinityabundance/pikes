@@ -25,12 +25,18 @@ use rustix::process::Signal;
 
 const T: Duration = Duration::from_secs(10);
 const LOCK_COL: [u8; 4] = [0x12, 0x34, 0x56, 0xFF];
-const KEY_A: u32 = 30;
-const KEY_B: u32 = 48;
 const KEY_MINUS: u32 = 12;
 const KEY_EQUAL: u32 = 13;
+const KEY_TAB: u32 = 15;
+const KEY_A: u32 = 30;
+const KEY_B: u32 = 48;
 const KEY_J: u32 = 36;
 const KEY_LEFTSHIFT: u32 = 42;
+const KEY_X: u32 = 45;
+const KEY_UP: u32 = 103;
+const KEY_LEFT: u32 = 105;
+const KEY_RIGHT: u32 = 106;
+const KEY_DOWN: u32 = 108;
 const BTN_LEFT: u32 = 272;
 const MOD_SHIFT: u32 = 1;
 const MOD_ALT: u32 = 8;
@@ -235,6 +241,16 @@ fn status_u64(st: &BTreeMap<String, String>, key: &str) -> u64 {
     st.get(key)
         .and_then(|v| v.parse::<u64>().ok())
         .unwrap_or_else(|| panic!("missing numeric status {key}: {st:?}"))
+}
+
+fn state_window_id(state: &str, key: &str) -> u64 {
+    state
+        .lines()
+        .find_map(|line| {
+            let rest = line.strip_prefix(&format!("window_meta={key},"))?;
+            rest.split(',').next()?.parse::<u64>().ok()
+        })
+        .unwrap_or_else(|| panic!("missing window_meta id for {key}: {state:?}"))
 }
 
 #[test]
@@ -1105,6 +1121,306 @@ fn configured_resize_bindings_adjust_geometry_pixels_recovery_and_lock() {
     assert_eq!(final_status["bindings_generation"], "1");
     assert_eq!(final_status["bindings_records"], "13");
     assert_eq!(final_status["adapter_dispatch_queued"], "0");
+    sess.quit();
+}
+
+#[test]
+fn configured_monitor_zorder_and_shared_chord_bindings_consume_keys_and_preserve_order() {
+    const COL_A: [u8; 4] = [0x10, 0x20, 0x30, 0xFF];
+    const COL_B: [u8; 4] = [0x40, 0x50, 0x60, 0xFF];
+    const COL_C: [u8; 4] = [0x70, 0x80, 0x90, 0xFF];
+    let mut sess = SessionProc::launch_with_input_source_wm(1000, 3000);
+    sess.wait_epoch_running(1, T);
+    let mut broker = FakeBroker::connect(&sess);
+    broker.hello("keyboard", "d314-seat");
+    wait_source_connected(&sess);
+    let mut adapter = TestAdapter::connect(&sess);
+    adapter.send("hello 5\n");
+    assert_eq!(adapter.recv(), "ok hello\n");
+    let records = [
+        "rec 12 15 native focus_monitor_next",
+        "rec 13 15 native focus_monitor_prev",
+        "rec 73 105 native move_to_monitor:left",
+        "rec 73 106 native move_to_monitor:right",
+        "rec 73 103 native move_to_monitor:up",
+        "rec 73 108 native move_to_monitor:down",
+        "rec 69 105 native move_window_to_monitor:left",
+        "rec 69 106 native move_window_to_monitor:right",
+        "rec 69 103 native move_window_to_monitor:up",
+        "rec 69 108 native move_window_to_monitor:down",
+        "rec 72 30 native alter_zorder_top",
+        "rec 72 48 native alter_zorder_bottom",
+        "rec 8 15 native focus_next+alter_zorder_top",
+        "rec 9 15 native alter_zorder_bottom+focus_prev",
+    ];
+    assert_eq!(
+        adapter.install(1, &records),
+        "ok install token=1 gen=1 records=14 native=14 aliases=0 defaults=0\n"
+    );
+    let mut a = WmFixtureClient::connect(&sess.socket_path, true).expect("connect a");
+    a.commit_solid(COL_A, 320, 240, T).expect("a commit");
+    let (_, layout) = wait_layout(&sess, |l| l.len() == 1 && l[0].focused, "single a");
+    let key_a = layout[0].key();
+    a.wait_keyboard_enter_count(1, T).expect("a keyboard focus");
+
+    // All ten recovered identity monitor/focus commands consume the chord
+    // without mutating WM/workspace/focus state or leaking the key.
+    for (mods, keycode, label) in [
+        (MOD_CTRL | MOD_ALT, KEY_TAB, "focus_monitor_next"),
+        (
+            MOD_CTRL | MOD_ALT | MOD_SHIFT,
+            KEY_TAB,
+            "focus_monitor_prev",
+        ),
+        (
+            MOD_SUPER | MOD_SHIFT | MOD_ALT,
+            KEY_LEFT,
+            "move_to_monitor:left",
+        ),
+        (
+            MOD_SUPER | MOD_SHIFT | MOD_ALT,
+            KEY_RIGHT,
+            "move_to_monitor:right",
+        ),
+        (
+            MOD_SUPER | MOD_SHIFT | MOD_ALT,
+            KEY_UP,
+            "move_to_monitor:up",
+        ),
+        (
+            MOD_SUPER | MOD_SHIFT | MOD_ALT,
+            KEY_DOWN,
+            "move_to_monitor:down",
+        ),
+        (
+            MOD_SUPER | MOD_SHIFT | MOD_CTRL,
+            KEY_LEFT,
+            "move_window_to_monitor:left",
+        ),
+        (
+            MOD_SUPER | MOD_SHIFT | MOD_CTRL,
+            KEY_RIGHT,
+            "move_window_to_monitor:right",
+        ),
+        (
+            MOD_SUPER | MOD_SHIFT | MOD_CTRL,
+            KEY_UP,
+            "move_window_to_monitor:up",
+        ),
+        (
+            MOD_SUPER | MOD_SHIFT | MOD_CTRL,
+            KEY_DOWN,
+            "move_window_to_monitor:down",
+        ),
+    ] {
+        let before = sess.status();
+        let commands = status_u64(&before, "wm_commands");
+        key_chord(&mut broker, mods, keycode);
+        let after = wait_status(&sess, label, |s| {
+            status_u64(s, "wm_commands") == commands + 1
+        });
+        assert_eq!(after["workspace"], before["workspace"], "{label}");
+        assert_eq!(after["wm_focus"], before["wm_focus"], "{label}");
+        assert_eq!(after["wm_layout"], before["wm_layout"], "{label}");
+        assert_eq!(
+            after["layout_generation"], before["layout_generation"],
+            "{label}"
+        );
+        assert_eq!(after["bindings_records"], "14");
+        a.pump(Duration::from_millis(20)).expect("a pump identity");
+        assert!(
+            a.key_events().is_empty(),
+            "identity chord {label} leaked key to focused client"
+        );
+    }
+    // Positive control: an unbound chord reaches the focused client.
+    key_chord(&mut broker, 0, KEY_X);
+    a.wait_key_count(2, T).expect("unbound key reaches client");
+    assert_eq!((a.key_events()[0].key, a.key_events()[0].state), (KEY_X, 1));
+    assert_eq!((a.key_events()[1].key, a.key_events()[1].state), (KEY_X, 0));
+    let a_keys = a.key_events().len();
+
+    let mut b = WmFixtureClient::connect(&sess.socket_path, true).expect("connect b");
+    b.commit_solid(COL_B, 320, 240, T).expect("b commit");
+    let (_, layout) = wait_layout(
+        &sess,
+        |l| l.len() == 2 && l.iter().any(|e| e.key() == key_a),
+        "two windows",
+    );
+    let key_b = layout
+        .iter()
+        .find(|e| e.key() != key_a)
+        .expect("b key")
+        .key();
+    wait_layout(
+        &sess,
+        |l| l.iter().any(|e| e.key() == key_b && e.focused),
+        "b focused",
+    );
+    b.wait_keyboard_enter_count(1, T).expect("b keyboard focus");
+
+    // Tiled windows ignore alter_zorder top/bottom while consuming the key.
+    for (keycode, label) in [
+        (KEY_A, "tiled alter_zorder_top"),
+        (KEY_B, "tiled alter_zorder_bottom"),
+    ] {
+        let before = sess.status();
+        let commands = status_u64(&before, "wm_commands");
+        key_chord(&mut broker, MOD_SUPER | MOD_ALT, keycode);
+        let after = wait_status(&sess, label, |s| {
+            status_u64(s, "wm_commands") == commands + 1
+        });
+        assert_eq!(after["wm_focus"], before["wm_focus"], "{label}");
+        assert_eq!(after["wm_layout"], before["wm_layout"], "{label}");
+        assert_eq!(
+            after["layout_generation"], before["layout_generation"],
+            "{label}"
+        );
+        b.pump(Duration::from_millis(20)).expect("b pump tiled");
+        assert!(b.key_events().is_empty(), "{label} leaked key");
+    }
+
+    // Floating windows respect alter_zorder top/bottom on the focused window.
+    let state = sess.ctl("omarchy-state");
+    let id_a = state_window_id(&state, &key_a);
+    let id_b = state_window_id(&state, &key_b);
+    for id in [id_a, id_b] {
+        assert!(
+            sess.ctl(&format!("omarchy-toggle-float {id}"))
+                .starts_with("ok"),
+            "float window {id}"
+        );
+    }
+    assert_eq!(
+        sess.ctl(&format!("omarchy-focus-window {id_a}")).trim_end(),
+        format!("ok wm-focus-window {id_a}")
+    );
+    wait_status(&sess, "focus a floating", |s| {
+        s.get("wm_focus") == Some(&key_a)
+    });
+    let order = |sess: &SessionProc| -> Vec<String> {
+        parse_wm_layout(&sess.status())
+            .expect("layout")
+            .iter()
+            .map(|e| e.key())
+            .collect()
+    };
+    assert_eq!(order(&sess), vec![key_a.clone(), key_b.clone()]);
+    let before = sess.status();
+    let commands = status_u64(&before, "wm_commands");
+    key_chord(&mut broker, MOD_SUPER | MOD_ALT, KEY_A);
+    let after = wait_status(&sess, "floating alter_zorder_top", |s| {
+        status_u64(s, "wm_commands") == commands + 1
+    });
+    assert_eq!(
+        parse_wm_layout(&after)
+            .unwrap()
+            .iter()
+            .map(|e| e.key())
+            .collect::<Vec<_>>(),
+        vec![key_b.clone(), key_a.clone()]
+    );
+    assert_eq!(after["wm_focus"], key_a);
+    a.pump(Duration::from_millis(20)).expect("a pump top");
+    assert_eq!(a.key_events().len(), a_keys, "alter_zorder_top leaked key");
+    let before = sess.status();
+    let commands = status_u64(&before, "wm_commands");
+    key_chord(&mut broker, MOD_SUPER | MOD_ALT, KEY_B);
+    let after = wait_status(&sess, "floating alter_zorder_bottom", |s| {
+        status_u64(s, "wm_commands") == commands + 1
+    });
+    assert_eq!(
+        parse_wm_layout(&after)
+            .unwrap()
+            .iter()
+            .map(|e| e.key())
+            .collect::<Vec<_>>(),
+        vec![key_a.clone(), key_b.clone()]
+    );
+    assert_eq!(after["wm_focus"], key_a);
+    a.pump(Duration::from_millis(20)).expect("a pump bottom");
+    assert_eq!(
+        a.key_events().len(),
+        a_keys,
+        "alter_zorder_bottom leaked key"
+    );
+
+    // Three floating windows prove shared-chord declaration order: ALT+TAB
+    // focuses next then raises; ALT+SHIFT+TAB lowers the old active then
+    // focuses previous.
+    let mut c = WmFixtureClient::connect(&sess.socket_path, true).expect("connect c");
+    c.commit_solid(COL_C, 320, 240, T).expect("c commit");
+    let (_, layout) = wait_layout(&sess, |l| l.len() == 3, "three windows");
+    let key_c = layout
+        .iter()
+        .find(|e| e.key() != key_a && e.key() != key_b)
+        .expect("c key")
+        .key();
+    let state = sess.ctl("omarchy-state");
+    let id_c = state_window_id(&state, &key_c);
+    assert!(
+        sess.ctl(&format!("omarchy-toggle-float {id_c}"))
+            .starts_with("ok"),
+        "float window c"
+    );
+    assert_eq!(
+        sess.ctl(&format!("omarchy-focus-window {id_a}")).trim_end(),
+        format!("ok wm-focus-window {id_a}")
+    );
+    wait_status(&sess, "focus a sequences", |s| {
+        s.get("wm_focus") == Some(&key_a)
+    });
+    assert_eq!(
+        order(&sess),
+        vec![key_a.clone(), key_b.clone(), key_c.clone()]
+    );
+    let before = sess.status();
+    let commands = status_u64(&before, "wm_commands");
+    key_chord(&mut broker, MOD_ALT, KEY_TAB);
+    let after = wait_status(&sess, "ALT+TAB ordered sequence", |s| {
+        status_u64(s, "wm_commands") == commands + 2
+    });
+    assert_eq!(
+        parse_wm_layout(&after)
+            .unwrap()
+            .iter()
+            .map(|e| e.key())
+            .collect::<Vec<_>>(),
+        vec![key_a.clone(), key_c.clone(), key_b.clone()]
+    );
+    assert_eq!(after["wm_focus"], key_b);
+    a.pump(Duration::from_millis(20)).expect("a pump alt-tab");
+    b.pump(Duration::from_millis(20)).expect("b pump alt-tab");
+    c.pump(Duration::from_millis(20)).expect("c pump alt-tab");
+    assert_eq!(a.key_events().len(), a_keys, "ALT+TAB leaked key to a");
+    assert!(b.key_events().is_empty(), "ALT+TAB leaked key to b");
+    assert!(c.key_events().is_empty(), "ALT+TAB leaked key to c");
+
+    let before = sess.status();
+    let commands = status_u64(&before, "wm_commands");
+    key_chord(&mut broker, MOD_ALT | MOD_SHIFT, KEY_TAB);
+    let after = wait_status(&sess, "ALT+SHIFT+TAB ordered sequence", |s| {
+        status_u64(s, "wm_commands") == commands + 2
+    });
+    assert_eq!(
+        parse_wm_layout(&after)
+            .unwrap()
+            .iter()
+            .map(|e| e.key())
+            .collect::<Vec<_>>(),
+        vec![key_b.clone(), key_a.clone(), key_c.clone()]
+    );
+    assert_eq!(after["wm_focus"], key_c);
+    a.pump(Duration::from_millis(20)).expect("a pump shift-tab");
+    b.pump(Duration::from_millis(20)).expect("b pump shift-tab");
+    c.pump(Duration::from_millis(20)).expect("c pump shift-tab");
+    assert_eq!(
+        a.key_events().len(),
+        a_keys,
+        "ALT+SHIFT+TAB leaked key to a"
+    );
+    assert!(b.key_events().is_empty(), "ALT+SHIFT+TAB leaked key to b");
+    assert!(c.key_events().is_empty(), "ALT+SHIFT+TAB leaked key to c");
     sess.quit();
 }
 

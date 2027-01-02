@@ -2096,13 +2096,13 @@ fn whole_deployment_performance_baseline_court() {
     wait_lua_configured(
         &sess,
         &mut lua,
-        (1, 232, 86, 95, 51),
+        (1, 242, 96, 95, 51),
         "pinned Omarchy Lua config for performance baseline",
     );
     wait_log_contains(&lua_log, "event ready", STEP_BOUND, "Lua adapter ready");
     let lua_startup_ns = t_lua.elapsed().as_nanos() as u64;
     let install_line =
-        "event install_ok reload=0 gen=1 records=232 native=86 aliases=95 skipped=20 duplicate_shadows=0 globals=51";
+        "event install_ok reload=0 gen=1 records=242 native=96 aliases=95 skipped=8 duplicate_shadows=0 globals=51";
     wait_log_contains(&lua_log, install_line, STEP_BOUND, "pinned install summary");
     assert_eq!(
         lua.log_text()
@@ -3010,8 +3010,8 @@ fn whole_deployment_performance_baseline_court() {
                 s.get("bindings_generation") == Some(&generation_expected.to_string())
                     && s.get("bindings_installed").map(String::as_str) == Some("1")
                     && s.get("bindings_mode").map(String::as_str) == Some("configured")
-                    && s.get("bindings_records").map(String::as_str) == Some("232")
-                    && s.get("bindings_native").map(String::as_str) == Some("86")
+                    && s.get("bindings_records").map(String::as_str) == Some("242")
+                    && s.get("bindings_native").map(String::as_str) == Some("96")
                     && s.get("bindings_aliases").map(String::as_str) == Some("95")
                     && s.get("bindings_globals").map(String::as_str) == Some("51")
                     && s.get("bindings_rejected").map(String::as_str) == Some("0")
@@ -3028,7 +3028,7 @@ fn whole_deployment_performance_baseline_court() {
     wait_log_contains(
         &lua_log,
         &format!(
-            "event install_ok reload=1 gen={} records=232 native=86 aliases=95 skipped=20 duplicate_shadows=0 globals=51",
+            "event install_ok reload=1 gen={} records=242 native=96 aliases=95 skipped=8 duplicate_shadows=0 globals=51",
             reload_generations[RELOAD_SAMPLES - 1]
         ),
         STEP_BOUND,
@@ -3142,7 +3142,7 @@ fn whole_deployment_performance_baseline_court() {
     put(
         "oracle_config_detail",
         &format!(
-            "adapter=pikes-compat-lua+lua-5.5.1 records=232 native=86 aliases=95 globals=51 skipped=20 startup_stubs={stub_count_initial} startup_stubs_once=true"
+            "adapter=pikes-compat-lua+lua-5.5.1 records=242 native=96 aliases=95 globals=51 skipped=8 startup_stubs={stub_count_initial} startup_stubs_once=true"
         ),
     );
     put("oracle_adapters", "PASS");
@@ -3174,7 +3174,7 @@ fn whole_deployment_performance_baseline_court() {
     put(
         "oracle_reload_detail",
         &format!(
-            "samples={RELOAD_SAMPLES} final_generation={reload_generation_final} records=232 native=86 aliases=95 globals=51 startup_replay=false"
+            "samples={RELOAD_SAMPLES} final_generation={reload_generation_final} records=242 native=96 aliases=95 globals=51 startup_replay=false"
         ),
     );
     put("oracle_capture", "PASS");
@@ -3647,7 +3647,7 @@ fn whole_deployment_performance_baseline_court() {
         "hyprland_reference=BLOCKED reason=no authorized pinned reference image; paired comparison BLOCKED; no physical display or input-to-photon claim\n",
     );
     human.push_str(&format!(
-        "versions: gtk3={gtk_version} foot={foot_version} lua={lua_version}; pinned Omarchy config {PINNED_CONFIG} (records=232 native=86 aliases=95 globals=51 skipped=20; startup stubs={stub_count_initial} once)\n"
+        "versions: gtk3={gtk_version} foot={foot_version} lua={lua_version}; pinned Omarchy config {PINNED_CONFIG} (records=242 native=96 aliases=95 globals=51 skipped=8; startup stubs={stub_count_initial} once)\n"
     ));
     human.push_str(&format!(
         "oracles: config=PASS adapters=PASS geometry=PASS frame=PASS input=PASS reload=PASS capture=PASS pixel_traffic=PASS; pids=[{pid_set}]; cleanup=reaped\n"

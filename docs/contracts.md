@@ -16804,3 +16804,39 @@ IPC request coverage baseline (D224)
   (`tests/session_env.rs::adapter_exec_cmd_placement_maps_float_size_special_and_focus`),
   pinned real-Lua court (7/0) and full default suite (1,311/0/61) evidence in
   `docs/evidence.md` D313; consumer inventory Q61 Implemented.
+
+## 156. Recovered stock binding vocabulary and shared-chord sequences (D314)
+
+- **Native bindings.** Closed native action tokens add `focus_monitor_next`,
+  `focus_monitor_prev` (`WmCommand::FocusMonitorRelative(±1)`),
+  `move_to_monitor:left|right|up|down`
+  (`WmCommand::MoveWorkspaceToMonitor`),
+  `move_window_to_monitor:left|right|up|down`
+  (`WmCommand::MoveWindowToMonitor`), `alter_zorder_top` and
+  `alter_zorder_bottom` (existing `WmCommand::AlterZorder { window: None, top }`).
+  Monitor/workspace moves are single-output identity commands: they consume the
+  bound chord (never leak the key to the focused client), keep WM state,
+  layout and focus unchanged, and retain step/direction for future multi-output
+  routing. Z-order keeps existing focused-window semantics (floating windows
+  raise/lower; tiled/fullscreen unchanged).
+- **Sequences.** Two to four single native command tokens joined by `+`
+  (`focus_next+alter_zorder_top`, `alter_zorder_bottom+focus_prev`) form one
+  `BindingAction::NativeSequence`, preserving pinned declaration order when
+  multiple bindings share a chord. Authority validates every member, rejects
+  empty parts, fewer than two or more than four commands and interactive
+  drag/resize inside a sequence, counts a sequence as one native record, and
+  executes its commands in order. Locked and repeating treatment matches
+  native commands. `window_drag`/`window_resize` remain single-token actions.
+- **Adapter/shim.** `NativeAction`/`WireAction::NativeSequence` and
+  `translate` combine duplicate native bindings in declaration order (overflow
+  >4 fails closed with `native_sequence_overflow`); non-native duplicate
+  shadowing and `duplicate_shadows` semantics are unchanged. The Lua shim
+  accepts only the exact pinned stock forms for these 12 binds
+  (`o.workspaces.move_to_monitor/move_window_to_monitor("l|r|u|d")`, focus
+  monitor `+1`/`-1`, `bring_to_top()`, `alter_zorder({ mode })`); all other
+  shapes remain explicit unsupported categories. Pinned stock result: 242
+  installed records (native 96, aliases 95, globals 51), 8 virtual switch binds
+  explicitly skipped (`keys_unsupported:8`), duplicate_shadows 0.
+- **Evidence.** See `docs/evidence.md` D314 and `docs/decisions.md` D314
+  (unit, protocol/shim, real synthetic-input integration, full default suite
+  1,316/0/61, real-Lua court 7/0, budget PASS, audit PASS).

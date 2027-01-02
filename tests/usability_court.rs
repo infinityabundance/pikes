@@ -2577,8 +2577,8 @@ fn everyday_real_application_usability_court_summary() {
             s.get("adapter_connected").map(String::as_str) == Some("1")
                 && s.get("bindings_installed").map(String::as_str) == Some("1")
                 && status_u64(s, "bindings_generation") == 1
-                && status_u64(s, "bindings_records") == 232
-                && status_u64(s, "bindings_native") == 86
+                && status_u64(s, "bindings_records") == 242
+                && status_u64(s, "bindings_native") == 96
                 && status_u64(s, "bindings_aliases") == 95
                 && status_u64(s, "bindings_globals") == 51
                 && s.get("bindings_rejected").map(String::as_str) == Some("0")
@@ -2588,14 +2588,14 @@ fn everyday_real_application_usability_court_summary() {
     );
     wait_adapter_log(
         &mut adapter,
-        "event install_ok reload=0 gen=1 records=232 native=86 aliases=95 skipped=20 duplicate_shadows=0 globals=51",
+        "event install_ok reload=0 gen=1 records=242 native=96 aliases=95 skipped=8 duplicate_shadows=0 globals=51",
         "pinned Omarchy install summary",
     );
     assert_startup_stubs(&fx);
     assert_eq!(initial["adapter_installs_ok"], "1");
     assert_eq!(initial["adapter_installs_rejected"], "0");
     lines.push(
-        "scenario=omarchy_pinned_install result=PASS adapter=pikes-compat-lua+lua-5.5.1 records=232 native=86 aliases=95 globals=51 skipped=20 rejected=0 action_universal_paste=installed".to_string(),
+        "scenario=omarchy_pinned_install result=PASS adapter=pikes-compat-lua+lua-5.5.1 records=242 native=96 aliases=95 globals=51 skipped=8 rejected=0 action_universal_paste=installed".to_string(),
     );
 
     let mut broker_b = InputBroker::connect(&sess_b);
@@ -2696,8 +2696,8 @@ fn everyday_real_application_usability_court_summary() {
     .expect("resized foot pixel boundary oracle");
     let st = sess_b.status();
     assert_eq!(st["bindings_generation"], "1");
-    assert_eq!(st["bindings_records"], "232");
-    assert_eq!(st["bindings_native"], "86");
+    assert_eq!(st["bindings_records"], "242");
+    assert_eq!(st["bindings_native"], "96");
     broker_b.modifiers(MOD_SUPER, 0, 0, 0);
     broker_b.tap(KEY_EQUAL);
     broker_b.modifiers(0, 0, 0, 0);
@@ -2816,7 +2816,7 @@ fn everyday_real_application_usability_court_summary() {
     assert!(untoggle.starts_with("ok"), "unfloat drag foot: {untoggle}");
     pinned_resize_layout(12, 141, 167, 141);
     lines.push(format!(
-        "scenario=omarchy_pointer_drag_resize result=PASS claim=pikes_only real=foot-{foot_version} bindings=SUPER+mouse:272/273 super_drag=true border_grab_area=2+8 border_resize=true inside_right_no_resize=true release_exact_rect=true float_roundtrip=true records=232 native=86"
+        "scenario=omarchy_pointer_drag_resize result=PASS claim=pikes_only real=foot-{foot_version} bindings=SUPER+mouse:272/273 super_drag=true border_grab_area=2+8 border_resize=true inside_right_no_resize=true release_exact_rect=true float_roundtrip=true records=242 native=96"
     ));
 
     // --- D198: stock window grouping via real pinned config bindings ---
@@ -2975,10 +2975,10 @@ fn everyday_real_application_usability_court_summary() {
     .expect("foot windows retired");
     wait_quiet(&sess_b, "post-resize foot retirement");
     lines.push(format!(
-        "scenario=omarchy_keyboard_resize result=PASS app=foot-{foot_version} bindings=SUPER+code:20/21 input=trusted-source before=12+141,167+141 resized=12+41,67+241 restored=12+141,167+141 pixel_oracle=background_gap_swap bindings_generation=1 records=232 native=86"
+        "scenario=omarchy_keyboard_resize result=PASS app=foot-{foot_version} bindings=SUPER+code:20/21 input=trusted-source before=12+141,167+141 resized=12+41,67+241 restored=12+141,167+141 pixel_oracle=background_gap_swap bindings_generation=1 records=242 native=96"
     ));
     lines.push(format!(
-        "scenario=window_grouping result=PASS claim=pikes_only adapter=pikes-compat-lua+lua-5.5.1 bindings=SUPER+G,SUPER+ALT+G,SUPER+ALT+ARROWS/1/2/TAB,SUPER+ALT+SHIFT+TAB,SUPER+CTRL+ARROWS input=trusted-source real=foot-{foot_version} geometry_grouped=12,12,296x216 geometry_split=12+141,167+141 active_member_oracle=foot_a/foot_b pixel_oracle=background_gap_swap worker_kill_preserved=true worker_pid_changed=true frame_exact=true bindings_generation=1 records=232 native=86 ms={group_ms}"
+        "scenario=window_grouping result=PASS claim=pikes_only adapter=pikes-compat-lua+lua-5.5.1 bindings=SUPER+G,SUPER+ALT+G,SUPER+ALT+ARROWS/1/2/TAB,SUPER+ALT+SHIFT+TAB,SUPER+CTRL+ARROWS input=trusted-source real=foot-{foot_version} geometry_grouped=12,12,296x216 geometry_split=12+141,167+141 active_member_oracle=foot_a/foot_b pixel_oracle=background_gap_swap worker_kill_preserved=true worker_pid_changed=true frame_exact=true bindings_generation=1 records=242 native=96 ms={group_ms}"
     ));
     lines.push(
         "scenario=window_grouping_visual result=SKIP reason=group titlebar/groupbar decoration, animations and plugin hooks are not rendered; bounded authority membership, active member, focus, layout and pixels are verified claim=pikes_only".to_string(),
@@ -3155,7 +3155,7 @@ fn everyday_real_application_usability_court_summary() {
     assert_eq!(st_after_foot["keys_down"], "0");
     assert_eq!(st_after_foot["modifiers_active"], "0");
     assert_eq!(st_after_foot["adapter_key_pending"], "0");
-    assert_eq!(st_after_foot["bindings_records"], "232");
+    assert_eq!(st_after_foot["bindings_records"], "242");
     assert_eq!(st_after_foot["bindings_aliases"], "95");
     let key_state_log = adapter.log_text();
     for needle in [

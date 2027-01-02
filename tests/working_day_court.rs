@@ -3626,12 +3626,12 @@ fn run_main_working_day(lines: &mut Vec<String>) {
     wait_lua_configured(
         &sess,
         &mut lua,
-        (1, 232, 86, 95, 51),
+        (1, 242, 96, 95, 51),
         "pinned Omarchy Lua config for working day",
     );
     wait_log_contains(
         &lua_log,
-        "event install_ok reload=0 gen=1 records=232 native=86 aliases=95 skipped=20 duplicate_shadows=0 globals=51",
+        "event install_ok reload=0 gen=1 records=242 native=96 aliases=95 skipped=8 duplicate_shadows=0 globals=51",
         "pinned Omarchy install summary",
     );
     wait_startup_stubs(&lua_fx);
@@ -4377,7 +4377,7 @@ fn run_main_working_day(lines: &mut Vec<String>) {
     );
     assert_eq!(clipboard_status["keys_down"], "0");
     assert_eq!(clipboard_status["modifiers_active"], "0");
-    assert_eq!(clipboard_status["bindings_records"], "232");
+    assert_eq!(clipboard_status["bindings_records"], "242");
     assert_eq!(clipboard_status["bindings_aliases"], "95");
     let lua_clip_log = fs::read_to_string(&lua_log).unwrap_or_default();
     for needle in [
@@ -5242,8 +5242,8 @@ fn run_main_working_day(lines: &mut Vec<String>) {
     .expect("resized foot pixel boundary oracle");
     let resize_status = sess.status();
     assert_eq!(resize_status["bindings_generation"], "1");
-    assert_eq!(resize_status["bindings_records"], "232");
-    assert_eq!(resize_status["bindings_native"], "86");
+    assert_eq!(resize_status["bindings_records"], "242");
+    assert_eq!(resize_status["bindings_native"], "96");
     shortcut(&sess, MOD_SUPER, KEY_EQUAL);
     let after_resize = sess.wait_status(
         |s| {
@@ -5373,7 +5373,7 @@ fn run_main_working_day(lines: &mut Vec<String>) {
     );
     assert_focus_invariants(&sess, "window moved back to ws1");
     lines.push(format!(
-        "scenario=window_management_day result=PASS claim=pikes_only clients=2 real=foot-{foot_version} tile_split_focus_swap=true maximize_fullscreen=true workspace_nav_and_move=true keyboard_resize=12+41,67+241->12+141,167+141 pixel_oracle=background_gap_swap focus_remembered_visible=true bindings_generation=1 records=232 native=86 ms={}",
+        "scenario=window_management_day result=PASS claim=pikes_only clients=2 real=foot-{foot_version} tile_split_focus_swap=true maximize_fullscreen=true workspace_nav_and_move=true keyboard_resize=12+41,67+241->12+141,167+141 pixel_oracle=background_gap_swap focus_remembered_visible=true bindings_generation=1 records=242 native=96 ms={}",
         t_wm.elapsed().as_millis()
     ));
 
@@ -5532,7 +5532,7 @@ fn run_main_working_day(lines: &mut Vec<String>) {
     );
     assert_eq!(terminal_rx_bytes(&foot_a.proof).len(), ga_start + 3);
     lines.push(format!(
-        "scenario=window_grouping result=PASS claim=pikes_only adapter=pikes-compat-lua+lua-5.5.1 bindings=SUPER+G,SUPER+ALT+G,SUPER+ALT+ARROWS/1/2/TAB,SUPER+ALT+SHIFT+TAB real=foot-{foot_version} geometry_grouped=12,12,296x216 geometry_split=12+141,167+141 active_member_oracle=foot_a/foot_b pixel_oracle=background_gap_swap worker_kill_preserved=true worker_pid_changed=true frame_exact=true bindings_generation=1 records=232 native=86 ms={}",
+        "scenario=window_grouping result=PASS claim=pikes_only adapter=pikes-compat-lua+lua-5.5.1 bindings=SUPER+G,SUPER+ALT+G,SUPER+ALT+ARROWS/1/2/TAB,SUPER+ALT+SHIFT+TAB real=foot-{foot_version} geometry_grouped=12,12,296x216 geometry_split=12+141,167+141 active_member_oracle=foot_a/foot_b pixel_oracle=background_gap_swap worker_kill_preserved=true worker_pid_changed=true frame_exact=true bindings_generation=1 records=242 native=96 ms={}",
         t_group.elapsed().as_millis()
     ));
     lines.push(
@@ -6064,7 +6064,7 @@ hl.window_rule({ match = { tag = \"d234-share\" }, no_screen_share = false })\n"
     lua.send_line("reload");
     wait_log_contains(
         &lua_log,
-        "event install_ok reload=1 gen=2 records=232 native=86 aliases=95 skipped=20 duplicate_shadows=0 globals=51",
+        "event install_ok reload=1 gen=2 records=242 native=96 aliases=95 skipped=8 duplicate_shadows=0 globals=51",
         "rule config install",
     );
     sess.wait_status(
@@ -7275,7 +7275,7 @@ hl.on("window.destroy", function(window) end)
     lua.send_line("reload");
     wait_log_contains(
         &lua_log,
-        "event install_ok reload=1 gen=4 records=232 native=86 aliases=95 skipped=20 duplicate_shadows=0 globals=51",
+        "event install_ok reload=1 gen=4 records=242 native=96 aliases=95 skipped=8 duplicate_shadows=0 globals=51",
         "D201 pinned config install",
     );
     sess.wait_status(
@@ -8219,7 +8219,7 @@ hl.on("window.destroy", function(window) end)
     lua.send_line("reload");
     wait_log_contains(
         &lua_log,
-        "event install_ok reload=1 gen=5 records=232 native=86 aliases=95 skipped=20 duplicate_shadows=0 globals=51",
+        "event install_ok reload=1 gen=5 records=242 native=96 aliases=95 skipped=8 duplicate_shadows=0 globals=51",
         "D201 window-opaque config install",
     );
     sess.wait_status(
@@ -8374,7 +8374,7 @@ hl.on("window.destroy", function(window) end)
     lua.send_line("reload");
     wait_log_contains(
         &lua_log,
-        "event install_ok reload=1 gen=6 records=232 native=86 aliases=95 skipped=20 duplicate_shadows=0 globals=51",
+        "event install_ok reload=1 gen=6 records=242 native=96 aliases=95 skipped=8 duplicate_shadows=0 globals=51",
         "D209 pinned config install",
     );
     sess.wait_status(
@@ -8934,7 +8934,7 @@ hl.on("window.destroy", function(window) end)
     );
     wait_log_contains(
         &lua_log,
-        "event install_ok reload=1 gen=7 records=232 native=86 aliases=95 skipped=20 duplicate_shadows=0 globals=51",
+        "event install_ok reload=1 gen=7 records=242 native=96 aliases=95 skipped=8 duplicate_shadows=0 globals=51",
         "D210 floating reload install",
     );
     wait_until(
@@ -10497,7 +10497,7 @@ fn run_shell_working_day(lines: &mut Vec<String>, lines_static: &mut Vec<String>
     wait_lua_configured(
         &sess,
         &mut lua,
-        (1, 232, 86, 95, 51),
+        (1, 242, 96, 95, 51),
         "pinned Omarchy Lua config for shell working day",
     );
     wait_log_contains(&lua_log, "event ready", "Lua adapter ready");
@@ -10505,7 +10505,7 @@ fn run_shell_working_day(lines: &mut Vec<String>, lines_static: &mut Vec<String>
     assert_eq!(
         lua.log_text()
             .lines()
-            .filter(|line| line.contains("event install_ok reload=0 gen=1 records=232 native=86 aliases=95 skipped=20 duplicate_shadows=0 globals=51"))
+            .filter(|line| line.contains("event install_ok reload=0 gen=1 records=242 native=96 aliases=95 skipped=8 duplicate_shadows=0 globals=51"))
             .count(),
         1
     );
@@ -10534,8 +10534,8 @@ fn run_shell_working_day(lines: &mut Vec<String>, lines_static: &mut Vec<String>
     let shell_pid = shell.pid;
     assert_eq!(shell_status["global_shortcuts"], "46");
     assert_eq!(shell_status["bindings_mode"], "configured");
-    assert_eq!(shell_status["bindings_records"], "232");
-    assert_eq!(shell_status["bindings_native"], "86");
+    assert_eq!(shell_status["bindings_records"], "242");
+    assert_eq!(shell_status["bindings_native"], "96");
     assert_eq!(shell_status["bindings_aliases"], "95");
     assert_eq!(shell_status["bindings_globals"], "51");
     assert_eq!(shell_status["bindings_rejected"], "0");
@@ -10609,7 +10609,7 @@ fn run_shell_working_day(lines: &mut Vec<String>, lines_static: &mut Vec<String>
         .is_some_and(|kinds| kinds.iter().any(|kind| kind.as_str() == Some("overlay"))));
 
     lines.push(format!(
-        "scenario=shell_baseline result=PASS claim=pikes_only shell=unmodified-omarchy-shell path={REAL_SHELL_PATH} quickshell={quickshell_version} layers=5 bar_dock_panel_geometry_exact=true usable_area=0,26,320,214 theme={} plugins={} ping=ok global_shortcuts=46 bindings=232/86/95/51 ms={}",
+        "scenario=shell_baseline result=PASS claim=pikes_only shell=unmodified-omarchy-shell path={REAL_SHELL_PATH} quickshell={quickshell_version} layers=5 bar_dock_panel_geometry_exact=true usable_area=0,26,320,214 theme={} plugins={} ping=ok global_shortcuts=46 bindings=242/96/95/51 ms={}",
         theme.bg_hex,
         plugin_entries.len(),
         t_shell_start.elapsed().as_millis()
@@ -10789,7 +10789,7 @@ fn run_shell_working_day(lines: &mut Vec<String>, lines_static: &mut Vec<String>
         (OUTPUT_WIDTH, OUTPUT_HEIGHT)
     );
     assert_eq!(open_status["global_shortcuts"], "46");
-    assert_eq!(open_status["bindings_records"], "232");
+    assert_eq!(open_status["bindings_records"], "242");
     let open_pixels = wait_stable_pixels(
         &sess,
         1,
@@ -11927,7 +11927,7 @@ fn run_shell_working_day(lines: &mut Vec<String>, lines_static: &mut Vec<String>
         T,
         "stock paste script GTK state released",
     );
-    assert_eq!(gtk_status["bindings_records"], "232");
+    assert_eq!(gtk_status["bindings_records"], "242");
     assert_eq!(gtk_status["bindings_aliases"], "95");
 
     // Locked refusal: the stock script still exits 0 (hyprctl error is
@@ -12026,7 +12026,7 @@ fn run_shell_working_day(lines: &mut Vec<String>, lines_static: &mut Vec<String>
     assert_eq!(paste_recovered["adapter_connected"], "1");
     assert_eq!(paste_recovered["adapter_action_installed"], "1");
     assert_eq!(paste_recovered["bindings_generation"], base_gen.to_string());
-    assert_eq!(paste_recovered["bindings_records"], "232");
+    assert_eq!(paste_recovered["bindings_records"], "242");
     assert_eq!(
         paste_recovered["active_connection_ids"],
         pre_paste_connections
@@ -12105,7 +12105,7 @@ fn run_shell_working_day(lines: &mut Vec<String>, lines_static: &mut Vec<String>
         T,
         "stock paste final state released",
     );
-    assert_eq!(paste_status["bindings_records"], "232");
+    assert_eq!(paste_status["bindings_records"], "242");
     assert_eq!(paste_status["bindings_aliases"], "95");
     synth_key(&sess, KEY_Z);
     wait_terminal_suffix(
@@ -13400,15 +13400,15 @@ fn run_shell_working_day(lines: &mut Vec<String>, lines_static: &mut Vec<String>
     wait_log_contains(
         &lua_log,
         &format!(
-            "event install_ok reload=1 gen={gen_d6_restore} records=232 native=86 aliases=95 skipped=20 duplicate_shadows=0 globals=51"
+            "event install_ok reload=1 gen={gen_d6_restore} records=242 native=96 aliases=95 skipped=8 duplicate_shadows=0 globals=51"
         ),
         "restored pinned config install",
     );
     let restored = sess.wait_status(
         |s| {
             s.get("bindings_generation") == Some(&gen_d6_restore.to_string())
-                && s.get("bindings_records") == Some(&"232".to_string())
-                && s.get("bindings_native") == Some(&"86".to_string())
+                && s.get("bindings_records") == Some(&"242".to_string())
+                && s.get("bindings_native") == Some(&"96".to_string())
                 && s.get("bindings_aliases") == Some(&"95".to_string())
                 && s.get("bindings_globals") == Some(&"51".to_string())
         },
@@ -13420,7 +13420,7 @@ fn run_shell_working_day(lines: &mut Vec<String>, lines_static: &mut Vec<String>
     assert_eq!(ping_after.stdout.trim(), "ok");
     shell.assert_alive("lua adapter reload");
     lines.push(format!(
-        "scenario=lua_adapter_reload result=PASS claim=pikes_only adapter=pikes-compat-lua+lua-5.5.1 valid_reload_gen={gen_d6_valid} records=3 native=2 aliases=1 alias_executed=true malformed_lua_error=true last_known_good_retained=true restore_gen={gen_d6_restore} records=232 native=86 aliases=95 globals=51 shell_alive=true ms={}",
+        "scenario=lua_adapter_reload result=PASS claim=pikes_only adapter=pikes-compat-lua+lua-5.5.1 valid_reload_gen={gen_d6_valid} records=3 native=2 aliases=1 alias_executed=true malformed_lua_error=true last_known_good_retained=true restore_gen={gen_d6_restore} records=242 native=96 aliases=95 globals=51 shell_alive=true ms={}",
         t_reload.elapsed().as_millis()
     ));
 
@@ -13579,14 +13579,14 @@ fn run_shell_working_day(lines: &mut Vec<String>, lines_static: &mut Vec<String>
     wait_log_contains(
         &lua_log,
         &format!(
-            "event install_ok reload=1 gen={gen_d6b_restore} records=232 native=86 aliases=95 skipped=20 duplicate_shadows=0 globals=51"
+            "event install_ok reload=1 gen={gen_d6b_restore} records=242 native=96 aliases=95 skipped=8 duplicate_shadows=0 globals=51"
         ),
         "hyprctl restored pinned install",
     );
     sess.wait_status(
         |s| {
             s.get("bindings_generation") == Some(&gen_d6b_restore.to_string())
-                && s.get("bindings_records") == Some(&"232".to_string())
+                && s.get("bindings_records") == Some(&"242".to_string())
                 && s.get("adapter_reloads_ok") == Some(&(base_reloads + 2).to_string())
                 && s.get("adapter_config_error") == Some(&"-".to_string())
         },
@@ -13613,7 +13613,7 @@ fn run_shell_working_day(lines: &mut Vec<String>, lines_static: &mut Vec<String>
     );
     shell.assert_alive("hyprctl reload transaction");
     lines.push(format!(
-        "scenario=hyprctl_reload result=PASS claim=pikes_only shim=private_path_hyprctl adapter=pikes-compat-lua+lua-5.5.1 valid_reload_gen={gen_d6b_valid} records=3 native=2 aliases=1 alias_executed=true malformed_lua_error=true last_known_good_retained=true configerrors_clean=true malformed_configerrors=lua_error restore_gen={gen_d6b_restore} records=232 native=86 aliases=95 globals=51 instance_zero=true instance_match=true instance_wrong_bounded=true shell_alive=true ms={}",
+        "scenario=hyprctl_reload result=PASS claim=pikes_only shim=private_path_hyprctl adapter=pikes-compat-lua+lua-5.5.1 valid_reload_gen={gen_d6b_valid} records=3 native=2 aliases=1 alias_executed=true malformed_lua_error=true last_known_good_retained=true configerrors_clean=true malformed_configerrors=lua_error restore_gen={gen_d6b_restore} records=242 native=96 aliases=95 globals=51 instance_zero=true instance_match=true instance_wrong_bounded=true shell_alive=true ms={}",
         t_hypr_reload.elapsed().as_millis()
     ));
 
