@@ -113,14 +113,6 @@ fn valid_metadata(value: &str, max_bytes: usize, allow_empty: bool) -> bool {
             .all(|byte| byte == b' ' || byte.is_ascii_graphic())
 }
 
-fn realtime_timestamp() -> (u32, u32, u32) {
-    let elapsed = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default();
-    let secs = elapsed.as_secs();
-    ((secs >> 32) as u32, secs as u32, elapsed.subsec_nanos())
-}
-
 impl SessionState {
     fn global_shortcut_capacity_allowed(
         &self,
@@ -218,7 +210,11 @@ impl SessionState {
         let Some((app_id, name)) = global_target_parts(target) else {
             return false;
         };
-        let (sec_hi, sec_lo, nsec) = realtime_timestamp();
+        let elapsed = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default();
+        let secs = elapsed.as_secs();
+        let (sec_hi, sec_lo, nsec) = ((secs >> 32) as u32, secs as u32, elapsed.subsec_nanos());
         let mut matched = false;
         for shortcut in &self.global_shortcuts.shortcuts {
             if shortcut.app_id != app_id || shortcut.shortcut_id != name {

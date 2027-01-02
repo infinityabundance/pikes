@@ -176,7 +176,10 @@ impl PresentedStats {
 impl LayerMeta {
     /// Checked pixel bytes for one layer under an explicit snapshot class.
     pub fn pixel_len_for(&self, class: SnapshotClass) -> Option<usize> {
-        if self.format.bytes_per_pixel() != 4 {
+        if !matches!(
+            self.format,
+            crate::core::PixelFormat::Argb8888 | crate::core::PixelFormat::Xrgb8888
+        ) {
             return None;
         }
         class.limit_for(self.width, self.height)

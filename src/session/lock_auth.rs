@@ -24,17 +24,6 @@ impl SessionState {
         peer_matches_trusted_executable(&self.config.trusted_lockers, pid_raw, uid)
     }
 
-    /// True only when the peer PID's process group (`/proc/<pid>/stat` field 5)
-    /// equals the live session-exec child explicitly marked as the
-    /// locker-launcher role. Any `/proc`/parse error, dead/stale role group or
-    /// absent mark fails closed.
-    fn peer_in_locker_launcher_group(&self, pid_raw: i32) -> bool {
-        let Some(pgrp) = super::trust::peer_process_group(pid_raw) else {
-            return false;
-        };
-        self.session_exec.has_live_locker_group(pgrp)
-    }
-
     pub(super) fn quarantine_blocks_lock_acceptance(&self) -> bool {
         if self.config.in_process_presenter {
             return false;
@@ -73,18 +62,6 @@ impl SessionState {
             })
     }
 
-    fn has_takeover_authorization(&self, pid: u32, uid: u32, now: Instant) -> bool {
-        self.takeover_authorization_index(pid, uid, now).is_some()
-    }
-
-    fn consume_takeover_authorization(&mut self, pid: u32, uid: u32, now: Instant) -> bool {
-        let Some(index) = self.takeover_authorization_index(pid, uid, now) else {
-            return false;
-        };
-        self.lock_takeover_authorizations.remove(index);
-        true
-    }
-
     /// Decide a session-lock request from verified peer identity/channel and
     /// current fail-closed lock state. Consumes a one-shot takeover
     /// authorization only when a takeover is actually accepted.
@@ -100,8 +77,9 @@ impl SessionState {
         let phase = self.lock_phase;
         self.session_exec.reap();
         let executable_trusted = self.peer_is_trusted_locker(pid_raw, uid);
-        let in_marked_session_group =
-            !channel_trusted && self.peer_in_locker_launcher_group(pid_raw);
+        let in_marked_session_group = !channel_trusted
+            && super::trust::peer_process_group(pid_raw)
+                .is_some_and(|pgrp| self.session_exec.has_live_locker_group(pgrp));
         let trusted =
             lock_peer_admitted(channel_trusted, executable_trusted, in_marked_session_group);
         if !trusted {
@@ -128,17 +106,17 @@ impl SessionState {
                     return LockRequestDecision::RejectUnauthorized;
                 }
                 let pid = pid_raw as u32;
-                if !self.has_takeover_authorization(pid, uid, now) {
+                if self.takeover_authorization_index(pid, uid, now).is_none() {
                     return LockRequestDecision::RejectTakeoverUnauthorized;
                 }
                 if self.quarantine_blocks_lock_acceptance() {
                     return LockRequestDecision::RejectQuarantine;
                 }
-                if self.consume_takeover_authorization(pid, uid, now) {
-                    LockRequestDecision::AcceptTakeover
-                } else {
-                    LockRequestDecision::RejectTakeoverUnauthorized
-                }
+                let Some(index) = self.takeover_authorization_index(pid, uid, now) else {
+                    return LockRequestDecision::RejectTakeoverUnauthorized;
+                };
+                self.lock_takeover_authorizations.remove(index);
+                LockRequestDecision::AcceptTakeover
             }
         }
     }

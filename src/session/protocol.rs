@@ -214,6 +214,52 @@ macro_rules! connection_global_dispatch {
     };
 }
 
+/// Dispatch a per-surface manager `get_*` request over `SurfaceObjectTable`:
+/// validate the live same-connection surface, attach the new object, report a
+/// duplicate on the manager and run an optional attach hook. Invalid surfaces
+/// leave the object inert; over-limit creations are inert.
+macro_rules! surface_object_manager_dispatch {
+    (
+        $manager:ty, $module:ident, $get:ident, $field:ident,
+        $error:expr, $message:expr,
+        |$object:ident| $on_attached:block $(,)?
+    ) => {
+        dispatch_request!(
+            $manager,
+            $module::Request,
+            super::ConnectionData,
+            |state, client, manager, request, data, _dh, data_init| {
+                let $module::Request::$get { id, surface } = request else {
+                    return;
+                };
+                let object = init_connection_data!(data_init, id, data.connection);
+                if !object.is_alive() {
+                    return;
+                }
+                let Some(key) = state.client_surface_key(&surface, client, data.connection) else {
+                    return;
+                };
+                match state
+                    .$field
+                    .records
+                    .attach(data.connection, key, object.id())
+                {
+                    SurfaceAttach::Duplicate => {
+                        if manager.is_alive() {
+                            manager.post_error($error, $message);
+                        }
+                    }
+                    SurfaceAttach::Attached => {
+                        let $object = &object;
+                        $on_attached
+                    }
+                    SurfaceAttach::Inert => {}
+                }
+            }
+        );
+    };
+}
+
 /// Dispatch a resource whose only request is `destroy` and whose removal is
 /// keyed by `(object id, connection)`.
 macro_rules! destroy_dispatch {

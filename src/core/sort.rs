@@ -31,8 +31,3 @@ pub(crate) fn sort_by_key<T, K: Ord, F: FnMut(&T) -> K>(items: &mut [T], mut key
 pub(crate) fn sort_surface_order_desc(items: &mut [(SurfaceKey, u64)]) {
     sort_by(items, |left, right| left.1 > right.1);
 }
-
-/// Sort `(SurfaceKey, creation_order)` pairs oldest-first, stably.
-pub(crate) fn sort_surface_order_asc(items: &mut [(SurfaceKey, u64)]) {
-    sort_by(items, |left, right| left.1 < right.1);
-}

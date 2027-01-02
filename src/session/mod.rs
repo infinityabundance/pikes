@@ -28,6 +28,7 @@ mod global_shortcuts;
 #[cfg(feature = "lab-hooks")]
 mod hooks;
 mod hyprland_mapping;
+mod hyprland_surface;
 mod idle;
 mod in_process;
 mod input_source;
@@ -136,7 +137,7 @@ use crate::core::presenter::{
     FallbackReason, PresenterFallback, PresenterOutcome, FALLBACK_MAX_CONSECUTIVE_FAILURES,
 };
 use crate::core::theme::{
-    parse_omarchy_colors, rgb_to_xrgb_bytes, xrgb_bytes_to_hex, ThemeColors, MAX_THEME_BYTES,
+    parse_omarchy_colors, rgb_to_xrgb_bytes, xrgb_bytes_to_hex, MAX_THEME_BYTES,
 };
 use crate::core::wm::{
     FullscreenMode, TileRect, Wm, WmCommand, MAX_WINDOW_OPACITY_MILLI, WORKSPACE_COUNT,
@@ -283,16 +284,12 @@ impl ControlConnection {
             capture_pending_journal: None,
             responded: false,
             accepted_at: now,
-            deadline: Self::deadline_after(now, now),
+            deadline: (now + CONTROL_IDLE_TIMEOUT).min(now + CONTROL_MAX_LIFETIME),
         }
     }
 
-    fn deadline_after(accepted_at: Instant, last_progress: Instant) -> Instant {
-        (last_progress + CONTROL_IDLE_TIMEOUT).min(accepted_at + CONTROL_MAX_LIFETIME)
-    }
-
     fn note_progress(&mut self, now: Instant) {
-        self.deadline = Self::deadline_after(self.accepted_at, now);
+        self.deadline = (now + CONTROL_IDLE_TIMEOUT).min(self.accepted_at + CONTROL_MAX_LIFETIME);
     }
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1156,6 +1153,7 @@ pub struct SessionState {
     presentation: presentation::PresentationState,
     pub(crate) surface_hints: surface_hints::SurfaceHintsState,
     pub(crate) alpha_modifier: alpha_modifier::AlphaModifierState,
+    pub(crate) hyprland_surface: hyprland_surface::HyprlandSurfaceState,
     pub(crate) viewporter: viewporter::ViewporterState,
     pub(crate) fractional_scale: fractional_scale::FractionalScaleState,
     pub(crate) output_power: output_power::OutputPowerState,
@@ -3405,6 +3403,7 @@ impl SessionState {
             retain_other_connections(&mut self.presentation.records, connection);
             self.surface_hints.forget_connection(connection);
             self.alpha_modifier.records.forget_connection(connection);
+            self.hyprland_surface.records.forget_connection(connection);
             self.viewporter.records.forget_connection(connection);
             self.fractional_scale.records.forget_connection(connection);
             retain_other_connections(&mut self.output_power.records, connection);
@@ -3440,6 +3439,7 @@ impl SessionState {
         self.forget_pointer_constraints_surface(key);
         self.surface_hints.forget_surface(key);
         self.alpha_modifier.records.forget_surface(key);
+        self.hyprland_surface.records.forget_surface(key);
         self.viewporter.records.forget_surface(key);
         self.fractional_scale.records.forget_surface(key);
         self.forget_idle_surface(key);
@@ -3494,7 +3494,11 @@ impl SessionState {
                 if self.lock_surface_records.contains_key(&surface_id) {
                     self.drop_lock_surface_by_surface_id(&surface_id, retain);
                 } else if !retain && self.lock_content_order.contains(&key) {
-                    self.drop_lock_surface_by_key(key);
+                    self.lock_content_order
+                        .retain_compact(|content_key| *content_key != key);
+                    self.refresh_lock_scene_after_surface_removal();
+                    self.sync_lock_input();
+                    self.maybe_confirm_lock();
                 }
                 return;
             }
@@ -3636,15 +3640,6 @@ impl SessionState {
                 None
             }
         }
-    }
-
-    fn ensure_secure_blank_layer(&mut self) -> Option<Layer> {
-        if let Some(layer) = self.secure_blank_layer {
-            return Some(layer);
-        }
-        let layer = self.internal_solid_layer(SECURE_BLANK_SURFACE)?;
-        self.secure_blank_layer = Some(layer);
-        Some(layer)
     }
 
     pub(super) fn set_dpms(&mut self, enable: bool) -> Result<(), String> {
@@ -3829,7 +3824,14 @@ impl SessionState {
     }
 
     fn blank_and_fence_for_lock(&mut self) -> Option<Layer> {
-        let blank = self.ensure_secure_blank_layer();
+        let blank = match self.secure_blank_layer {
+            Some(layer) => Some(layer),
+            None => {
+                let layer = self.internal_solid_layer(SECURE_BLANK_SURFACE);
+                self.secure_blank_layer = layer;
+                layer
+            }
+        };
         if self.needs_lock_fence() {
             self.fence_worker_for_lock();
         }
@@ -4270,14 +4272,6 @@ impl SessionState {
         }
     }
 
-    fn drop_lock_surface_by_key(&mut self, key: SurfaceKey) {
-        self.lock_content_order
-            .retain_compact(|content_key| *content_key != key);
-        self.refresh_lock_scene_after_surface_removal();
-        self.sync_lock_input();
-        self.maybe_confirm_lock();
-    }
-
     pub(super) fn drop_lock_surface_by_surface_id(
         &mut self,
         surface_id: &ObjectId,
@@ -4326,17 +4320,6 @@ impl SessionState {
         }
         let retain = self.lock_phase == SessionLockPhase::Lost && self.lock_retain_on_loss;
         self.drop_lock_surface_by_surface_id(surface_id, retain);
-    }
-
-    pub(super) fn lock_object_destroyed(&mut self, lock_id: &ObjectId, connection: ConnectionId) {
-        if self.lock_owner_object.as_ref() != Some(lock_id) {
-            return;
-        }
-        let disconnect = self.clients.is_disconnect_pending(connection);
-        self.handle_lock_owner_lost(
-            connection,
-            disconnect || self.lock_phase == SessionLockPhase::Locked,
-        );
     }
 
     /// Valid `unlock_and_destroy`: only the owning lock object's connection
@@ -4452,18 +4435,6 @@ impl SessionState {
                 ))
             }
             SessionLockPhase::Unlocked | SessionLockPhase::Lost => None,
-        }
-    }
-
-    fn layer_protocol_error(err: LayerError) -> zwlr_layer_surface_v1::Error {
-        match err {
-            LayerError::InvalidSize => zwlr_layer_surface_v1::Error::InvalidSize,
-            LayerError::InvalidAnchor => zwlr_layer_surface_v1::Error::InvalidAnchor,
-            LayerError::InvalidKeyboardInteractivity => {
-                zwlr_layer_surface_v1::Error::InvalidKeyboardInteractivity
-            }
-            LayerError::InvalidExclusiveEdge => zwlr_layer_surface_v1::Error::InvalidExclusiveEdge,
-            _ => zwlr_layer_surface_v1::Error::InvalidSurfaceState,
         }
     }
 
@@ -4698,7 +4669,18 @@ impl SessionState {
         ) {
             Ok(geometry) => geometry,
             Err(err) => {
-                layer_surface.post_error(Self::layer_protocol_error(err), err.to_string());
+                let code = match err {
+                    LayerError::InvalidSize => zwlr_layer_surface_v1::Error::InvalidSize,
+                    LayerError::InvalidAnchor => zwlr_layer_surface_v1::Error::InvalidAnchor,
+                    LayerError::InvalidKeyboardInteractivity => {
+                        zwlr_layer_surface_v1::Error::InvalidKeyboardInteractivity
+                    }
+                    LayerError::InvalidExclusiveEdge => {
+                        zwlr_layer_surface_v1::Error::InvalidExclusiveEdge
+                    }
+                    _ => zwlr_layer_surface_v1::Error::InvalidSurfaceState,
+                };
+                layer_surface.post_error(code, err.to_string());
                 Self::release_buffer_assignment(buffer);
                 self.complete_callbacks_now(callbacks);
                 return;
@@ -4866,6 +4848,8 @@ impl SessionState {
         self.apply_pointer_constraint_commit(key);
         self.surface_hints.apply_commit(key);
         let alpha_changed = self.alpha_modifier.apply_commit(key);
+        let hyprland_changed = self.hyprland_surface.apply_commit(key);
+        let opacity_changed = alpha_changed || hyprland_changed;
         self.committed_surfaces.insert(key);
         let (buffer, callbacks, damage) = damage::take_surface_commit_state(surface);
         let viewport_buffer = match &buffer {
@@ -4934,7 +4918,7 @@ impl SessionState {
                 damage,
                 staged,
                 pending,
-                alpha_changed,
+                opacity_changed,
             );
             return;
         }
@@ -4987,7 +4971,7 @@ impl SessionState {
         }
         let Some(assignment) = buffer else {
             self.refresh_toplevel_input_region(key);
-            if alpha_changed || viewport_changed {
+            if opacity_changed || viewport_changed {
                 self.alpha_state_present(key);
             }
             self.complete_callbacks_now(callbacks);
@@ -5187,17 +5171,6 @@ impl SessionState {
         }
     }
 
-    fn update_outstanding(&mut self, now: Instant) {
-        if self.worker_busy() {
-            if self.worker.outstanding_since.is_none() {
-                self.worker.outstanding_since = Some(now);
-                self.worker.last_progress = now;
-            }
-        } else {
-            self.worker.outstanding_since = None;
-        }
-    }
-
     fn next_timeout(&mut self, now: Instant) -> Option<Duration> {
         let mut best: Option<Instant> = None;
         let mut consider = |deadline: Instant| {
@@ -5268,7 +5241,13 @@ impl SessionState {
         if let Some(deadline) = self.adapter.reload_next_deadline() {
             consider(deadline);
         }
-        if let Some(deadline) = self.screencopy_next_deadline() {
+        if let Some(deadline) = self
+            .screencopy
+            .pending
+            .values()
+            .map(|pending| pending.started + capture::CAPTURE_TIMEOUT)
+            .min()
+        {
             consider(deadline);
         }
         if self.session_exec.needs_reap_poll() {
@@ -5400,8 +5379,18 @@ impl SessionState {
                             pid,
                             uid,
                             trusted_locker: self.peer_is_trusted_locker(pid, uid),
-                            capture: self.peer_is_capture_controller(pid, uid),
-                            input: self.peer_is_input_controller(pid, uid),
+                            capture: capture::controller_matches(
+                                &self.config.trusted_controllers,
+                                capture::CONTROLLER_CAP_CAPTURE,
+                                pid,
+                                uid,
+                            ),
+                            input: capture::controller_matches(
+                                &self.config.trusted_controllers,
+                                capture::CONTROLLER_CAP_INPUT,
+                                pid,
+                                uid,
+                            ),
                         }
                     });
                     self.control_pending
@@ -5666,18 +5655,6 @@ fn publish_output_symlink(
 /// Read a pinned Omarchy `colors.toml` with a strict byte cap and deterministic
 /// parsing. Missing, oversized or malformed input returns `None` (default
 /// background fallback); no shell evaluation or external command is used.
-fn load_theme_colors(path: &Path) -> Option<ThemeColors> {
-    let file = File::open(path).ok()?;
-    let mut bytes = Vec::new();
-    file.take((MAX_THEME_BYTES + 1) as u64)
-        .read_to_end(&mut bytes)
-        .ok()?;
-    if bytes.len() > MAX_THEME_BYTES {
-        return None;
-    }
-    let text = std::str::from_utf8(&bytes).ok()?;
-    parse_omarchy_colors(text)
-}
 
 /// Stable opaque per-session diagnostic identity. Deterministically derived
 /// from the private runtime path, authority PID and start time via one-way
@@ -5748,7 +5725,18 @@ pub fn run_session(mut config: SessionConfig) -> Result<(), String> {
     let mut theme_foreground = None;
     let mut theme_accent = None;
     if let Some(path) = config.theme_path.clone() {
-        if let Some(colors) = load_theme_colors(&path) {
+        let colors = (|| {
+            let file = File::open(&path).ok()?;
+            let mut bytes = Vec::new();
+            file.take((MAX_THEME_BYTES + 1) as u64)
+                .read_to_end(&mut bytes)
+                .ok()?;
+            if bytes.len() > MAX_THEME_BYTES {
+                return None;
+            }
+            parse_omarchy_colors(std::str::from_utf8(&bytes).ok()?)
+        })();
+        if let Some(colors) = colors {
             let background = rgb_to_xrgb_bytes(colors.background);
             config.background = background;
             theme_background = Some(xrgb_bytes_to_hex(background));
@@ -5813,7 +5801,7 @@ pub fn run_session(mut config: SessionConfig) -> Result<(), String> {
     let activation = XdgActivationState::new::<SessionState>(&dh);
     let ext_foreign_toplevel_list = ForeignToplevelListState::new::<SessionState>(&dh);
     let _xdg_wm_base_global = dh.create_global::<SessionState, XdgWmBase, ()>(3, ());
-    wayland::create_seat_global(&dh);
+    authority_global_expr!(&dh, wl_seat::WlSeat, wayland::SEAT_VERSION);
     wayland::create_data_device_manager_global(&dh);
     wayland::create_primary_selection_global(&dh);
     if !config.trusted_data_control.is_empty() {
@@ -5835,6 +5823,7 @@ pub fn run_session(mut config: SessionConfig) -> Result<(), String> {
     presentation::create_global(&dh);
     surface_hints::create_globals(&dh);
     alpha_modifier::create_global(&dh);
+    hyprland_surface::create_global(&dh);
     viewporter::create_global(&dh);
     fractional_scale::create_global(&dh);
     output_power::create_global(&dh);
@@ -5913,6 +5902,7 @@ pub fn run_session(mut config: SessionConfig) -> Result<(), String> {
         presentation: presentation::PresentationState::default(),
         surface_hints: surface_hints::SurfaceHintsState::default(),
         alpha_modifier: alpha_modifier::AlphaModifierState::default(),
+        hyprland_surface: hyprland_surface::HyprlandSurfaceState::default(),
         viewporter: viewporter::ViewporterState::default(),
         fractional_scale: fractional_scale::FractionalScaleState::default(),
         output_power: output_power::OutputPowerState::default(),
@@ -6102,7 +6092,14 @@ pub fn run_session(mut config: SessionConfig) -> Result<(), String> {
                 return Err("test session exit hook after status".to_string());
             }
             state.process_timers(now);
-            state.update_outstanding(now);
+            if state.worker_busy() {
+                if state.worker.outstanding_since.is_none() {
+                    state.worker.outstanding_since = Some(now);
+                    state.worker.last_progress = now;
+                }
+            } else {
+                state.worker.outstanding_since = None;
+            }
 
             let timeout = state.next_timeout(now);
             let timeout_ts = timeout.and_then(|d| Timespec::try_from(d).ok());
@@ -6470,6 +6467,7 @@ mod tests {
         presentation::create_global(&dh);
         surface_hints::create_globals(&dh);
         alpha_modifier::create_global(&dh);
+        hyprland_surface::create_global(&dh);
         viewporter::create_global(&dh);
         fractional_scale::create_global(&dh);
         output_power::create_global(&dh);
@@ -6534,6 +6532,7 @@ mod tests {
             presentation: presentation::PresentationState::default(),
             surface_hints: surface_hints::SurfaceHintsState::default(),
             alpha_modifier: alpha_modifier::AlphaModifierState::default(),
+            hyprland_surface: hyprland_surface::HyprlandSurfaceState::default(),
             viewporter: viewporter::ViewporterState::default(),
             fractional_scale: fractional_scale::FractionalScaleState::default(),
             output_power: output_power::OutputPowerState::default(),

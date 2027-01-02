@@ -71,14 +71,6 @@ impl CaptureStartError {
             current_hierarchy_generation: None,
         }
     }
-
-    fn stale_hierarchy(expected: u64, current: u64) -> Self {
-        Self {
-            code: ControlErrorCode::StaleHierarchyGeneration,
-            expected_hierarchy_generation: Some(expected),
-            current_hierarchy_generation: Some(current),
-        }
-    }
 }
 
 pub(super) struct CaptureDone {
@@ -214,15 +206,6 @@ pub(super) fn validate_capture_file(
 }
 
 impl SessionState {
-    pub(super) fn peer_is_capture_controller(&self, pid: i32, uid: u32) -> bool {
-        controller_matches(
-            &self.config.trusted_controllers,
-            CONTROLLER_CAP_CAPTURE,
-            pid,
-            uid,
-        )
-    }
-
     fn capture_common_fields(
         &self,
         b: &mut SchemaBuilder,
@@ -508,10 +491,11 @@ impl SessionState {
             if expected != hierarchy.hierarchy_generation {
                 let outcome = CaptureOutcome::Rejected;
                 self.capture_journal(outcome, window_id, 0, 0);
-                return Err(CaptureStartError::stale_hierarchy(
-                    expected,
-                    hierarchy.hierarchy_generation,
-                ));
+                return Err(CaptureStartError {
+                    code: ControlErrorCode::StaleHierarchyGeneration,
+                    expected_hierarchy_generation: Some(expected),
+                    current_hierarchy_generation: Some(hierarchy.hierarchy_generation),
+                });
             }
         }
         let layers = hierarchy.layers;

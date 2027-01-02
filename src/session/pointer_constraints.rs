@@ -93,7 +93,7 @@ const MAX_POINTER_CONSTRAINTS_PER_CONNECTION: usize = 8;
 pub(crate) struct PointerConstraintsState {
     pub(super) records: Vec<ConstraintRecord>,
     /// Raw absolute input position tracked while a constraint is active.
-    raw: Option<(i32, i32)>,
+    pub(super) raw: Option<(i32, i32)>,
 }
 
 impl PointerConstraintsState {
@@ -722,13 +722,5 @@ impl SessionState {
         let (local_x, local_y) =
             clamp_local_to_region(rect, explicit, &surface_region, requested, fallback);
         rect.to_output(local_x, local_y)
-    }
-
-    pub(super) fn pointer_constraint_raw(&self) -> Option<(i32, i32)> {
-        self.pointer_constraints.raw
-    }
-
-    pub(super) fn set_pointer_constraint_raw(&mut self, raw: Option<(i32, i32)>) {
-        self.pointer_constraints.raw = raw;
     }
 }

@@ -143,13 +143,6 @@ pub(super) fn create_globals(dh: &DisplayHandle) {
     authority_global_expr!(dh, WpTearingControlManagerV1, 1);
 }
 
-fn hint_value<T: Into<u32>>(value: WEnum<T>) -> Option<u32> {
-    match value {
-        WEnum::Value(value) => Some(value.into()),
-        WEnum::Unknown(_) => None,
-    }
-}
-
 macro_rules! hint_manager_dispatch {
     ($manager:ty, $module:ident, $get:ident, $kind:expr, $error:expr, $message:expr $(,)?) => {
         dispatch_request!(
@@ -195,7 +188,11 @@ macro_rules! hint_object_dispatch {
                             .destroy($kind, &object.id(), data.connection);
                     }
                     $module::Request::$set { $arg } => {
-                        if let Some(value) = hint_value($arg) {
+                        let value = match $arg {
+                            WEnum::Value(value) => Some(value.into()),
+                            WEnum::Unknown(_) => None,
+                        };
+                        if let Some(value) = value {
                             state
                                 .surface_hints
                                 .set($kind, &object.id(), data.connection, value);

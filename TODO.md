@@ -4689,6 +4689,28 @@ claim without evidence. Keep classifications honest and the authority razor-thin
   PASS (`shell-1798873289`, evidence_symbols=50). Non-claims: no named/empty
   workspaces, >10 workspace creation, multi-output monitor selectors, live
   greeter exit run or differential oracle claim.
+  **D306 `hyprland_surface_v1` (v2) opacity and visible-region hint:** pinned upstream XML
+  (`protocols/hyprland/hyprland-surface-v1.xml`, hyprland-protocols commit
+  `5758ab13…`, SHA-256 `d1c37cf9…c497`) plus bounded authority support in
+  `src/session/hyprland_surface.rs`: manager/surface v2, 32/8 shared table,
+  duplicate `already_constructed`, inert invalid/foreign/dead/over-limit,
+  dead-surface `no_surface` tombstone, silent destroy, disconnect cleanup.
+  `set_opacity` 24.8 fixed 0.0..=1.0 (`out_of_range` otherwise) maps to factor
+  `(units*u32::MAX+128)/256`, double-buffered at commit and combined after the
+  alpha modifier through `scale_opacity`; state-only commits re-present via
+  the existing path; state survives worker recovery and lock retention.
+  `set_visible_region` copies a bounded 64-rect hint (NULL clears) with no
+  rendering/damage optimisation claimed. Tests: `tests/hyprland_surface.rs`
+  18/0 plus 4 unit tests; alpha_modifier 12/0, viewporter 18/0, session
+  64/0. ~185 authority lines freed via shared manager macro and verified
+  table/wrapper consolidation; authority 52,365/52,400. Fresh verification:
+  fmt PASS (`fmt-1798876056`); focused (`shell-1798876061`); full
+  `./lab/run test` 1,297/0/61 (`test-1798876066`); budget PASS
+  (`budget-1798876143`): authority 52,365, deployment 72,725, stripped
+  authority 4,257,448 B, deployment 5,986,504 B, RSS 5,572, idle 0/0; audit
+  PASS (`shell-1798876152`, evidence_symbols=50). Non-claims: no blur/effects
+  opacity use, no visible-region clipping/damage optimisation, no
+  differential/live run.
 - [ ] **Full-resolution real applications and capture.** Prove at 1440p, 4K and
   5K with real full-screen GTK, Qt, Chromium, wallpaper layer surfaces and
   multiple tiled/overlapping windows, plus capture, resizing, renderer recovery

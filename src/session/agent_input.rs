@@ -14,7 +14,7 @@
 //! journal records only action kind, outcome and `window_id` (never raw
 //! keycodes, coordinates, buttons, modifiers or text).
 
-use super::capture::{capture_content_generation, controller_matches, CONTROLLER_CAP_INPUT};
+use super::capture::capture_content_generation;
 use super::*;
 use crate::core::control::{
     render_error_json, ControlErrorCode, InputAction, InputAxis, SchemaBuilder, CONTROL_PROTOCOL,
@@ -28,15 +28,6 @@ const INPUT_STATUS_ACCEPTED: &str = "accepted";
 const INPUT_STATUS_CONSUMED: &str = "consumed";
 
 impl SessionState {
-    pub(super) fn peer_is_input_controller(&self, pid: i32, uid: u32) -> bool {
-        controller_matches(
-            &self.config.trusted_controllers,
-            CONTROLLER_CAP_INPUT,
-            pid,
-            uid,
-        )
-    }
-
     fn input_journal(
         &mut self,
         outcome: AgentInputOutcome,
@@ -172,7 +163,11 @@ impl SessionState {
         dx: i32,
         dy: i32,
     ) -> Result<(), ControlErrorCode> {
-        if !self.connection_has_pointer(root.connection) {
+        if !self
+            .pointers
+            .iter()
+            .any(|record| record.connection == root.connection)
+        {
             return Err(ControlErrorCode::NoTarget);
         }
         let Some(hit) = self.input.hit_test(dx, dy) else {

@@ -322,15 +322,6 @@ fn parse_bound(value: &str, limit: u32) -> Result<u32, &'static str> {
     (n <= limit).then_some(n).ok_or("invalid_config")
 }
 
-#[inline(never)]
-fn parse_config_bool(value: &str) -> Result<bool, &'static str> {
-    match value {
-        "true" => Ok(true),
-        "false" => Ok(false),
-        _ => Err("invalid_config"),
-    }
-}
-
 fn parse_scroll_width(value: &str) -> Result<u32, &'static str> {
     let (whole, frac) = value.split_once('.').unwrap_or((value, ""));
     if whole.is_empty()
@@ -379,7 +370,13 @@ fn parse_adapter_config(entries: &[(String, String)]) -> Result<ParsedAdapterCon
                 cfg.active_border = parse_color(value)?
             }
             "general.col.inactive_border" => cfg.inactive_border = parse_color(value)?,
-            "general.resize_on_border" => cfg.resize_on_border = parse_config_bool(value)?,
+            "general.resize_on_border" => {
+                cfg.resize_on_border = match value.as_str() {
+                    "true" => true,
+                    "false" => false,
+                    _ => return Err("invalid_config"),
+                }
+            }
             "general.extend_border_grab_area" => {
                 cfg.extend_border_grab_area = parse_bound(value, 100)?
             }
@@ -988,18 +985,6 @@ impl AdapterBridge {
         self.respond(&response);
     }
 
-    fn take_staged(&mut self, token: u64) -> Option<ReadyInstall> {
-        if self
-            .staged
-            .as_ref()
-            .is_some_and(|ready| ready.token == token)
-        {
-            self.staged.take()
-        } else {
-            None
-        }
-    }
-
     /// Commit a staged reload candidate after the adapter requested activation.
     /// On success the authority owns the new binding table/config, records the
     /// committed generation and awaits the adapter's `active` acknowledgement.
@@ -1316,17 +1301,14 @@ impl AdapterBridge {
         }
     }
 
-    fn finish_local_reload_error(&mut self, reason: String) {
-        if let Some(committed) = self.committed.take_if(|committed| committed.reload == 0) {
-            self.note_committed_partial(&reason, committed);
-            return;
-        }
-        self.drop_local_staged(&reason, true);
-    }
-
     fn finish_reload_error(&mut self, token: u64, reason: Option<String>) {
         if token == 0 {
-            self.finish_local_reload_error(reason.unwrap_or_else(|| "reload_failed".to_string()));
+            let reason = reason.unwrap_or_else(|| "reload_failed".to_string());
+            if let Some(committed) = self.committed.take_if(|committed| committed.reload == 0) {
+                self.note_committed_partial(&reason, committed);
+            } else {
+                self.drop_local_staged(&reason, true);
+            }
             return;
         }
         let reason = reason.unwrap_or_else(|| "reload_failed".to_string());
@@ -2218,7 +2200,8 @@ impl SessionState {
     }
 
     fn activate_adapter_reload(&mut self, token: u64) {
-        let Some(ready) = self.adapter.take_staged(token) else {
+        let ready = self.adapter.staged.take_if(|ready| ready.token == token);
+        let Some(ready) = ready else {
             let reason = if self.adapter.reload_cancelled.is_some() {
                 "reload_cancelled"
             } else {

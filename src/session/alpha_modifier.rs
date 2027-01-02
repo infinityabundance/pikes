@@ -110,34 +110,14 @@ impl AlphaModifierState {
 authority_global!(WpAlphaModifierV1, ALPHA_MODIFIER_VERSION);
 connection_global_dispatch!(WpAlphaModifierV1);
 
-dispatch_request!(
+surface_object_manager_dispatch!(
     WpAlphaModifierV1,
-    wp_alpha_modifier_v1::Request,
-    super::ConnectionData,
-    |state, client, manager, request, data, _dh, data_init| {
-        let wp_alpha_modifier_v1::Request::GetSurface { id, surface } = request else {
-            return;
-        };
-        let object = init_connection_data!(data_init, id, data.connection);
-        if !object.is_alive() {
-            return;
-        }
-        let Some(key) = state.client_surface_key(&surface, client, data.connection) else {
-            return;
-        };
-        if state
-            .alpha_modifier
-            .records
-            .attach(data.connection, key, object.id())
-            == SurfaceAttach::Duplicate
-            && manager.is_alive()
-        {
-            manager.post_error(
-                wp_alpha_modifier_v1::Error::AlreadyConstructed,
-                "wl_surface already has an alpha modifier object",
-            );
-        }
-    }
+    wp_alpha_modifier_v1,
+    GetSurface,
+    alpha_modifier,
+    wp_alpha_modifier_v1::Error::AlreadyConstructed,
+    "wl_surface already has an alpha modifier object",
+    |_object| {}
 );
 
 dispatch_request_destroyed!(
@@ -184,8 +164,15 @@ dispatch_request_destroyed!(
 );
 
 impl SessionState {
+    /// Combined committed per-surface opacity in thousandths: first the
+    /// alpha-modifier multiplier, then the `hyprland_surface_v1` opacity
+    /// multiplier, each through `scale_opacity` (round-half-up, clamped).
     pub(super) fn alpha_layer_opacity(&self, key: SurfaceKey, base: u16) -> u16 {
-        scale_opacity(base, self.alpha_modifier.records.committed(key))
+        let alpha = scale_opacity(base, self.alpha_modifier.records.committed(key));
+        scale_opacity(
+            alpha,
+            self.hyprland_surface.records.committed(key).opacity_factor,
+        )
     }
 
     /// Re-present an already-mapped surface after a state-only alpha multiplier

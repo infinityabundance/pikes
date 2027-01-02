@@ -63,41 +63,16 @@ pub(crate) struct FractionalScaleState {
 authority_global!(WpFractionalScaleManagerV1, FRACTIONAL_SCALE_VERSION);
 connection_global_dispatch!(WpFractionalScaleManagerV1);
 
-dispatch_request!(
+surface_object_manager_dispatch!(
     WpFractionalScaleManagerV1,
-    wp_fractional_scale_manager_v1::Request,
-    super::ConnectionData,
-    |state, client, manager, request, data, _dh, data_init| {
-        let wp_fractional_scale_manager_v1::Request::GetFractionalScale { id, surface } = request
-        else {
-            return;
-        };
-        let object = init_connection_data!(data_init, id, data.connection);
-        if !object.is_alive() {
-            return;
-        }
-        let Some(key) = state.client_surface_key(&surface, client, data.connection) else {
-            return;
-        };
-        match state
-            .fractional_scale
-            .records
-            .attach(data.connection, key, object.id())
-        {
-            SurfaceAttach::Duplicate => {
-                if manager.is_alive() {
-                    manager.post_error(
-                        wp_fractional_scale_manager_v1::Error::FractionalScaleExists,
-                        "wl_surface already has a fractional scale object",
-                    );
-                }
-            }
-            SurfaceAttach::Attached => {
-                if object.is_alive() {
-                    object.preferred_scale(PREFERRED_SCALE_120THS);
-                }
-            }
-            SurfaceAttach::Inert => {}
+    wp_fractional_scale_manager_v1,
+    GetFractionalScale,
+    fractional_scale,
+    wp_fractional_scale_manager_v1::Error::FractionalScaleExists,
+    "wl_surface already has a fractional scale object",
+    |object| {
+        if object.is_alive() {
+            object.preferred_scale(PREFERRED_SCALE_120THS);
         }
     }
 );

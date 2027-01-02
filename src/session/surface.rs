@@ -560,7 +560,7 @@ impl SurfaceHierarchy {
                 }
             })
             .collect();
-        sort::sort_surface_order_asc(&mut list);
+        sort::sort_by(&mut list, |left, right| left.1 < right.1);
         list.into_iter().map(|(key, _)| key).collect()
     }
 }
@@ -816,11 +816,6 @@ impl SessionState {
         let order = self.next_hierarchy_order;
         self.next_hierarchy_order = self.next_hierarchy_order.saturating_add(1);
         order
-    }
-
-    pub(super) fn hierarchy_register_toplevel(&mut self, key: SurfaceKey) {
-        let order = self.hierarchy_next_order();
-        self.hierarchy.ensure_toplevel(key, order);
     }
 
     pub(super) fn hierarchy_register_popup(
@@ -2378,14 +2373,6 @@ impl SessionState {
             if !child_keys.is_empty() {
                 self.refresh_scene_after_hierarchy_change(&child_keys);
             }
-        }
-    }
-
-    pub(super) fn on_subsurface_gone(&mut self, key: SurfaceKey) {
-        self.hierarchy.forget_pending(key);
-        if self.hierarchy.is_subsurface(key) {
-            let removed = self.retire_hierarchy_nodes(key, true);
-            self.refresh_scene_after_hierarchy_change(&removed);
         }
     }
 

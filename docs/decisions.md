@@ -23591,3 +23591,61 @@ Omarchy edit, no diagnose schema change (`field_count=76`), no minification.
 - **Non-claims.** No new lock mechanism, no PAM/physical/live desktop run, no
   differential oracle run in this increment; `requirements-v3.tsv`,
   `lab/budgets.env` and ceilings untouched.
+
+## D306 — Bounded `hyprland_surface_v1` (v2) opacity and visible-region hint
+
+- **Decision.** Add the pinned upstream XML
+  `protocols/hyprland/hyprland-surface-v1.xml` from hyprwm/hyprland-protocols
+  commit `5758ab13d65e37a6a1ef085d2f56842dfa254235` (SHA-256
+  `d1c37cf9…c497`, byte-identical to upstream; the earlier D305 pin predates
+  v2 and lacks `set_visible_region`, noted honestly in §152), and bounded
+  authority support in `src/session/hyprland_surface.rs` using
+  `scanned_protocol_module!` and the shared `SurfaceObjectTable` (32/8 bounds,
+  32/8 duplicate `already_constructed`, inert invalid/foreign/dead/over-limit
+  creation, manager destroy no-op, object destroy double-buffered revert,
+  surface-death tombstone with repeated `no_surface`, silent destroy,
+  disconnect cleanup). Both manager and surface interfaces are v2 as declared
+  by the XML; global advertised at v2.
+  `set_opacity` accepts only 0.0..=1.0 in 24.8 fixed point (outside posts
+  `out_of_range`, including negative/>1/NaN, preserving pending); factor =
+  `(units * u32::MAX + 128) / 256` (0→0, 256→u32::MAX) is double-buffered and
+  applied at commit; `alpha_layer_opacity` now combines alpha-modifier then
+  hyprland opacity through two `scale_opacity` steps (round-half-up, clamped),
+  default 1.0 reproduces baseline exactly and covers xdg/WM/lock/layer paths.
+  State-only commits re-present via the existing `alpha_state_present` path
+  with no new snapshot/full copy; state survives worker recovery and lock
+  hidden-commit retention. `set_visible_region` copies the bounded wl_region
+  (64-rect bound via shared `SurfaceInputRegion`, immediate copy semantics,
+  NULL clears, foreign/dead leaves pending) into metadata applied at commit;
+  it is an optimization hint and does not change rendering/damage in this
+  increment (drawing more is protocol-valid; documented non-optimisation).
+- **Consolidation required for budget.** Authority headroom was 31 lines;
+  ~185 net lines were freed by a shared `surface_object_manager_dispatch!`
+  macro for the four per-surface managers (alpha/viewport/fractional/
+  hyprland, preserving identical duplicate/error/attach semantics), shared
+  `surface_object_manager` plumbing, inline of single-use wrappers/getters
+  across session/core, and lookup-table consolidation in `core/surface.rs`
+  and `core/layer.rs` (tables verified bit-identical to prior match arms).
+  Final authority 52,365/52,400; renderer 2,399/2,400 unchanged; adapter
+  13,448/13,450 unchanged.
+- **Acceptance.** `tests/hyprland_surface.rs` 18/0 (15 new real `wayland-client`
+  tests: global/manager destroy/rebind, duplicate `already_constructed`, exact
+  ARGB 0.0/0.5/1.0 pixels, combined alpha+hyprland opacity, out-of-range
+  errors with state preserved, state-only re-present without snapshot copy,
+  destroy revert/recreate, dead-surface `no_surface` for opacity/region and
+  silent destroy, disconnect cleanup, 32/8 bounds/inert, layer-shell
+  blending/state-only update, visible-region copy/NULL/overflow/no pixel
+  change, worker SIGKILL recovery, lock hidden retain/apply on unlock, WM
+  exact pixels) plus 4 module unit tests; `alpha_modifier` 12/0, `viewporter`
+  18/0, `--lib session` 64/0. Docs §152. Fresh orchestrator gates: fmt PASS
+  (`fmt-1798876056`); focused (`shell-1798876061`); full `./lab/run test`
+  1,297 passed / 0 failed / 61 ignored (`test-1798876066`); budget PASS
+  (`budget-1798876143`): authority 52,365/52,400, deployment 72,725/72,800,
+  stripped authority 4,257,448/4,700,000 B, deployment stripped
+  5,986,504/6,650,000 B, RSS 5,572/6,656 KiB, idle 0/0; consumer audit PASS
+  (`shell-1798876152`, rows=107 citations=188 content_matches=107
+  citation_matches=188 evidence_symbols=50 uncovered_dynamic=0
+  uncovered_companion=0).
+- **Non-claims.** No blur/effects use of opacity, no visible-region
+  clipping/damage optimisation, no differential/live desktop run in this
+  increment; `requirements-v3.tsv`, `lab/budgets.env` and ceilings untouched.

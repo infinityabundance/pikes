@@ -151,10 +151,6 @@ pub(super) fn bind_client_listeners(
 }
 
 impl SessionState {
-    pub(super) fn admission_label(&self) -> &'static str {
-        self.admission_phase.label()
-    }
-
     /// Publish the pre-admission marker (when gated) before any client-facing
     /// listener or worker exists. Standalone launches become admitted at once.
     pub(super) fn init_admission(&mut self) -> Result<(), String> {
@@ -196,7 +192,12 @@ impl SessionState {
         // Initial worker attempt or benchmark-only in-process presenter.
         let initial_epoch = self.core.epoch;
         if self.config.in_process_presenter {
-            self.start_in_process_presenter();
+            self.dispatch_event(
+                Event::WorkerReady {
+                    epoch: initial_epoch,
+                },
+                0,
+            );
         } else if let Err(msg) = self.spawn_worker(initial_epoch) {
             self.set_last_error(msg);
             self.record_journal_at(

@@ -98,14 +98,6 @@ impl Anchor {
             | (u32::from(self.left) * Self::LEFT)
             | (u32::from(self.right) * Self::RIGHT)
     }
-
-    pub fn anchored_horizontally(self) -> bool {
-        self.left && self.right
-    }
-
-    pub fn anchored_vertically(self) -> bool {
-        self.top && self.bottom
-    }
 }
 
 /// Keyboard interactivity values (`zwlr_layer_surface_v1.keyboard_interactivity`).
@@ -270,24 +262,6 @@ pub fn validate_state(state: &LayerState) -> Result<(), LayerError> {
     Ok(())
 }
 
-fn edge_anchored(anchor: Anchor, edge: Edge) -> bool {
-    match edge {
-        Edge::Top => anchor.top,
-        Edge::Bottom => anchor.bottom,
-        Edge::Left => anchor.left,
-        Edge::Right => anchor.right,
-    }
-}
-
-fn margin_on(edge: Edge, margin: &Margins) -> i32 {
-    match edge {
-        Edge::Top => margin.top,
-        Edge::Bottom => margin.bottom,
-        Edge::Left => margin.left,
-        Edge::Right => margin.right,
-    }
-}
-
 /// Compute the output-space placement and assigned size of a layer surface.
 ///
 /// Explicit sizes are kept (centered on an axis with two opposite anchors,
@@ -331,7 +305,7 @@ pub fn compute_geometry(
 
     let avail_w = out_w - left_margin - right_margin;
     let width_i64 = if state.width == 0 {
-        if !state.anchor.anchored_horizontally() {
+        if !(state.anchor.left && state.anchor.right) {
             return Err(LayerError::InvalidSize);
         }
         avail_w
@@ -344,7 +318,7 @@ pub fn compute_geometry(
 
     let avail_h = out_h - top_margin - bottom_margin;
     let height_i64 = if state.height == 0 {
-        if !state.anchor.anchored_vertically() {
+        if !(state.anchor.top && state.anchor.bottom) {
             return Err(LayerError::InvalidSize);
         }
         avail_h
@@ -413,7 +387,12 @@ pub fn state_exclusive_edge(state: &LayerState) -> Result<Option<Edge>, LayerErr
     } else {
         None
     };
-    Ok(deduced.filter(|edge| edge_anchored(a, *edge)))
+    Ok(deduced.filter(|edge| match edge {
+        Edge::Top => a.top,
+        Edge::Bottom => a.bottom,
+        Edge::Left => a.left,
+        Edge::Right => a.right,
+    }))
 }
 
 /// Per-edge reserved struts derived from positive exclusive zones.
@@ -580,8 +559,15 @@ impl LayerRegistry {
             let Some(edge) = state_exclusive_edge(&surface.state)? else {
                 continue;
             };
-            let extent = i64::from(margin_on(edge, &surface.state.margin))
-                .saturating_add(i64::from(surface.state.exclusive_zone));
+            let margin = &surface.state.margin;
+            let margin_value = match edge {
+                Edge::Top => margin.top,
+                Edge::Bottom => margin.bottom,
+                Edge::Left => margin.left,
+                Edge::Right => margin.right,
+            };
+            let extent =
+                i64::from(margin_value).saturating_add(i64::from(surface.state.exclusive_zone));
             let extent = extent.max(0) as u64;
             let limit = match edge {
                 Edge::Top | Edge::Bottom => u64::from(output_height),

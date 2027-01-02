@@ -139,10 +139,6 @@ impl std::fmt::Debug for SeatBinding {
     }
 }
 
-pub(super) fn create_seat_global(dh: &DisplayHandle) {
-    authority_global_expr!(dh, wl_seat::WlSeat, SEAT_VERSION);
-}
-
 pub(super) fn create_data_device_manager_global(dh: &DisplayHandle) {
     authority_global_expr!(
         dh,
@@ -710,7 +706,10 @@ impl SessionState {
         target: Option<ConnectionId>,
     ) -> u64 {
         let mut count = 0u64;
-        let any_change = delta.keyboard_changed() || delta.pointer_changed();
+        let any_change = delta.keyboard_changed()
+            || delta.pointer_leave.is_some()
+            || delta.pointer_enter.is_some()
+            || delta.pointer_motion;
         let focus_changed = delta.keyboard_leave.is_some()
             || delta.keyboard_enter.is_some()
             || delta.pointer_leave.is_some()
@@ -850,12 +849,6 @@ impl SessionState {
             .input
             .sync_hierarchy_surfaces(regions, grab, keyboard_grab);
         self.apply_input_delta_for(delta, target)
-    }
-
-    pub(super) fn connection_has_pointer(&self, connection: ConnectionId) -> bool {
-        self.pointers
-            .iter()
-            .any(|record| record.connection == connection)
     }
 
     pub(super) fn connection_has_keyboard(&self, connection: ConnectionId) -> bool {
@@ -1060,10 +1053,11 @@ impl SessionState {
         if self.pointer_lock_active() {
             if relative {
                 let raw = self
-                    .pointer_constraint_raw()
+                    .pointer_constraints
+                    .raw
                     .unwrap_or_else(|| self.input.pointer_position());
                 let (dx, dy) = (x - raw.0, y - raw.1);
-                self.set_pointer_constraint_raw(Some((x, y)));
+                self.pointer_constraints.raw = Some((x, y));
                 if dx != 0 || dy != 0 {
                     self.emit_relative_motion(dx, dy, target);
                 }
@@ -1072,10 +1066,10 @@ impl SessionState {
         }
         let before = self.input.pointer_position();
         if let Some((surface, explicit)) = self.active_pointer_confine() {
-            let raw = self.pointer_constraint_raw().unwrap_or(before);
+            let raw = self.pointer_constraints.raw.unwrap_or(before);
             let (dx, dy) = (x - raw.0, y - raw.1);
             let (cx, cy) = self.clamp_confined_pointer(surface, &explicit, x, y);
-            self.set_pointer_constraint_raw(Some(if relative { (x, y) } else { (cx, cy) }));
+            self.pointer_constraints.raw = Some(if relative { (x, y) } else { (cx, cy) });
             let delta = self
                 .input
                 .move_pointer(cx, cy)
@@ -1904,7 +1898,8 @@ dispatch_request_destroyed!(
                 let Some(key) = state.surface_keys.get(&surface_id).copied() else {
                     return;
                 };
-                state.hierarchy_register_toplevel(key);
+                let order = state.hierarchy_next_order();
+                state.hierarchy.ensure_toplevel(key, order);
                 state.toplevel_map.insert(toplevel.id(), surface_id.clone());
                 state.xdg_records.insert(
                     surface_id,
@@ -2889,8 +2884,12 @@ dispatch_request_destroyed!(
         }
     },
     |state, _client_id, resource, data| {
-        if !data.rejected {
-            state.lock_object_destroyed(&resource.id(), data.connection);
+        if !data.rejected && state.lock_owner_object.as_ref() == Some(&resource.id()) {
+            let disconnect = state.clients.is_disconnect_pending(data.connection);
+            state.handle_lock_owner_lost(
+                data.connection,
+                disconnect || state.lock_phase == SessionLockPhase::Locked,
+            );
         }
     }
 );
@@ -3038,7 +3037,11 @@ dispatch_request_destroyed!(
             SessionState,
         >>::destroyed(state, client_id, resource, data);
         if let Some(key) = state.surface_keys.get(&data.surface().id()).copied() {
-            state.on_subsurface_gone(key);
+            state.hierarchy.forget_pending(key);
+            if state.hierarchy.is_subsurface(key) {
+                let removed = state.retire_hierarchy_nodes(key, true);
+                state.refresh_scene_after_hierarchy_change(&removed);
+            }
         }
     }
 );

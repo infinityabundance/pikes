@@ -192,10 +192,6 @@ fn process_identity(pid: u32) -> Option<(u64, u32)> {
     parse_proc_stat(&text)
 }
 
-fn read_start_time(pid: u32) -> Option<u64> {
-    process_identity(pid).map(|(start_time, _)| start_time)
-}
-
 fn identity_matches(record: GroupRecord, actual: Option<(u64, u32)>) -> bool {
     let Some(start_time) = record.start_time else {
         return false;
@@ -443,7 +439,7 @@ impl SessionExec {
         match cmd.spawn() {
             Ok(child) => {
                 let pid = child.id();
-                let start_time = read_start_time(pid);
+                let start_time = process_identity(pid).map(|(start_time, _)| start_time);
                 let pidfd = Pid::from_raw(pid as i32)
                     .and_then(|pid| pidfd_open(pid, PidfdFlags::empty()).ok());
                 self.children.push(SessionChild {

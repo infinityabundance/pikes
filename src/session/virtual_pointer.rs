@@ -167,7 +167,11 @@ dispatch_request_destroyed!(
     zwlr_virtual_pointer_v1::Request,
     super::ConnectionData,
     |state, _client, pointer, request, data, _dh, _data_init| {
-        let live = state.virtual_pointer_live(&pointer.id(), data.connection);
+        let live = state.virtual_pointer.pointers.iter().any(|record| {
+            record.connection == data.connection
+                && record.resource.id() == pointer.id()
+                && record.resource.is_alive()
+        });
         match request {
             zwlr_virtual_pointer_v1::Request::Destroy => {
                 state.virtual_pointer_removed(&pointer.id(), data.connection);
@@ -246,14 +250,6 @@ impl SessionState {
             resource: pointer,
             connection,
         });
-    }
-
-    fn virtual_pointer_live(&self, pointer_id: &ObjectId, connection: ConnectionId) -> bool {
-        self.virtual_pointer.pointers.iter().any(|record| {
-            record.connection == connection
-                && record.resource.id() == *pointer_id
-                && record.resource.is_alive()
-        })
     }
 
     fn virtual_pointer_removed(&mut self, pointer_id: &ObjectId, connection: ConnectionId) {

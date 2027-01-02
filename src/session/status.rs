@@ -652,7 +652,7 @@ impl SessionState {
                 && core.last_failure == Some(FailureReason::PresenterClosed),
         );
         write_field!(out, "presenter_closed", presenter_closed);
-        write_field!(out, "admission", self.admission_label());
+        write_field!(out, "admission", self.admission_phase.label());
         write_field!(out, "authority_session_id", self.authority_session_id);
         write_field!(out, "authority_state_generation", self.state_generation);
         write_field!(out, "layout_generation", self.layout_generation);

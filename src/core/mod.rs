@@ -514,10 +514,6 @@ impl PixelFormat {
             Self::Xrgb8888 => 1,
         }
     }
-
-    pub fn bytes_per_pixel(self) -> u32 {
-        4
-    }
 }
 
 /// Solid border ring drawn around a layer's destination tile (0 = none).
@@ -650,7 +646,7 @@ impl Layer {
         }
         let bytes = (self.width as u64)
             .checked_mul(self.height as u64)
-            .and_then(|p| p.checked_mul(self.format.bytes_per_pixel() as u64))
+            .and_then(|p| p.checked_mul(4))
             .ok_or(StateError::InvalidGeometry)?;
         if bytes > class.max_bytes() as u64 {
             return Err(StateError::InvalidGeometry);

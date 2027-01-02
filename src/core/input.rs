@@ -361,10 +361,6 @@ impl InputDelta {
     pub fn keyboard_changed(&self) -> bool {
         self.keyboard_leave.is_some() || self.keyboard_enter.is_some()
     }
-
-    pub fn pointer_changed(&self) -> bool {
-        self.pointer_leave.is_some() || self.pointer_enter.is_some() || self.pointer_motion
-    }
 }
 
 /// Pointer resize edge bits used by the authority interactive drag state.

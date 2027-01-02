@@ -64,11 +64,6 @@ fn in_process_commit_damage(
 }
 
 impl SessionState {
-    pub(super) fn start_in_process_presenter(&mut self) {
-        let epoch = self.core.epoch;
-        self.dispatch_event(Event::WorkerReady { epoch }, 0);
-    }
-
     /// Benchmark-only in-process composition from authority memory snapshots.
     /// Mirrors the worker's ordered layer model, unchanged-layer reuse, damage/
     /// occlusion decisions, output publication and `PresentedStats` counters,

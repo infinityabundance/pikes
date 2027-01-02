@@ -311,34 +311,14 @@ impl ViewporterState {
 authority_global!(WpViewporter, VIEWPORTER_VERSION);
 connection_global_dispatch!(WpViewporter);
 
-dispatch_request!(
+surface_object_manager_dispatch!(
     WpViewporter,
-    wp_viewporter::Request,
-    super::ConnectionData,
-    |state, client, manager, request, data, _dh, data_init| {
-        let wp_viewporter::Request::GetViewport { id, surface } = request else {
-            return;
-        };
-        let object = init_connection_data!(data_init, id, data.connection);
-        if !object.is_alive() {
-            return;
-        }
-        let Some(key) = state.client_surface_key(&surface, client, data.connection) else {
-            return;
-        };
-        if state
-            .viewporter
-            .records
-            .attach(data.connection, key, object.id())
-            == SurfaceAttach::Duplicate
-            && manager.is_alive()
-        {
-            manager.post_error(
-                wp_viewporter::Error::ViewportExists,
-                "wl_surface already has a viewport object",
-            );
-        }
-    }
+    wp_viewporter,
+    GetViewport,
+    viewporter,
+    wp_viewporter::Error::ViewportExists,
+    "wl_surface already has a viewport object",
+    |_object| {}
 );
 
 dispatch_request_destroyed!(

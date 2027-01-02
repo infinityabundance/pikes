@@ -253,46 +253,25 @@ impl Positioner {
     }
 
     fn anchor_edge(anchor: u32, edge: u32) -> bool {
-        match edge {
-            ANCHOR_TOP => matches!(anchor, ANCHOR_TOP | ANCHOR_TOP_LEFT | ANCHOR_TOP_RIGHT),
-            ANCHOR_BOTTOM => {
-                matches!(
-                    anchor,
-                    ANCHOR_BOTTOM | ANCHOR_BOTTOM_LEFT | ANCHOR_BOTTOM_RIGHT
-                )
-            }
-            ANCHOR_LEFT => matches!(anchor, ANCHOR_LEFT | ANCHOR_TOP_LEFT | ANCHOR_BOTTOM_LEFT),
-            ANCHOR_RIGHT => {
-                matches!(
-                    anchor,
-                    ANCHOR_RIGHT | ANCHOR_TOP_RIGHT | ANCHOR_BOTTOM_RIGHT
-                )
-            }
-            _ => false,
-        }
+        const EDGES: [[bool; 9]; 5] = [
+            [false; 9],
+            [false, true, false, false, false, true, false, true, false],
+            [false, false, true, false, false, false, true, false, true],
+            [false, false, false, true, false, true, true, false, false],
+            [false, false, false, false, true, false, false, true, true],
+        ];
+        EDGES
+            .get(edge as usize)
+            .and_then(|row| row.get(anchor as usize))
+            .copied()
+            .unwrap_or(false)
     }
 
     fn gravity_edge(gravity: u32, edge: u32) -> bool {
-        match edge {
-            GRAVITY_TOP => matches!(gravity, GRAVITY_TOP | GRAVITY_TOP_LEFT | GRAVITY_TOP_RIGHT),
-            GRAVITY_BOTTOM => {
-                matches!(
-                    gravity,
-                    GRAVITY_BOTTOM | GRAVITY_BOTTOM_LEFT | GRAVITY_BOTTOM_RIGHT
-                )
-            }
-            GRAVITY_LEFT => matches!(
-                gravity,
-                GRAVITY_LEFT | GRAVITY_TOP_LEFT | GRAVITY_BOTTOM_LEFT
-            ),
-            GRAVITY_RIGHT => {
-                matches!(
-                    gravity,
-                    GRAVITY_RIGHT | GRAVITY_TOP_RIGHT | GRAVITY_BOTTOM_RIGHT
-                )
-            }
-            _ => false,
+        if edge > 4 {
+            return false;
         }
+        Self::anchor_edge(gravity, edge)
     }
 
     fn anchor_point(&self, anchor: u32) -> (i32, i32) {
@@ -340,52 +319,24 @@ impl Positioner {
         }
     }
 
+    fn invert_edge(value: u32, map: &[u32; 9]) -> u32 {
+        map.get(value as usize).copied().unwrap_or(value)
+    }
+
     fn invert_anchor_x(anchor: u32) -> u32 {
-        match anchor {
-            ANCHOR_LEFT => ANCHOR_RIGHT,
-            ANCHOR_RIGHT => ANCHOR_LEFT,
-            ANCHOR_TOP_LEFT => ANCHOR_TOP_RIGHT,
-            ANCHOR_TOP_RIGHT => ANCHOR_TOP_LEFT,
-            ANCHOR_BOTTOM_LEFT => ANCHOR_BOTTOM_RIGHT,
-            ANCHOR_BOTTOM_RIGHT => ANCHOR_BOTTOM_LEFT,
-            other => other,
-        }
+        Self::invert_edge(anchor, &[0, 1, 2, 4, 3, 7, 8, 5, 6])
     }
 
     fn invert_anchor_y(anchor: u32) -> u32 {
-        match anchor {
-            ANCHOR_TOP => ANCHOR_BOTTOM,
-            ANCHOR_BOTTOM => ANCHOR_TOP,
-            ANCHOR_TOP_LEFT => ANCHOR_BOTTOM_LEFT,
-            ANCHOR_BOTTOM_LEFT => ANCHOR_TOP_LEFT,
-            ANCHOR_TOP_RIGHT => ANCHOR_BOTTOM_RIGHT,
-            ANCHOR_BOTTOM_RIGHT => ANCHOR_TOP_RIGHT,
-            other => other,
-        }
+        Self::invert_edge(anchor, &[0, 2, 1, 3, 4, 6, 5, 8, 7])
     }
 
     fn invert_gravity_x(gravity: u32) -> u32 {
-        match gravity {
-            GRAVITY_LEFT => GRAVITY_RIGHT,
-            GRAVITY_RIGHT => GRAVITY_LEFT,
-            GRAVITY_TOP_LEFT => GRAVITY_TOP_RIGHT,
-            GRAVITY_TOP_RIGHT => GRAVITY_TOP_LEFT,
-            GRAVITY_BOTTOM_LEFT => GRAVITY_BOTTOM_RIGHT,
-            GRAVITY_BOTTOM_RIGHT => GRAVITY_BOTTOM_LEFT,
-            other => other,
-        }
+        Self::invert_edge(gravity, &[0, 1, 2, 4, 3, 7, 8, 5, 6])
     }
 
     fn invert_gravity_y(gravity: u32) -> u32 {
-        match gravity {
-            GRAVITY_TOP => GRAVITY_BOTTOM,
-            GRAVITY_BOTTOM => GRAVITY_TOP,
-            GRAVITY_TOP_LEFT => GRAVITY_BOTTOM_LEFT,
-            GRAVITY_BOTTOM_LEFT => GRAVITY_TOP_LEFT,
-            GRAVITY_TOP_RIGHT => GRAVITY_BOTTOM_RIGHT,
-            GRAVITY_BOTTOM_RIGHT => GRAVITY_TOP_RIGHT,
-            other => other,
-        }
+        Self::invert_edge(gravity, &[0, 2, 1, 3, 4, 6, 5, 8, 7])
     }
 }
 

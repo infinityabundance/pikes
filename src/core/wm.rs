@@ -443,10 +443,6 @@ fn rounded_box(x: f64, y: f64, w: f64, h: f64) -> TileRect {
     rect_from_edges(x0 as i64, y0 as i64, x1 as i64, y1 as i64)
 }
 
-fn work_area(area: TileRect, gaps_out: u32) -> TileRect {
-    inset_rect(area, gaps_out, gaps_out, gaps_out, gaps_out)
-}
-
 type FloatRect = (f64, f64, f64, f64);
 
 fn float_rect(r: TileRect) -> FloatRect {
@@ -967,7 +963,12 @@ pub fn match_keybinding(keycode: u32, depressed: u32) -> Option<WmCommand> {
             WmCommand::FocusDirection(direction)
         });
     }
-    if let Some(target) = digit_workspace(keycode) {
+    let digit = match keycode {
+        KEY_1..=10 => Some((keycode - KEY_1) as usize),
+        KEY_0 => Some(WORKSPACE_COUNT - 1),
+        _ => None,
+    };
+    if let Some(target) = digit {
         return Some(if shift {
             WmCommand::MoveToWorkspace {
                 window: None,
@@ -986,16 +987,6 @@ pub fn match_keybinding(keycode: u32, depressed: u32) -> Option<WmCommand> {
         (KEY_Q, false) => Some(WmCommand::Close(None)),
         (KEY_F, false) => Some(WmCommand::ToggleFloat(None)),
         (KEY_RETURN, false) => Some(WmCommand::ToggleFullscreen(None)),
-        _ => None,
-    }
-}
-
-/// Map the top-row digit keycodes `1..9` (2..10) and `0` (11) to 0-based
-/// workspace indices 0..9.
-fn digit_workspace(keycode: u32) -> Option<usize> {
-    match keycode {
-        KEY_1..=10 => Some((keycode - KEY_1) as usize),
-        KEY_0 => Some(WORKSPACE_COUNT - 1),
         _ => None,
     }
 }
@@ -1682,7 +1673,8 @@ impl Wm {
         if self.is_qconsole_special(workspace) {
             self.qconsole_panel(workspace, area)
         } else {
-            work_area(area, self.config.gaps_out)
+            let g = self.config.gaps_out;
+            inset_rect(area, g, g, g, g)
         }
     }
 
@@ -3356,13 +3348,6 @@ impl Wm {
         self.switch_workspace_in(next, output, area)
     }
 
-    fn switch_workspace_previous_in(&mut self, output: TileRect, area: TileRect) -> bool {
-        if let Some(previous) = self.last_workspace {
-            return self.switch_workspace_in(previous, output, area);
-        }
-        self.active_special.take().is_some()
-    }
-
     /// Switch the current workspace, restoring its remembered focus.
     pub fn switch_workspace(&mut self, workspace: usize) -> bool {
         let output = TileRect::new(0, 0, OUTPUT_WIDTH, OUTPUT_HEIGHT);
@@ -4173,22 +4158,6 @@ impl Wm {
     /// split matching each non-zero axis by bounded pixel deltas, clamping the
     /// split ratio to `0.1..=1.9`. Lone, floating, fullscreen/maximized and
     /// inactive-axis windows are unchanged.
-    fn resize_focused_in(&mut self, dx: i32, dy: i32, area: TileRect) -> bool {
-        let Some(surface) = self.focused() else {
-            return false;
-        };
-        self.resize_target_in(surface, dx, dy, area)
-    }
-
-    /// Explicit-target relative resize: only the focused tiled window is
-    /// resized (matching the bounded dispatch surface); non-focused targets
-    /// and floating/fullscreen windows are unchanged.
-    fn resize_window_in(&mut self, surface: SurfaceKey, dx: i32, dy: i32, area: TileRect) -> bool {
-        if self.focused() != Some(surface) {
-            return false;
-        }
-        self.resize_target_in(surface, dx, dy, area)
-    }
 
     fn resize_target_in(&mut self, surface: SurfaceKey, dx: i32, dy: i32, area: TileRect) -> bool {
         if (dx == 0 && dy == 0)
@@ -4479,7 +4448,11 @@ impl Wm {
                 outcome(self.switch_workspace_relative_in(delta, output, area))
             }
             WmCommand::SwitchWorkspacePrevious => {
-                outcome(self.switch_workspace_previous_in(output, area))
+                let switched = match self.last_workspace {
+                    Some(previous) => self.switch_workspace_in(previous, output, area),
+                    None => self.active_special.take().is_some(),
+                };
+                outcome(switched)
             }
             WmCommand::MoveToWorkspace {
                 window,
@@ -4521,9 +4494,16 @@ impl Wm {
                 outcome(self.set_default_layout_in(layout, area))
             }
             WmCommand::ToggleSplit => outcome(self.toggle_split_in()),
-            WmCommand::Resize { x, y } => outcome(self.resize_focused_in(x, y, area)),
+            WmCommand::Resize { x, y } => {
+                let resized = self
+                    .focused()
+                    .is_some_and(|surface| self.resize_target_in(surface, x, y, area));
+                outcome(resized)
+            }
             WmCommand::ResizeWindow { window, x, y } => {
-                outcome(self.resize_window_in(window, x, y, area))
+                let resized =
+                    self.focused() == Some(window) && self.resize_target_in(window, x, y, area);
+                outcome(resized)
             }
             WmCommand::SwapWindow { window, target } => outcome(
                 self.workspace_of(window)

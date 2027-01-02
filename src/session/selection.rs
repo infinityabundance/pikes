@@ -214,21 +214,6 @@ impl DeviceRef {
             _ => false,
         }
     }
-
-    fn emits_version(&self) -> u32 {
-        device_call!(self, |device| device.version())
-    }
-
-    fn is_focus_kind(&self, kind: SelectionKind) -> bool {
-        matches!(
-            (self, kind),
-            (Self::Data(_), SelectionKind::Clipboard) | (Self::Primary(_), SelectionKind::Primary)
-        )
-    }
-
-    fn is_control_kind(&self, kind: SelectionKind) -> bool {
-        self.is_control() && self.supports(kind)
-    }
 }
 
 struct DeviceRecord {
@@ -316,10 +301,6 @@ fn valid_actions(mask: u32) -> bool {
     mask & !0b111 == 0
 }
 
-fn new_delivery() -> [Delivery; 2] {
-    [Delivery::Pending, Delivery::Pending]
-}
-
 impl SelectionState {
     fn remove_offers_for_device_kind(&mut self, device: &ObjectId, kind: SelectionKind) {
         self.offers
@@ -378,12 +359,6 @@ impl SessionState {
                 .copied()
                 .unwrap_or(0)
                 < MAX_SELECTION_OFFERS_PER_CONNECTION
-    }
-
-    fn selection_note_offer_opened(&mut self, connection: ConnectionId) {
-        self.selection.open_offers = self.selection.open_offers.saturating_add(1);
-        let count = self.selection.offer_counts.entry(connection).or_insert(0);
-        *count = count.saturating_add(1);
     }
 
     fn selection_offer_destroyed(&mut self, offer_id: &ObjectId, connection: ConnectionId) {
@@ -465,7 +440,12 @@ impl SessionState {
         let Some(client) = device.client() else {
             return false;
         };
-        let version = device.emits_version();
+        let version = match device {
+            DeviceRef::Data(d) => d.version(),
+            DeviceRef::Primary(d) => d.version(),
+            DeviceRef::WlrControl(d) => d.version(),
+            DeviceRef::ExtControl(d) => d.version(),
+        };
         macro_rules! open_offer {
             ($offer:ty, $target:expr, $set:ident) => {{
                 let Ok(offer) = client
@@ -510,7 +490,9 @@ impl SessionState {
             }
             _ => return false,
         };
-        self.selection_note_offer_opened(connection);
+        self.selection.open_offers = self.selection.open_offers.saturating_add(1);
+        let count = self.selection.offer_counts.entry(connection).or_insert(0);
+        *count = count.saturating_add(1);
         self.selection.offers.insert(
             offer_id,
             OfferRecord {
@@ -839,7 +821,11 @@ impl SessionState {
             &record.id == device_id
                 && record.connection == connection
                 && &record.seat_id == seat_id
-                && record.device.is_focus_kind(kind)
+                && matches!(
+                    (&record.device, kind),
+                    (DeviceRef::Data(_), SelectionKind::Clipboard)
+                        | (DeviceRef::Primary(_), SelectionKind::Primary)
+                )
         });
         if !tracked {
             return;
@@ -894,7 +880,8 @@ impl SessionState {
             .find(|record| {
                 &record.id == device_id
                     && record.connection == connection
-                    && record.device.is_control_kind(kind)
+                    && record.device.is_control()
+                    && record.device.supports(kind)
             })
             .map(|record| record.seat_id.clone())
         else {
@@ -945,7 +932,7 @@ impl SessionState {
             seat_id: seat_id.clone(),
             device,
             focused,
-            delivery: new_delivery(),
+            delivery: [Delivery::Pending, Delivery::Pending],
         });
         self.refresh_selection_offers();
     }

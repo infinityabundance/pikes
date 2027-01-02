@@ -34,18 +34,6 @@ impl SessionState {
         self.control_supersede_stale_presentations();
     }
 
-    fn ensure_window_id(&mut self, key: SurfaceKey) -> u64 {
-        if let Some((_, id)) = self.window_ids.iter().find(|(entry, _)| *entry == key) {
-            return *id;
-        }
-        let id = self.next_window_id.max(1);
-        self.next_window_id = id.saturating_add(1);
-        self.window_ids.push((key, id));
-        self.window_keys.push((id, key));
-        self.bump_layout_generation();
-        id
-    }
-
     pub(crate) fn retire_window_id(&mut self, key: SurfaceKey) {
         let Some(index) = self.window_ids.iter().position(|(entry, _)| *entry == key) else {
             return;
@@ -75,12 +63,15 @@ impl SessionState {
 
     pub(crate) fn record_window_map(&mut self, key: SurfaceKey) {
         let existing = self.window_ids.iter().any(|(entry, _)| *entry == key);
-        self.ensure_window_id(key);
-        if existing {
-            // Remap of an existing protocol window keeps its stable id but is
-            // still a layout-intent change.
-            self.bump_layout_generation();
+        if !existing {
+            let id = self.next_window_id.max(1);
+            self.next_window_id = id.saturating_add(1);
+            self.window_ids.push((key, id));
+            self.window_keys.push((id, key));
         }
+        // New windows and remaps of an existing protocol window are both
+        // layout-intent changes (ids stay stable).
+        self.bump_layout_generation();
     }
 
     pub(crate) fn record_window_unmap(&mut self, _key: SurfaceKey, wm_handled: bool) {

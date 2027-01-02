@@ -16554,3 +16554,114 @@ IPC request coverage baseline (D224)
   `wayland-client` generated from the pinned XML and the real `ext_session_lock`
   lock fixture, plus the `src/session/lock_notify.rs` pure state-helper unit
   test (`lock_notification_state_helpers_follow_phase_and_alternation`).
+
+## 152. Bounded `hyprland_surface_v1` (v2) authority support (D306)
+
+- **Provenance and versions.** Pikes advertises the pinned Hyprland-private
+  `hyprland_surface_manager_v1` global at version **2**, matching the pinned
+  Hyprland 0.57.2 oracle observation (`hyprland_surface_manager_v1` v2) and
+  allowing clients to bind `hyprland_surface_v1` v2 and use
+  `set_visible_region` (since v2). The XML is copied verbatim (full BSD
+  copyright header, no semantic edits) into
+  `protocols/hyprland/hyprland-surface-v1.xml` from upstream
+  `hyprwm/hyprland-protocols` commit
+  `5758ab13d65e37a6a1ef085d2f56842dfa254235` (`hyprland-surface: add
+  set_visible_region (#13)`; last change to this file, content identical to
+  upstream `main` at fetch), file SHA-256
+  `d1c37cf912b71696344d825ca85e948cb7a0406d86b6836d07ff0e8a7670c497`. The
+  D305 pin `5c2317e086324053d97f5e0aa8a5132dfef5e013` predates that commit: its
+  `protocols/hyprland-surface-v1.xml` is version 1 only (SHA-256
+  `a6ceec46a42f71f9574b94a504e83dfd9ff7a4bb02e7a92a927a40f4a72566e8`) and has
+  no `set_visible_region`, so the v2 upstream revision is pinned here to follow
+  the actual XML interfaces/versions (both interfaces declare version 2) and
+  the required v2 request. Generation uses the pinned
+  `wayland-scanner =0.31.11` (no new crate). The manager global is registered
+  in both authority display constructors with the other authority globals.
+- **Creation, bounds and inert handling.** `get_hyprland_surface(id, surface)`
+  validates a live `wl_surface` owned by the requesting connection and tracked
+  by the authority (`client_surface_key`, the same validation as
+  alpha-modifier/viewporter/fractional-scale). A live surface holds at most
+  one live `hyprland_surface_v1` across all managers: a duplicate creation posts
+  `hyprland_surface_manager_v1.already_constructed` (0) on the manager, leaves
+  the existing association attached and makes the new object inert. Invalid,
+  foreign or dead surfaces leave the new object inert without a protocol error
+  (the XML defines none for creation); over-limit creation is also inert.
+  Bounds reuse the shared `SurfaceObjectTable` limits: at most
+  `MAX_SURFACE_OBJECT_RECORDS` (32) live records session-wide and
+  `MAX_SURFACE_OBJECT_RECORDS_PER_CONNECTION` (8) per connection (including
+  pending-revert records and destroyed-surface tombstones, bounded by the live
+  client objects owning them). Manager `destroy` is a valid no-op keeping all
+  existing per-surface objects valid and allowing rebinding.
+- **Opacity semantics and exact arithmetic.** `set_opacity(opacity fixed)`
+  accepts only the inclusive `0.0..=1.0` range (24.8 fixed units `0..=256`);
+  negative, above-1.0, infinite and NaN values post
+  `hyprland_surface_v1.out_of_range` (1) on the object immediately and leave
+  pending state unchanged (the wire fixed value cannot encode NaN, and the
+  pure conversion helper rejects it defensively). A valid value converts to
+  the alpha-modifier multiplier domain with the exact integer formula
+  `factor = (units * u32::MAX + 128) / 256`, where `units = round(value * 256)`
+  in `0..=256`: `0.0 -> 0`, `0.5 -> 0x8000_0000`, `1.0 -> u32::MAX` (clamped
+  by construction). The factor is double-buffered per surface and becomes
+  committed at the associated `wl_surface.commit` at the single authority
+  commit point. All existing layer construction paths share the
+  `alpha_layer_opacity` helper, which now combines the two committed factors
+  in one documented order and rounding:
+  `scale_opacity(scale_opacity(base, alpha_factor), hypr_factor)` with
+  `scale_opacity(base, factor) = (base * factor + u32::MAX/2) / u32::MAX`
+  clamped to `0..=1000` (deterministic round-half-up per step). The default
+  factor `u32::MAX` reproduces the previous opacity exactly at every layer
+  construction site (ordinary xdg toplevels, WM windows, lock surfaces and
+  layer-shell layers).
+- **State-only re-presentation.** A bufferless `wl_surface.commit` whose
+  committed opacity changed re-presents an already-mapped visible surface
+  through the existing `alpha_state_present`/scene transaction path (no new
+  snapshot or full-frame copy: `snapshot_full_copies` is unchanged); hidden,
+  unmapped or locked surfaces retain the committed factor for their next
+  presentation. The old `alpha_changed || viewport_changed` condition is
+  extended to include the hyprland opacity change. Root xdg layer/lock layer
+  paths build new layers with the committed factor through the shared helper.
+- **Visible-region hint.** `set_visible_region(region, since v2)` is an
+  optimization hint for content with alpha > 0. The authority copies the
+  bounded region at request time (immediate copy semantics, so the client may
+  destroy the `wl_region` immediately; NULL clears to empty) using existing
+  `wl_region` region-data capture and the existing `MAX_INPUT_REGION_RECTS`
+  (64) bound: at most 64 positive rectangles or an overflow flag are retained
+  as bounded pending/committed metadata (`visible_rects`/`visible_overflow`),
+  and the metadata is applied at the next commit. A dead/foreign region leaves
+  pending state unchanged; over-limit regions are bounded and never panic.
+  This increment **does not** use the hint for clipping, damage reduction or
+  any rendering optimisation; it accepts truthfully and never drops content
+  (drawing more than the hint is protocol-valid), and rendered pixels are
+  identical to the no-region case.
+- **Destroy, dead-surface, cleanup and recovery.** Object `destroy` detaches
+  the association and schedules defaults (`1.0` opacity and empty visible
+  region) for the next surface commit (double-buffered like
+  alpha-modifier/viewport), after which recreation is allowed. Destroying the
+  associated `wl_surface` releases live state and leaves a bounded tombstone:
+  non-destroy requests on the still-live object report `no_surface` (0)
+  (`set_opacity` and `set_visible_region`, each while the tombstone lives),
+  while `destroy` is silent cleanup (D299 corrected convention). Client
+  disconnect and surface teardown silently drop records; other connections are
+  unaffected. Opacity state is authority-owned, survives presentation-worker
+  SIGKILL/replacement (recovered scene re-presents exact blended pixels with
+  the original client connection), lock scenes and secure blanking remain
+  unchanged, hidden locked commits retain state and the committed opacity is
+  applied on unlock.
+- **Non-claims and verification.** No blur/backdrop effect use of opacity, no
+  visible-region clipping/damage optimisation, no new lock mechanism,
+  PAM/physical/live desktop or differential oracle run, no manifest change
+  (`requirements-v3.tsv`, `lab/budgets.env` and ceilings untouched). State is
+  purely authority-owned layer opacity metadata; no renderer change was made.
+  Verification: `tests/hyprland_surface.rs` (15 real `wayland-client`/
+  `wayland-scanner` tests: global v2/manager destroy/rebind, duplicate
+  `already_constructed`, exact ARGB 0.0/0.5/1.0 pixels, combined
+  alpha-modifier + hyprland opacity, out-of-range errors with preserved
+  healthy state, state-only re-present without snapshot copy, destroy revert
+  and recreation, dead-surface `no_surface` + silent destroy, disconnect
+  cleanup, 32/8 bounds and inert over-limit, layer-shell blending/state-only
+  update, visible-region Some/NULL/immediate-destroy/overflow no pixel change,
+  worker SIGKILL recovery, locked hidden retain/apply on unlock and WM window
+  exact pixels) plus `src/session/hyprland_surface.rs` unit tests for the
+  exact conversion/rounding range (including NaN), double-buffering/destroy/
+  reconnection, bounded hint metadata/overflow and per-connection/session
+  bounds.

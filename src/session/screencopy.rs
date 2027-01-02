@@ -93,7 +93,7 @@ pub(super) struct PendingScreencopy {
     copy_with_damage: bool,
     output_fd: OwnedFd,
     worker_epoch: u64,
-    started: Instant,
+    pub(super) started: Instant,
     canceled: bool,
 }
 
@@ -602,13 +602,5 @@ impl SessionState {
             }
         }
         self.flush_arena_retire();
-    }
-
-    pub(super) fn screencopy_next_deadline(&self) -> Option<Instant> {
-        self.screencopy
-            .pending
-            .values()
-            .map(|pending| pending.started + capture::CAPTURE_TIMEOUT)
-            .min()
     }
 }
