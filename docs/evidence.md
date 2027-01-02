@@ -21938,3 +21938,40 @@ no host devices, no Python). Artifacts are fresh under `lab/artifacts/`.
 - **Non-claims.** No new event kinds beyond `focusedmonv2`, no
   `destroyworkspacev2` for specials, no non-v2 workspace events, no live
   differential run, no ceiling/budget edits.
+
+## D312 — Special-workspace differential rows and refreshed D311 deployments
+
+- **Static gates (bounded lab).** `sh -n` on the two changed scripts PASS;
+  `./lab/run shell -- sh -c 'cd /pikes && sh deploy/validate.sh'`
+  (`shell-1798879949`, exit 0, `PASS=151 FAIL=0`); orchestrator reran the
+  same static check before deployment (`PASS=151 FAIL=0`).
+- **Staging and images (authorized host Docker/VNC deployment phase).**
+  `sh deploy/comparison/scripts/build-context.sh` (`shell-1798880188`, exit
+  0) and `sh deploy/pikes/scripts/build-context.sh` (`shell-1798880221`, exit
+  0) staged identical D311 context: `pikes_sha256=83156bc3e3f3b25030660b3410e3f02d798501420498b172349c7c060bf5e95b`,
+  `pikes-compat-lua_sha256=439edf15469d3950c1d9a6e6235f6616f57b3b2fb4214ad9ad209b1341215f3d`,
+  `pikes-compat-hypr_sha256=25fbdf502dba9624b26b02e4f7e5f7fbaa4c4fa74fb672610c3ed6bba139534d`,
+  `cargo_lock_sha256=47da123a07260d1c2372feb94824e5229453a702f83dfd5da004e807af9023eb`,
+  rust 1.100.1. Comparison images rebuilt: candidate `183c8505cf0f`,
+  reference `36d531504cf3`, harness `e5fbc723ea07` (the first comparison
+  rerun used the previous D308 candidate context and honestly showed
+  `special_*_id_present=true` for candidate; after restaging D311 the rerun
+  matched). `docker compose -f deploy/comparison/compose.yaml up --no-build`
+  exited 0: `comparison_complete=yes rows=38 match=32 diff=6 unknown=0`,
+  `result=RAN` both; all seven special-workspace rows MATCH and
+  `compositor_query_ready=yes/yes` MATCH; DIFFs remaining are protocol count
+  71/37 and hash, binds 252/232, legacy DISPLAY (reference present, candidate
+  absent) and its two reload summaries. Timing line 964/167 ms single TCG
+  observation; frames captured (`changed=yes`);
+  `pixel_comparison=NOT_RUN visual_parity_claim=NO performance_claim=NO`.
+- **Standalone desktop.** Rebuilt from same context (`dd4bbc56007e…`);
+  `docker compose -f deploy/pikes/compose.yaml up -d --no-build` recreated
+  `pikes-desktop-desktop-1` over preserved volumes (started
+  2027-01-02T09:02:25Z, `127.0.0.1:5900->5900/tcp`). Guest observation:
+  `result=RAN`, `session_ready=yes status=ready`, `theme_name=vantablack`,
+  `font_seed=skipped font_persisted=yes`, 5/5 layers, 46 shortcuts,
+  `launch_env_probe=ran` with all launch-env rows OK, and binary hashes
+  matching `context.lock`.
+- **Non-claims.** No event-socket capture, no pixel/visual/performance claim,
+  no source change in D312 beyond deployment scripts; no budget ceiling or
+  requirements-v3 edit; no volume deleted.

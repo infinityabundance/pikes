@@ -279,6 +279,69 @@ else
 fi
 hctl dispatch 'hl.dsp.focus({ workspace = "1" })' >/dev/null 2>&1 || true
 
+# Special-workspace IPC JSON shape observation shared by both roles. Pinned
+# Hyprland omits "id" from special workspace entries in j/workspaces,
+# j/clients[].workspace and j/monitors[].specialWorkspace; the differential
+# harness compares the normalized rows across reference and candidate.
+hctl dispatch 'hl.dsp.workspace.toggle_special("scratchpad")' >/dev/null 2>&1 || true
+i=0
+while [ "$i" -lt 100 ]; do
+    if hctl -j workspaces 2>/dev/null | jq -e '.[] | select(.name == "special:scratchpad")' >/dev/null 2>&1; then
+        break
+    fi
+    if hctl -j monitors 2>/dev/null | jq -e '.[0].specialWorkspace.name // "" | length > 0' >/dev/null 2>&1; then
+        break
+    fi
+    sleep 0.2
+    i=$((i + 1))
+done
+hctl_json "$EVIDENCE/workspaces-special.json" -j workspaces || true
+hctl_json "$EVIDENCE/monitors-special.json" -j monitors || true
+if [ -n "$FOOT_ADDR" ]; then
+    hctl dispatch "hl.dsp.window.move({ window = \"address:$FOOT_ADDR\", workspace = \"special:scratchpad\", follow = false })" >/dev/null 2>&1 || true
+    i=0
+    while [ "$i" -lt 100 ]; do
+        if hctl -j clients 2>/dev/null | jq -e '.[] | select(.class == "comparison-foot") | select(.workspace.name == "special:scratchpad")' >/dev/null 2>&1; then
+            break
+        fi
+        sleep 0.2
+        i=$((i + 1))
+    done
+fi
+hctl_json "$EVIDENCE/clients-special.json" -j clients || true
+v=unknown
+if [ -s "$EVIDENCE/workspaces-special.json" ] \
+        && jq -e . "$EVIDENCE/workspaces-special.json" >/dev/null 2>&1; then
+    if jq -e '.[] | select(.name == "special:scratchpad")' \
+            "$EVIDENCE/workspaces-special.json" >/dev/null 2>&1; then
+        v=yes
+    else
+        v=no
+    fi
+fi
+put "special_workspace_listed=$v"
+v="$(jq -r '[.[] | select(.name == "special:scratchpad")][0] | has("id")' "$EVIDENCE/workspaces-special.json" 2>/dev/null)"
+case "$v" in true|false) ;; *) v=unknown ;; esac
+put "special_workspace_id_present=${v:-unknown}"
+v="$(jq -r '[.[] | select(.name == "special:scratchpad")][0].type // empty' "$EVIDENCE/workspaces-special.json" 2>/dev/null)"
+put "special_workspace_type=${v:-unknown}"
+v="$(jq -r '.[0].specialWorkspace | has("id")' "$EVIDENCE/monitors-special.json" 2>/dev/null)"
+case "$v" in true|false) ;; *) v=unknown ;; esac
+put "special_monitor_id_present=${v:-unknown}"
+v="$(jq -r '.[0].specialWorkspace.name // empty' "$EVIDENCE/monitors-special.json" 2>/dev/null)"
+put "special_monitor_name=${v:-unknown}"
+v="$(jq -r '[.[] | select(.class == "comparison-foot")][0].workspace | has("id")' "$EVIDENCE/clients-special.json" 2>/dev/null)"
+case "$v" in true|false) ;; *) v=unknown ;; esac
+put "special_client_workspace_id_present=${v:-unknown}"
+v="$(jq -r '[.[] | select(.class == "comparison-foot")][0].workspace.name // empty' "$EVIDENCE/clients-special.json" 2>/dev/null)"
+put "special_client_workspace_name=${v:-unknown}"
+if [ -n "$FOOT_ADDR" ]; then
+    hctl dispatch "hl.dsp.window.move({ window = \"address:$FOOT_ADDR\", workspace = \"1\", follow = false })" >/dev/null 2>&1 || true
+fi
+if hctl -j monitors 2>/dev/null | jq -e '.[0].specialWorkspace.name // "" | length > 0' >/dev/null 2>&1; then
+    hctl dispatch 'hl.dsp.workspace.toggle_special("scratchpad")' >/dev/null 2>&1 || true
+fi
+
 rss=0
 pcount=0
 if [ -f "$EVIDENCE/compositor-pids.txt" ]; then

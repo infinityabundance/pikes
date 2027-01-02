@@ -23892,3 +23892,54 @@ Omarchy edit, no diagnose schema change (`field_count=76`), no minification.
   `destroyworkspacev2` for specials and no `moveworkspace*` events; no live
   differential run in this increment; `requirements-v3.tsv`, `lab/budgets.env`
   and ceilings untouched.
+
+## D312 — Special-workspace differential rows and refreshed D311 deployments
+
+- **Decision.** The shared comparison workload now exercises a real special
+  workspace after restoring workspace 1: it toggles
+  `hl.dsp.workspace.toggle_special("scratchpad")`, waits bounded for the
+  workspace/monitor state, moves the deterministic `comparison-foot` window
+  into `special:scratchpad` with `follow = false`, and records 7 normalized
+  rows from `j/workspaces`, `j/monitors` and `j/clients`
+  (`special_workspace_listed`, `special_workspace_id_present`,
+  `special_workspace_type`, `special_monitor_id_present`,
+  `special_monitor_name`, `special_client_workspace_id_present`,
+  `special_client_workspace_name`), then restores the window to workspace 1
+  and hides an active special workspace. `compare-evidence.sh` also compares
+  `compositor_query_ready` (previously recorded but not in the report). No
+  claim lines changed.
+- **Fresh differential run.** Context binaries were restaged from HEAD
+  `ae6658b` (D311) in the bounded lab (`shell-1798880188` comparison,
+  `shell-1798880221` pikes; `pikes=83156bc3…`, `pikes-compat-lua=439edf15…`,
+  `pikes-compat-hypr=25fbdf50…`, Cargo.lock `47da123a…`, rust 1.100.1).
+  First rerun of the D312 comparison exposed that the candidate image was
+  still built from the pre-D310/D311 context (rows
+  `special_*_id_present=true` vs reference `false`); candidate image was
+  rebuilt with the restaged D311 context (`183c8505cf0f`; reference
+  `36d531504cf3`, harness `e5fbc723ea07`) and the comparison rerun completed
+  `comparison_complete=yes rows=38 match=32 diff=6 unknown=0`, `result=RAN`
+  both. All special-workspace rows MATCH (`listed=yes`, `id_present=false` in
+  workspaces/monitors/clients, `type=special`,
+  `monitor_name=client_workspace_name=special:scratchpad`), and
+  `compositor_query_ready=yes/yes` MATCHes (closing the D271 differential
+  observation). Remaining honest DIFFs: `protocol_count` 71/37,
+  `protocol_interfaces_sha256`, `binds_count` 252/232,
+  `launch_env_legacy_display` reference present/candidate absent (Xwayland),
+  and the two `launch_env_*_reload` summaries containing that field. Both
+  frames captured (`changed=yes`); timing line `workspace_switch_dispatch_ms`
+  964/167 ms is a single emulated TCG observation, not a certification.
+  `pixel_comparison=NOT_RUN`, `visual_parity_claim=NO`, `performance_claim=NO`.
+- **Live desktop refresh.** The standalone image was rebuilt from the same
+  D311 context (`dd4bbc56007e…`) and recreated over the persisted volumes
+  (`2027-01-02T09:02:25Z`, `127.0.0.1:5900`). Guest evidence: `result=RAN`,
+  `session_ready=yes status=ready`, persisted `theme_name=vantablack`,
+  `font_seed=skipped`, 5/5 mapped layers, 46 shortcuts, terminal mapped,
+  launch-env probe via Pikes exec all OK (wayland/socket/connect,
+  xdg_runtime, hypr_sockets, dbus, pulse, pipewire; legacy display absent),
+  and `/usr/bin/pikes`/`pikes-compat-hypr` hashes match `context.lock`.
+  Only dangling untagged images (3.336 GB) were pruned before rebuild; no
+  volumes or tagged images deleted.
+- **Non-claims.** No event-socket special-workspace capture in the workload,
+  no visual/pixel/performance parity claim, no Xwayland implementation, no
+  authority/renderer/adapter source change in D312 itself (script-only plus
+  deployment refresh).

@@ -5413,6 +5413,25 @@ claim without evidence. Keep classifications honest and the authority razor-thin
   `visual_parity_claim=NO`, `performance_claim=NO`. No physical/Xwayland/
   adapter-replacement-live claim; raw report in the preserved comparison
   volume.
+  **D312 special-workspace differential rows (2027-01-02):** the shared
+  workload toggles `hl.dsp.workspace.toggle_special("scratchpad")`, moves
+  the deterministic foot window into it, records seven
+  `special_workspace_*`/`special_monitor_*`/`special_client_*` rows from
+  `j/workspaces`/`j/monitors`/`j/clients`, restores the window and hides the
+  special; the harness also compares `compositor_query_ready`. After restaging
+  HEAD `ae6658b` D311 binaries (`pikes=83156bc3…`, `lua=439edf15…`,
+  `hypr=25fbdf50…`; candidate `183c8505cf0f`, reference `36d531504cf3`,
+  harness `e5fbc723ea07`) the fresh run is `rows=38 match=32 diff=6
+  unknown=0`, `result=RAN` both: all seven special-workspace rows MATCH
+  (listed yes, no `id` field in any shape, type special, names
+  `special:scratchpad`) and `compositor_query_ready` MATCH yes/yes. Remaining
+  DIFFs: protocol_count 71/37 and hash, binds 252/232, legacy DISPLAY
+  reference present/candidate absent plus its two reload summaries. Standalone
+  desktop rebuilt from the same D311 context (`dd4bbc56007e…`, started
+  2027-01-02T09:02:25Z) over persisted volumes: `result=RAN`, vantablack
+  persisted, 5/5 layers, 46 shortcuts, launch-env probe all OK. Single TCG
+  timing 964/167 ms not certification; no event-socket special capture, no
+  Xwayland, no visual/performance claim.
 - [ ] **Fair timing comparison in the same emulator.** Time menu open, workspace
   switch and wallpaper change on Hyprland and Pikes under identical emulated
   hardware, reporting medians and tail observations honestly (emulator/TCG
@@ -5437,7 +5456,8 @@ claim without evidence. Keep classifications honest and the authority razor-thin
   photon).
 - [ ] **Direct DRM/KMS/physical presentation validation** remains outstanding
   and must not be claimed from the software/nested lab.
-- [ ] **`hyprctl` version query (D261 observation):** the comparison workload
+- [x] **`hyprctl` version query (D261 resolved by D271/D312):** the comparison
+  workload
   records `compositor_query_ready=no` for the candidate because the adapter
   does not serve `j/version`/`version`; establish whether any pinned Omarchy
   consumer requires it and add a truthful bounded query if so.
@@ -5447,8 +5467,9 @@ claim without evidence. Keep classifications honest and the authority razor-thin
   identity only (`compositor=pikes`, Cargo package version, commit/date
   explicitly `unknown`; no fabricated Hyprland commit/build data). Unit and
   adapter integration tests cover exact classification, response shape and
-  shim forwarding; the QEMU comparison workload has not been rerun, so the
-  differential `compositor_query_ready=yes` observation remains unverified.
+  shim forwarding. **D312:** the fresh QEMU differential run records
+  `row=compositor_query_ready reference=yes candidate=yes status=MATCH`,
+  resolving the differential observation.
 - [ ] **Event-socket and runtime-file companion contracts (D259 research):**
   stock `omarchy-hyprland-monitor-watch` subscribes to `monitoradded*`/
   `monitorremoved*` events which Pikes does not emit yet; establish truthful
