@@ -1587,7 +1587,7 @@ values must be `verified:<outcome>[:<mechanism>]` in the differential gate.
   `window_pin=KEY,0|1` (4-field `window_meta` unchanged) and Hypr JSON
   emits truthful `pinned:true|false`. `hypr_ipc.rs` accepts only closed
   pin/absolute geometry/center/alter_zorder forms; `hyprctl` shim adds
-  bounded non-JSON `--batch` dispatch (<=16 chunks, one `ok`/bounded error
+  bounded non-JSON `--batch` dispatch (<=32 chunks, one `ok`/bounded error
   line per command, structural/mixed/oversized/too-many rejected) while
   preserving `-j --batch getoption`. Real proof: `working-day-court`
   `window_pop` PASS via real pinned script/private shim/real foot

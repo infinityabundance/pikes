@@ -23147,3 +23147,54 @@ Omarchy edit, no diagnose schema change (`field_count=76`), no minification.
   CPU 0 ns / 0 context switches; consumer audit PASS (`shell-1798860968`,
   `rows=107 citations=188 content_matches=107 citation_matches=188
   evidence_symbols=49 uncovered_dynamic=0 uncovered_companion=0`).
+
+## D298 — Bounded dispatch batch covers the full window set (`Q82`)
+
+- **Decision.** `MAX_BATCH_DISPATCH` in `src/compat_adapter/hyprctl.rs` is 32,
+  tied to the bounded window set rather than an arbitrary constant: the
+  authority admits at most `core::MAX_LAYERS = 32` windows/layers and the
+  adapter's `state::MAX_WINDOWS = 32` caps `j/clients`, so 32 dispatch chunks
+  cover every window the stock `omarchy-hyprland-window-close-all` script can
+  batch (one close per client) as well as `omarchy-hyprland-window-pop`. The
+  same bound caps mixed closed-query batches (32 chunks, 512 KiB joined).
+  `MAX_ARG_BYTES` equals `MAX_TOTAL_ARG_BYTES` (4096, itself the request cap
+  `state::MAX_REQUEST_BYTES`) so a worst-case 32-chunk close-all batch with
+  16-hex-digit addresses (2,365 B: 32 × `dispatch omarchy-close-window
+  0x<16 hex> ;` plus separators) fits; previously the 2048-byte per-argument
+  cap rejected it even after raising the chunk bound. Dispatch-only batches
+  still accept only bounded dispatch chunks; non-dispatch chunks remain
+  rejected.
+- **Alternatives.** Raising every constant proportionally (rejected: ties no
+  bound to a real resource); accepting arbitrary batch chunks like Hyprland
+  (rejected: keeps the closed, bounded dispatch grammar and only widens the
+  chunk count to the admitted window set); increasing `MAX_WINDOWS` or
+  `MAX_LAYERS` (rejected: authority budgets and tests depend on 32);
+  recomputing a dynamic bound per batch (rejected: no consumer benefit, the
+  bounded window set is the real ceiling).
+- **Acceptance.** Unit tests `parses_bounded_dispatch_batch_without_json_and_
+  rejects_all_else` and the mixed-batch test updated to exactly 32 accepted /
+  33 rejected (`bounded`/`over_bound` naming). Integration tests
+  `full_window_set_authority_state` (32 windows ids 1..=32) and
+  `hypr_ipc_close_all_batch_covers_full_bounded_window_set` (unlocked: 32
+  `ok` responses and all 32 `omarchy-close-window <id>` commands recorded;
+  locked: 32 error lines and zero mutations). Manifest: Q82 Implemented
+  (inventory 79 Implemented / 15 Partial / 13 Missing, 0 Verified parity); Q83
+  note updated to `<=32`; docs `compatibility*.md`/`README.md` current-status
+  rows updated `<=16` → `<=32`. Fresh orchestrator gates: fmt PASS
+  (`fmt-1798861475`); focused `--bin pikes-compat-hypr` 48/0,
+  `hypr_ipc_adapter` 50/0, `compat_lua_adapter` 97/0 (`shell-1798861480`);
+  full `./lab/run test` 1,213 passed / 0 failed / 61 ignored
+  (`test-1798861538`); budget PASS (`budget-1798861623`): authority SLOC
+  52,392/52,400, renderer 2,378/2,400, adapter Rust 13,449/13,450, Lua shim
+  2,236/2,250, deployment 72,732/72,800, authority stripped
+  4,680,600/4,700,000 B, hypr adapter stripped 686,856/695,800 B, deployment
+  stripped 6,516,176/6,650,000 B, ready RSS 6,576/6,656 KiB, idle CPU 0 ns /
+  0 context switches; consumer audit PASS (`shell-1798861644`, `rows=107
+  citations=188 content_matches=107 citation_matches=188
+  evidence_symbols=49 uncovered_dynamic=0 uncovered_companion=0`).
+- **Non-claims.** Dispatch-only batches and closed mixed-query batches remain
+  the only accepted forms (Hyprland also accepts arbitrary batch chunks);
+  `MAX_WINDOWS = 32` truncation still matches the authority window bound;
+  no new dispatcher semantics; no live desktop rebuild or differential
+  parity run; no Verified parity claim; `requirements-v3.tsv`,
+  `lab/budgets.env` and ceilings untouched.

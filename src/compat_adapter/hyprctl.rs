@@ -21,12 +21,13 @@
 //! * `-j getoption NAME` for the closed Pikes policy option set below.
 //! * `-j --batch "getoption A ; getoption B ; ..."` for semicolon-separated
 //!   `getoption NAME` commands only (blank-line separated JSON chunks).
-//! * `--batch "dispatch EXPR ; dispatch EXPR ..."` for up to 16 bounded
+//! * `--batch "dispatch EXPR ; dispatch EXPR ..."` for up to 32 bounded
 //!   semicolon-separated closed dispatch requests (one `ok`/error line per
-//!   command, matching the stock window-pop script's batch contract), or a
-//!   closed mixed query batch of `j/getoption NAME`, `devices`, `binds` and
-//!   `dispatch EXPR` chunks joined with blank lines (pinned keybindings cache
-//!   query).
+//!   command, matching the stock window-pop script's batch contract and the
+//!   stock close-all script's one-close-per-client batch across the full
+//!   bounded 32-window snapshot), or a closed mixed query batch of up to 32
+//!   `j/getoption NAME`, `devices`, `binds` and `dispatch EXPR` chunks joined
+//!   with blank lines (pinned keybindings cache query).
 //! * `binds` and `-j binds` forwarded as the bounded adapter `binds`/`j/binds`
 //!   queries (installed configured records: `key`, `keycode`, `modmask`,
 //!   `description`, opaque `dispatcher: __lua`, empty `arg`), with the plain
@@ -69,10 +70,19 @@ pub use crate::hypr::{
 };
 
 pub const MAX_ARGS: usize = 16;
-pub const MAX_ARG_BYTES: usize = 2048;
+// Per-argument cap equals the total-argument bound (the whole request is
+// already capped at state::MAX_REQUEST_BYTES = 4096), so a full 32-chunk
+// close-all batch with 16-hex-digit addresses (worst case 2365 bytes) fits.
+pub const MAX_ARG_BYTES: usize = 4096;
 pub const MAX_TOTAL_ARG_BYTES: usize = 4096;
 pub const MAX_BATCH_OPTIONS: usize = 8;
-pub const MAX_BATCH_DISPATCH: usize = 16;
+// Bound tied to the bounded window set: the authority admits at most
+// `core::MAX_LAYERS = 32` windows/layers and the adapter's `state::MAX_WINDOWS
+// = 32` caps `j/clients`, so 32 close chunks cover every window the stock
+// `omarchy-hyprland-window-close-all` batch can report. Also caps mixed
+// closed-query batch chunks (each chunk response and the 512 KiB joined
+// total stay bounded).
+pub const MAX_BATCH_DISPATCH: usize = 32;
 pub const MAX_BATCH_RESPONSE_BYTES: usize = 512 * 1024;
 pub const MAX_RESPONSE_BYTES: usize = 256 * 1024;
 pub const MAX_ERROR_BYTES: usize = 240;
@@ -1399,12 +1409,20 @@ mod tests {
                 "must reject dispatch batch {raw:?}"
             );
         }
-        let many = (0..=MAX_BATCH_DISPATCH)
+        let bounded = (0..MAX_BATCH_DISPATCH)
+            .map(|_| "dispatch hl.dsp.focus({ workspace = \"1\" })")
+            .collect::<Vec<_>>()
+            .join(" ; ");
+        assert!(matches!(
+            parse_args(&args(&["--batch", bounded.as_str()])),
+            Ok(Command::BatchDispatch(chunks)) if chunks.len() == MAX_BATCH_DISPATCH
+        ));
+        let over_bound = (0..=MAX_BATCH_DISPATCH)
             .map(|_| "dispatch hl.dsp.focus({ workspace = \"1\" })")
             .collect::<Vec<_>>()
             .join(" ; ");
         assert_eq!(
-            parse_args(&args(&["--batch", many.as_str()])),
+            parse_args(&args(&["--batch", over_bound.as_str()])),
             Err(ShmError::BatchTooLarge)
         );
     }
@@ -1431,20 +1449,20 @@ mod tests {
                 Command::Dispatch("hl.dsp.focus({ workspace = \"2\" })".to_string()),
             ]))
         );
-        let sixteen = (0..MAX_BATCH_DISPATCH)
+        let bounded = (0..MAX_BATCH_DISPATCH)
             .map(|_| "devices")
             .collect::<Vec<_>>()
             .join(" ; ");
         assert!(matches!(
-            parse_args(&args(&["--batch", sixteen.as_str()])),
+            parse_args(&args(&["--batch", bounded.as_str()])),
             Ok(Command::BatchMixed(chunks)) if chunks.len() == MAX_BATCH_DISPATCH
         ));
-        let seventeen = (0..=MAX_BATCH_DISPATCH)
+        let over_bound = (0..=MAX_BATCH_DISPATCH)
             .map(|_| "devices")
             .collect::<Vec<_>>()
             .join(" ; ");
         assert_eq!(
-            parse_args(&args(&["--batch", seventeen.as_str()])),
+            parse_args(&args(&["--batch", over_bound.as_str()])),
             Err(ShmError::BatchTooLarge)
         );
         for spec in [

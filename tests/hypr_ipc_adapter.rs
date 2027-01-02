@@ -3507,7 +3507,8 @@ fn hypr_ipc_window_pop_pin_geometry_zorder_and_batch() {
     let after_unpin_state = sess.ctl("omarchy-state");
     let after_unpin_layout = sess.status()["wm_layout"].clone();
     let mut many = Vec::new();
-    for _ in 0..=16 {
+    // `MAX_BATCH_DISPATCH` (src/compat_adapter/hyprctl.rs) + 1 chunks.
+    for _ in 0..=32 {
         many.push(format!(
             "dispatch hl.dsp.window.pin({{ window = \"address:{addr}\" }})"
         ));
@@ -6299,6 +6300,27 @@ fn selector_authority_state(locked: bool) -> String {
     )
 }
 
+/// Full bounded window set (authority `MAX_LAYERS` / adapter `MAX_WINDOWS`):
+/// 32 windows with ids 1..=32 on workspace 1, window 1 focused.
+fn full_window_set_authority_state(locked: bool) -> String {
+    let app = hex_lower(b"close-all");
+    let title = hex_lower(b"Close All");
+    let mut state = format!(
+        "ok\nv=1\nsession_id=0123456789abcdef\npid=1000\nwl_socket=wayland-0\nsession_time=1700000000\noutput_name=HEADLESS-1\noutput_width=320\noutput_height=240\noutput_scale=1\nwm=1\nworkspace=1\nworkspace_count=1\nworkspace_entry=1,1,32\nfocus_key=1:1\nfocus_app_hex=\nfocus_title_hex=\npointer_x=-1\npointer_y=-1\nlocked={}\nlock_phase={}\nwm_layout=dwindle\nwm_gaps_in=0\nwm_gaps_out=0\nwm_border_size=0\ndecoration_rounding=0\nanimations_enabled=0\ndecoration_blur=0\ndecoration_shadow=0\nmisc_disable_autoreload=1\ndebug_suppress_errors=0\nkeymap_layout=us\nkeymap_variant=\nusable_area=0,0,320,240\n",
+        u8::from(locked),
+        if locked { "locked" } else { "unlocked" },
+    );
+    for id in 1..=32u64 {
+        let focused = u8::from(id == 1);
+        let pid = id + 100;
+        state.push_str(&format!(
+            "window=1:{id},1,0,0,160,240,{focused},1,{app},{title}\nwindow_meta=1:{id},{id},0,0\nwindow_pid=1:{id},{pid}\n"
+        ));
+    }
+    state.push_str("windows_total=32\nwindows_emitted=32\ntruncated=0\nend\n");
+    state
+}
+
 fn spawn_recording_authority(
     runtime_dir: &Path,
     locked: bool,
@@ -6616,6 +6638,164 @@ fn hypr_ipc_locked_window_selector_rejects_without_authority_call() {
     stop.store(true, Ordering::Relaxed);
     let _ = handle.join();
     let _ = fs::remove_dir_all(&runtime);
+}
+
+#[test]
+fn hypr_ipc_close_all_batch_covers_full_bounded_window_set() {
+    // The bounded window set is 32 (authority `MAX_LAYERS`, adapter
+    // `state::MAX_WINDOWS` caps `j/clients`), so the stock close-all batch has
+    // at most 32 `dispatch hl.dsp.window.close` chunks.
+    const WINDOWS: usize = 32;
+    let runtime = std::env::temp_dir().join(format!("pikes-hypr-close-all-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&runtime);
+    fs::create_dir_all(&runtime).expect("create fake authority runtime");
+    let (stop, requests, handle) = spawn_recording_authority_with_state(
+        &runtime,
+        false,
+        full_window_set_authority_state(false),
+    );
+    let xdg = runtime.join("xdg");
+    DirBuilder::new()
+        .mode(0o700)
+        .create(&xdg)
+        .expect("create fake xdg dir");
+    let signature = format!("hypr-close-all-{}", std::process::id());
+    let mut adapter = AdapterProc::spawn_in(&runtime, &xdg, &signature, Some(20));
+    let shim_link = create_hyprctl_symlink(&xdg);
+    let shim_work = create_shim_workdir(&xdg);
+
+    // Build the batch exactly like omarchy-hyprland-window-close-all: one
+    // `dispatch hl.dsp.window.close({ window = "address:<addr>" })` per
+    // non-empty address in `hyprctl clients -j`, joined with ` ; `.
+    let clients = wait_request_contains(
+        &adapter,
+        "j/clients",
+        "\"address\":\"0x20\"",
+        "close-all full bounded window snapshot",
+    );
+    let mut addresses = Vec::new();
+    let mut rest = clients.as_str();
+    while let Some(start) = rest.find("\"address\":\"0x") {
+        let after = &rest[start + "\"address\":\"".len()..];
+        let end = after.find('"').expect("address terminator");
+        addresses.push(after[..end].to_string());
+        rest = &after[end..];
+    }
+    addresses.sort();
+    addresses.dedup();
+    assert_eq!(
+        addresses.len(),
+        WINDOWS,
+        "bounded j/clients window set: {clients}"
+    );
+    let batch = addresses
+        .iter()
+        .map(|address| {
+            format!("dispatch hl.dsp.window.close({{ window = \"address:{address}\" }})")
+        })
+        .collect::<Vec<_>>()
+        .join(" ; ");
+    let (ok, stdout, stderr) = run_shim(
+        &shim_link,
+        &shim_work,
+        &["--batch", &batch],
+        Some(&xdg),
+        Some(&signature),
+    );
+    assert!(ok, "close-all batch failed: stderr={stderr:?}");
+    assert!(stderr.is_empty(), "close-all batch stderr={stderr:?}");
+    assert_eq!(
+        stdout,
+        "ok\n".repeat(WINDOWS),
+        "one ok line per close-all chunk"
+    );
+    let recorded = requests.lock().expect("recorded requests").clone();
+    for id in 1..=WINDOWS {
+        let expected = format!("omarchy-close-window {id}");
+        assert!(
+            recorded.iter().any(|request| request == &expected),
+            "missing recorded {expected}: {recorded:?}"
+        );
+    }
+    assert_eq!(
+        recorded_command_count(&requests),
+        WINDOWS,
+        "one authority close command per reported window"
+    );
+    adapter.kill();
+    stop.store(true, Ordering::Relaxed);
+    let _ = handle.join();
+    let _ = fs::remove_dir_all(&runtime);
+
+    // The same 32-chunk batch while locked exits zero with 32 per-command
+    // error lines and sends no authority mutation.
+    let locked_runtime = std::env::temp_dir().join(format!(
+        "pikes-hypr-close-all-locked-{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&locked_runtime);
+    fs::create_dir_all(&locked_runtime).expect("create locked fake authority runtime");
+    let (stop, locked_requests, handle) = spawn_recording_authority_with_state(
+        &locked_runtime,
+        true,
+        full_window_set_authority_state(true),
+    );
+    let locked_xdg = locked_runtime.join("xdg");
+    DirBuilder::new()
+        .mode(0o700)
+        .create(&locked_xdg)
+        .expect("create locked fake xdg dir");
+    let locked_signature = format!("hypr-close-all-locked-{}", std::process::id());
+    let mut locked_adapter =
+        AdapterProc::spawn_in(&locked_runtime, &locked_xdg, &locked_signature, Some(20));
+    wait_request(
+        &locked_adapter,
+        "j/locked",
+        |response| response == "{\"locked\":true}",
+        "locked close-all snapshot",
+    );
+    wait_request_contains(
+        &locked_adapter,
+        "j/clients",
+        "\"address\":\"0x20\"",
+        "locked close-all windows",
+    );
+    let locked_link = create_hyprctl_symlink(&locked_xdg);
+    let locked_work = create_shim_workdir(&locked_xdg);
+    let (ok, stdout, stderr) = run_shim(
+        &locked_link,
+        &locked_work,
+        &["--batch", &batch],
+        Some(&locked_xdg),
+        Some(&locked_signature),
+    );
+    assert!(
+        ok,
+        "locked close-all batch exits zero with per-command errors"
+    );
+    assert!(
+        stderr.is_empty(),
+        "locked close-all batch stderr={stderr:?}"
+    );
+    let lines: Vec<&str> = stdout.lines().collect();
+    assert_eq!(
+        lines.len(),
+        WINDOWS,
+        "one line per locked close-all chunk: {stdout:?}"
+    );
+    assert!(
+        lines.iter().all(|line| *line == "err locked"),
+        "locked close-all lines: {stdout:?}"
+    );
+    assert_eq!(
+        recorded_command_count(&locked_requests),
+        0,
+        "locked close-all must not mutate authority state"
+    );
+    locked_adapter.kill();
+    stop.store(true, Ordering::Relaxed);
+    let _ = handle.join();
+    let _ = fs::remove_dir_all(&locked_runtime);
 }
 
 #[test]

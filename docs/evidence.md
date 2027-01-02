@@ -21461,3 +21461,41 @@ no host devices, no Python). Artifacts are fresh under `lab/artifacts/`.
   mapped toplevels only; `getprop` keeps address-only token validation; no
   live desktop/differential parity claim; `requirements-v3.tsv`,
   `lab/budgets.env` and ceilings untouched.
+
+## D298 — Bounded dispatch batch covers the full window set (`Q82`)
+
+- **Commands run (orchestrator, bounded lab).** `./lab/run fmt`
+  (`fmt-1798861475`, exit 0); focused `cargo test --locked --offline --features
+  lab-hooks` per target (`shell-1798861480`): `--bin pikes-compat-hypr` 48
+  passed / 0 failed, `--test hypr_ipc_adapter` 50/0, `--test
+  compat_lua_adapter` 97/0; full `./lab/run test` (`test-1798861538`, exit 0,
+  1,213 passed / 0 failed / 61 ignored); budget (`budget-1798861623`,
+  `budget_verdict=PASS`); consumer audit (`shell-1798861644`,
+  `verdict=PASS`, `rows=107 citations=188 content_matches=107
+  citation_matches=188 evidence_symbols=49 uncovered_dynamic=0
+  uncovered_companion=0`); no live desktop/oracle/comparison run in this
+  increment.
+- **Budget evidence (`budget-1798861623`).** Authority SLOC 52,392/52,400
+  unchanged; renderer SLOC 2,378/2,400 unchanged; adapter Rust SLOC
+  13,449/13,450 unchanged (constant-value and comment edits only); Lua shim
+  2,236/2,250; deployment SLOC 72,732/72,800; authority stripped
+  4,680,600/4,700,000 B; hypr adapter stripped 686,856/695,800 B; deployment
+  stripped 6,516,176/6,650,000 B; authority ready RSS 6,576/6,656 KiB; idle
+  CPU 0 ns / 0 context switches.
+- **Behavior-preservation evidence.** Only the two constants and the module
+  doc changed in `hyprctl.rs`; the parser and dispatch paths are unchanged.
+  Previously bounded batches of ≤16 chunks parse identically; batches of
+  17..=32 now parse and execute through the existing per-chunk dispatch loop
+  (each chunk still validated by the closed dispatch grammar and serialized
+  to the authority as `omarchy-close-window <id>`). The mixed closed-query
+  batch path shares `MAX_BATCH_DISPATCH`, so its response cap (512 KiB) and
+  chunk bound remain enforced. Existing tests pass unchanged apart from the
+  two bound-parameterised unit tests.
+- **Semantics.** Bound = admitted window set (`MAX_LAYERS = MAX_WINDOWS = 32`);
+  per-argument cap = total-argument cap = request cap (4096 B); worst-case
+  32-chunk close-all batch with 16-hex-digit addresses = 2,365 B (fits).
+- **Non-claims.** Dispatch-only and closed mixed-query batches only
+  (Hyprland also accepts arbitrary batch chunks); `MAX_WINDOWS = 32`
+  truncation matches the authority bound; no new dispatcher semantics; no
+  live/differential parity claim; `requirements-v3.tsv`, `lab/budgets.env`
+  and ceilings untouched.

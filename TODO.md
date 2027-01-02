@@ -4512,6 +4512,32 @@ claim without evidence. Keep classifications honest and the authority razor-thin
   initialclass/initialtitle match current app_id/title; no
   input-blocked-below-fullscreen nuance; window list is mapped toplevels only;
   no live/differential parity claim.
+  **D298 Q82 bounded dispatch batch covers the full window set:**
+  `MAX_BATCH_DISPATCH` in `src/compat_adapter/hyprctl.rs` is now 32, tied to
+  the bounded window set (authority `MAX_LAYERS = 32`, adapter
+  `state::MAX_WINDOWS = 32`), so the stock
+  `omarchy-hyprland-window-close-all` batch (one close per client) covers every
+  window Pikes can admit; `MAX_ARG_BYTES` equals `MAX_TOTAL_ARG_BYTES` = 4096
+  (the request cap) so a worst-case 32-chunk batch with 16-hex-digit addresses
+  (2,365 B) fits. Dispatch-only batches reject non-dispatch chunks; mixed
+  closed-query batches remain bounded at 32 chunks/512 KiB. Tests:
+  `parses_bounded_dispatch_batch_without_json_and_rejects_all_else`,
+  `full_window_set_authority_state`,
+  `hypr_ipc_close_all_batch_covers_full_bounded_window_set` (unlocked: 32 `ok`
+  lines and all 32 closes recorded; locked: 32 error lines, zero mutations).
+  Manifest: Q82 Implemented (inventory 79 Implemented / 15 Partial / 13
+  Missing, 0 Verified parity); Q83 note updated to `<=32`. Fresh verification:
+  fmt PASS (`fmt-1798861475`); focused `--bin pikes-compat-hypr` 48/0,
+  `hypr_ipc_adapter` 50/0, `compat_lua_adapter` 97/0 (`shell-1798861480`); full
+  `./lab/run test` 1,213/0/61 (`test-1798861538`); budget PASS
+  (`budget-1798861623`): authority 52,392, renderer 2,378, adapter Rust
+  13,449/13,450, deployment 72,732, authority stripped 4,680,600 B,
+  deployment stripped 6,516,176 B, RSS 6,576, idle 0/0; consumer audit PASS
+  (`shell-1798861644`, rows=107 citations=188 content_matches=107
+  citation_matches=188 evidence_symbols=49 uncovered_dynamic=0
+  uncovered_companion=0). Non-claims: dispatch-only and closed mixed chunks
+  only (Hyprland also accepts arbitrary batch chunks); `MAX_WINDOWS = 32`
+  truncation matches the authority bound; no live/differential run.
 - [ ] **Full-resolution real applications and capture.** Prove at 1440p, 4K and
   5K with real full-screen GTK, Qt, Chromium, wallpaper layer surfaces and
   multiple tiled/overlapping windows, plus capture, resizing, renderer recovery

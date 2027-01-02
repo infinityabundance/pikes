@@ -1063,7 +1063,7 @@ overrides, usable-area center and floating `alter_zorder top|bottom`;
 forward-compatible `window_pin=KEY,0|1` (4-field `window_meta` unchanged)
 and Hypr JSON emits truthful `pinned:true|false`. Adapter `hypr_ipc.rs`
 accepts only closed pin/absolute geometry/center/alter_zorder forms;
-`hyprctl` shim adds bounded non-JSON `--batch` dispatch (<=16 chunks, one
+`hyprctl` shim adds bounded non-JSON `--batch` dispatch (<=32 chunks, one
 `ok`/bounded error line per command, structural/mixed/oversized/too-many
 rejected) preserving `-j --batch getoption`; Lua shim unchanged. Real
 pinned-script proof in `working-day-court` `window_pop`

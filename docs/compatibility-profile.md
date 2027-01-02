@@ -863,7 +863,7 @@ special overlays, preserved across worker SIGKILL/lock), checked/clamped
 absolute floating resize/move, usable-area center, floating `alter_zorder
 top|bottom` and truthful `window_pin`/Hypr JSON `pinned`; closed
 `hl.dsp.window.pin`/absolute resize/move/center/alter_zorder forms and
-bounded non-JSON `hyprctl --batch` dispatch (<=16 chunks, one `ok`/bounded
+bounded non-JSON `hyprctl --batch` dispatch (<=32 chunks, one `ok`/bounded
 error line per command). Real pinned-script proof in `working-day-court`
 scenario `window_pop` (`working-day-court-1798577966`/`-1798578295`, **25
 PASS / 7 SKIP / 6 BLOCKED / 0 FAIL across 38**): batch `6/6 ok`, default

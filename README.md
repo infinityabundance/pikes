@@ -463,7 +463,7 @@ run or test Pikes on the host or on a live desktop session.
   workspace above regular layers and undimmed over specials, checked/clamped
   absolute floating resize/move, usable-area center and `alter_zorder
   top|bottom`, truthful `window_pin`/Hypr JSON `pinned`, closed adapter
-  pin/geometry/z-order forms and bounded non-JSON `hyprctl --batch` (<=16
+  pin/geometry/z-order forms and bounded non-JSON `hyprctl --batch` (<=32
   chunks, one `ok`/bounded error line per command). Real foot proof:
   `working-day-court-1798577966`/`-1798578295` (25 PASS / 7 SKIP / 6 BLOCKED /
   0 FAIL across 38; default `2,28,316x210`, explicit `42,62,196x116`, batch
