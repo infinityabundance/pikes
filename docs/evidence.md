@@ -21098,3 +21098,51 @@ no host devices, no Python). Artifacts are fresh under `lab/artifacts/`.
   (`pixel_comparison=NOT_RUN`, claims NO); no Verified parity classification;
   no oracle deployment rebuild; `requirements-v3.tsv`, budgets and adapter
   untouched; standalone desktop remained running and untouched.
+
+## D291 — Bounded `xdg_toplevel_tag_manager_v1` and `xdg_system_bell_v1`
+
+- **Commands run (orchestrator, bounded lab).** `./lab/run fmt`
+  (`fmt-1798849019`, exit 0); focused suites (architecture_budget 6, input 12,
+  layer_shell 8, presentation 13, session_lock 22/1 ignored, surface_hierarchy
+  28, surface_hints 10, wm 31, xdg_dialog 10, xdg_toplevel_tag 10;
+  `shell-1798849024`, 150 passed / 0 failed / 1 ignored; subagent `--lib` 268
+  passed); full `./lab/run test` (`test-1798849036`, exit 0, 1,176 passed / 0
+  failed / 61 ignored); `./lab/run budget` (`budget-1798849111`,
+  `budget_verdict=PASS`); consumer audit (`shell-1798849117`, `verdict=PASS`,
+  `rows=107 citations=188 content_matches=107 citation_matches=188`); no live
+  desktop/oracle/comparison run in this increment.
+- **Budget evidence (`budget-1798849111`).** Authority SLOC 52,393/52,400
+  (7 headroom); max module 5,486/6,000; `session/mod.rs` raw 6,903/7,130;
+  renderer 2,367/2,400; adapter Rust 13,364/13,450; Lua shim 2,201/2,250;
+  deployment 72,637/72,800; authority stripped 4,694,800/4,700,000 B (5,200 B
+  headroom); hypr adapter stripped 695,256/695,800 B; deployment stripped
+  6,532,432/6,650,000 B; authority ready RSS 5,564/6,656 KiB; idle CPU 0 ns /
+  0 context switches; deps 64/70 and lock packages 125/130 unchanged.
+- **Behavior-preservation evidence.** Consolidation changed only equivalent
+  code: shared `forget_xdg_toplevel` performs the same two record filters at
+  the same five teardown call sites; `xdg_toplevel_tracked` is the unchanged
+  validation moved to a shared name; removed forwarding helpers called the
+  same existing conditions (`activation_locked` = `input_or_session_locked`,
+  `control_locked` = `session_locked`, `screencopy_unlocked` = the same
+  conjunction, `focus_grab_locked`/`selection_unlocked` inlined identically);
+  `take_feedback` reproduces the exact take/keep partition with identical
+  predicate order; foreign-toplevel `toplevel_states`/`close_handles` produce
+  the same state bytes/order and closed-flag stores; bounded
+  `window_ids`/`window_keys`/`callbacks` maps became bounded vectors with the
+  same lookup/insert/remove results (unique keys, never iterated for external
+  ordering; `callbacks` removal same, `window_keys` removal requires the same
+  `(id, key)` match, `window_ids` uses swap-remove with no external order
+  dependency). All existing tests pass unchanged; no wire format, error
+  literal, event order or journal format changed.
+- **Protocol semantics/bounds.** Both globals v1; manager destroy no-op; tag/
+  description validated against live same-connection tracked xdg_toplevel,
+  bounded to 128-byte control-free labels, independent fields, empty clears,
+  record removed when both empty, 64 session / 16 connection record bounds
+  (existing-record updates always allowed), teardown/disconnect cleanup;
+  `xdg_system_bell_v1.ring` validates the optional live same-connection
+  surface and stores/sends nothing.
+- **Non-claims.** Tag/description not exposed to window rules/title/status/IPC
+  and no observable WM effect; bell has no audible/visual output; no live
+  `wayland-info` run after D291 (D290 live measured 29 at D289; current code
+  advertises 31 by construction); no Verified parity claim;
+  `requirements-v3.tsv`, budgets and adapter untouched.

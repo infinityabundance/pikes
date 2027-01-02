@@ -55,9 +55,7 @@ use self::generated::server::hyprland_toplevel_mapping_manager_v1::{
 use self::generated::server::hyprland_toplevel_window_mapping_handle_v1::{
     self, HyprlandToplevelWindowMappingHandleV1,
 };
-use super::{
-    connection_capacity_allowed, resource_alive_for_client, retain_other_connections, SessionState,
-};
+use super::{connection_capacity_allowed, resource_alive_for_client, SessionState};
 use crate::core::{ConnectionId, MAX_LAYERS};
 
 pub(super) const HYPRLAND_TOPLEVEL_MAPPING_MANAGER_VERSION: u32 = 1;
@@ -69,10 +67,10 @@ const MAX_HYPRLAND_MAPPING_HANDLES_PER_MANAGER: usize = MAX_LAYERS * 2;
 
 #[derive(Default)]
 pub(crate) struct HyprlandMappingState {
-    managers: Vec<MappingManagerRecord>,
+    pub(super) managers: Vec<MappingManagerRecord>,
 }
 
-struct MappingManagerRecord {
+pub(super) struct MappingManagerRecord {
     id: ObjectId,
     connection: ConnectionId,
     handles: Vec<MappingHandleRecord>,
@@ -177,10 +175,6 @@ impl SessionState {
                 .handles
                 .retain_compact(|record| record.id != *handle_id);
         }
-    }
-
-    pub(super) fn forget_hyprland_mapping_connection(&mut self, connection: ConnectionId) {
-        retain_other_connections(&mut self.hyprland_mapping.managers, connection);
     }
 
     fn hyprland_mapping_window_id(

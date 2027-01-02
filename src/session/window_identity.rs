@@ -35,36 +35,46 @@ impl SessionState {
     }
 
     fn ensure_window_id(&mut self, key: SurfaceKey) -> u64 {
-        if let Some(id) = self.window_ids.get(&key) {
+        if let Some((_, id)) = self.window_ids.iter().find(|(entry, _)| *entry == key) {
             return *id;
         }
         let id = self.next_window_id.max(1);
         self.next_window_id = id.saturating_add(1);
-        self.window_ids.insert(key, id);
-        self.window_keys.insert(id, key);
+        self.window_ids.push((key, id));
+        self.window_keys.push((id, key));
         self.bump_layout_generation();
         id
     }
 
     pub(crate) fn retire_window_id(&mut self, key: SurfaceKey) {
-        if let Some(id) = self.window_ids.remove(&key) {
-            if self.window_keys.get(&id) == Some(&key) {
-                self.window_keys.remove(&id);
-            }
-            self.bump_layout_generation();
+        let Some(index) = self.window_ids.iter().position(|(entry, _)| *entry == key) else {
+            return;
+        };
+        let (_, id) = self.window_ids.swap_remove(index);
+        if let Some(index) = self
+            .window_keys
+            .iter()
+            .position(|(entry, stored)| *entry == id && *stored == key)
+        {
+            self.window_keys.swap_remove(index);
         }
+        self.bump_layout_generation();
     }
 
     pub(crate) fn window_id_for(&self, key: SurfaceKey) -> Option<u64> {
-        self.window_ids.get(&key).copied()
+        self.window_ids
+            .iter()
+            .find_map(|(entry, id)| (*entry == key).then_some(*id))
     }
 
     pub(crate) fn resolve_window_id(&self, id: u64) -> Option<SurfaceKey> {
-        self.window_keys.get(&id).copied()
+        self.window_keys
+            .iter()
+            .find_map(|(entry, key)| (*entry == id).then_some(*key))
     }
 
     pub(crate) fn record_window_map(&mut self, key: SurfaceKey) {
-        let existing = self.window_ids.contains_key(&key);
+        let existing = self.window_ids.iter().any(|(entry, _)| *entry == key);
         self.ensure_window_id(key);
         if existing {
             // Remap of an existing protocol window keeps its stable id but is

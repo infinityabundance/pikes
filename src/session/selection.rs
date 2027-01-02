@@ -329,10 +329,6 @@ impl SelectionState {
 }
 
 impl SessionState {
-    fn selection_unlocked(&self) -> bool {
-        self.lock_phase == SessionLockPhase::Unlocked && !self.input.lock_active()
-    }
-
     fn selection_seat_token(&self, connection: ConnectionId, seat_id: &ObjectId) -> Option<u32> {
         self.seat_bindings
             .iter()
@@ -341,7 +337,7 @@ impl SessionState {
     }
 
     fn selection_desired_any(&self, kind: SelectionKind) -> Option<(ObjectId, u64, Vec<String>)> {
-        if !self.selection_unlocked() {
+        if self.lock_phase != SessionLockPhase::Unlocked || self.input.lock_active() {
             return None;
         }
         let owner = self.selection.owners.get(&kind)?;
@@ -833,7 +829,7 @@ impl SessionState {
         source_id: Option<ObjectId>,
         serial: u32,
     ) {
-        if !self.selection_unlocked() {
+        if self.lock_phase != SessionLockPhase::Unlocked || self.input.lock_active() {
             return;
         }
         let tracked = self.selection.devices.iter().any(|record| {
@@ -885,7 +881,7 @@ impl SessionState {
         connection: ConnectionId,
         source_id: Option<ObjectId>,
     ) {
-        if !self.selection_unlocked() {
+        if self.lock_phase != SessionLockPhase::Unlocked || self.input.lock_active() {
             return;
         }
         let Some(seat_id) = self

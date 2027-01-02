@@ -90,10 +90,6 @@ fn layer_kind_label(kind: LayerKind) -> &'static str {
 }
 
 impl SessionState {
-    pub(super) fn control_locked(&self) -> bool {
-        self.session_locked()
-    }
-
     fn control_peer_is_same_uid(peer: Option<ControlPeer>) -> bool {
         let Some(peer) = peer else {
             return false;
@@ -151,7 +147,7 @@ impl SessionState {
         if !self.config.wm_enabled {
             return Some(ControlErrorCode::WmDisabled);
         }
-        if self.control_locked() {
+        if self.session_locked() {
             return Some(ControlErrorCode::Locked);
         }
         if self.pending_target.is_some() {
@@ -578,7 +574,7 @@ impl SessionState {
             },
         );
         self.control_presentation_evidence(&mut b, parent_acknowledged);
-        b.bool("locked", self.control_locked());
+        b.bool("locked", self.session_locked());
         b.u64("visible_count", layers.len() as u64);
         b.u64("retained_count", retained_count as u64);
         b.u64("hidden_retained", hidden_retained as u64);
@@ -698,7 +694,7 @@ impl SessionState {
         b.u64("snapshot_budget_bytes", self.config.snapshot_budget_bytes);
         self.control_build_fallback_window_fields(&mut b, 0, false);
         b.label("lock_phase", self.lock_phase.label());
-        b.bool("locked", self.control_locked());
+        b.bool("locked", self.session_locked());
         b.u64("lock_outputs", self.lock_outputs.len() as u64);
         b.u64(
             "lock_outputs_committed",
@@ -865,7 +861,7 @@ impl SessionState {
         }
         b.bool("tracked", tracked);
         b.bool("wm_enabled", self.config.wm_enabled);
-        b.bool("locked", self.control_locked());
+        b.bool("locked", self.session_locked());
         b.label("metadata_policy", "untrusted_desktop_metadata");
         if let Some(ws) = workspace {
             b.u64("workspace", ws as u64 + 1);
@@ -936,7 +932,7 @@ impl SessionState {
         stack_index: Option<u32>,
     ) -> Result<String, String> {
         let wm_tracked = self.wm.contains(key);
-        let hidden_reason = if self.control_locked() {
+        let hidden_reason = if self.session_locked() {
             "locked_override"
         } else if !tracked {
             "not_mapped"
@@ -1247,7 +1243,7 @@ impl SessionState {
     fn control_delta_json(&self, simulation: &ActionSimulation) -> Result<String, String> {
         let area = self.usable_area_for(&self.layer_stack);
         let output = self.wm_output_rect();
-        let actual_after = (!self.control_locked())
+        let actual_after = (!self.session_locked())
             .then(|| self.input.focused_window_for(simulation.after.focused()))
             .flatten();
         let before_focus = self.focused_window().map(surface_key_label);
@@ -1363,7 +1359,7 @@ impl SessionState {
         if !self.config.wm_enabled {
             errors.push(ControlErrorCode::WmDisabled.code());
         }
-        if self.control_locked() {
+        if self.session_locked() {
             errors.push(ControlErrorCode::Locked.code());
         }
         if self.pending_target.is_some() {

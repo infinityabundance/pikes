@@ -45,6 +45,7 @@ mod wayland;
 mod window_identity;
 mod wm;
 mod xdg_dialog;
+mod xdg_toplevel_tag;
 use crate::RetainCompact;
 use admission::AdmissionPhase;
 #[cfg(feature = "lab-hooks")]
@@ -1184,6 +1185,7 @@ pub struct SessionState {
     presentation: presentation::PresentationState,
     pub(crate) surface_hints: surface_hints::SurfaceHintsState,
     pub(crate) xdg_dialog: xdg_dialog::XdgDialogState,
+    pub(crate) toplevel_tags: xdg_toplevel_tag::ToplevelTagState,
     pub(crate) idle: idle::IdleAuthority,
     pub(crate) focus_grab: focus_grab::FocusGrabState,
     pub(crate) foreign_toplevel: foreign_toplevel::ForeignToplevelState,
@@ -1268,7 +1270,7 @@ pub struct SessionState {
     synthetic_input_events: u64,
     synthetic_input_ignored: u64,
     synthetic_input_rejected: u64,
-    callbacks: BTreeMap<u64, (ConnectionId, Vec<wl_callback::WlCallback>)>,
+    callbacks: Vec<(u64, (ConnectionId, Vec<wl_callback::WlCallback>))>,
     pub(crate) clients: Arc<ClientRegistry>,
     next_surface_id: u64,
     started: Instant,
@@ -1316,8 +1318,8 @@ pub struct SessionState {
     layout_generation: u64,
     /// Stable authority-assigned window identity (monotonic, never reused in a
     /// session; retained across unmap/remap while protocol objects live).
-    window_ids: BTreeMap<SurfaceKey, u64>,
-    window_keys: BTreeMap<u64, SurfaceKey>,
+    window_ids: Vec<(SurfaceKey, u64)>,
+    window_keys: Vec<(u64, SurfaceKey)>,
     next_window_id: u64,
     control_transactions: VecDeque<ControlTransactionRecord>,
     control_pending_present: Vec<PendingControlPresentation>,
@@ -1988,7 +1990,8 @@ impl SessionState {
     }
 
     fn complete_callbacks(&mut self, seq: u64) {
-        if let Some((_connection, callbacks)) = self.callbacks.remove(&seq) {
+        if let Some(index) = self.callbacks.iter().position(|(entry, _)| *entry == seq) {
+            let (_, (_connection, callbacks)) = self.callbacks.remove(index);
             let now = self.now_ms();
             for callback in callbacks {
                 callback.done(now);
@@ -3427,15 +3430,16 @@ impl SessionState {
             self.handle_lock_owner_lost(connection, true);
             self.forget_client_selection(connection);
             self.forget_foreign_toplevel_connection(connection);
-            self.forget_hyprland_mapping_connection(connection);
+            retain_other_connections(&mut self.hyprland_mapping.managers, connection);
             self.forget_focus_grab_connection(connection);
-            self.forget_shortcuts_inhibit_connection(connection);
-            self.forget_relative_pointer_connection(connection);
+            retain_other_connections(&mut self.shortcuts_inhibit.inhibitors, connection);
+            retain_other_connections(&mut self.relative_pointer.records, connection);
             self.forget_pointer_constraints_connection(connection);
-            self.forget_virtual_pointer_connection(connection);
-            self.forget_presentation_connection(connection);
-            self.forget_surface_hints_connection(connection);
-            self.xdg_dialog.forget_connection(connection);
+            retain_other_connections(&mut self.virtual_pointer.pointers, connection);
+            retain_other_connections(&mut self.presentation.records, connection);
+            self.surface_hints.forget_connection(connection);
+            retain_other_connections(&mut self.xdg_dialog.records, connection);
+            retain_other_connections(&mut self.toplevel_tags.records, connection);
             self.forget_global_shortcuts_connection(connection);
             self.forget_idle_connection(connection);
             self.forget_screencopy_connection(connection);
@@ -3449,7 +3453,7 @@ impl SessionState {
             for key in keys {
                 self.remove_surface_key(key);
             }
-            self.callbacks.retain(|_, (conn, _)| *conn != connection);
+            self.callbacks.retain(|(_, (conn, _))| *conn != connection);
         }
     }
 
@@ -3462,7 +3466,7 @@ impl SessionState {
         self.forget_focus_grab_surface(key);
         self.forget_shortcuts_inhibit_surface(key);
         self.forget_pointer_constraints_surface(key);
-        self.forget_surface_hints_surface(key);
+        self.surface_hints.forget_surface(key);
         self.forget_idle_surface(key);
         let child_keys = self.retire_child_keys(key, !self.is_layer_key(key));
         self.remove_surface_key_inner(key);
@@ -3494,7 +3498,7 @@ impl SessionState {
                 .map(Resource::id);
             if let Some(toplevel_id) = toplevel_id {
                 self.toplevel_map.remove(&toplevel_id);
-                self.xdg_dialog.forget_toplevel(&toplevel_id);
+                self.forget_xdg_toplevel(&toplevel_id);
             }
         }
         self.committed_surfaces.remove(&key);
@@ -4868,7 +4872,7 @@ impl SessionState {
         pending: &mut Vec<presentation::FeedbackRecord>,
     ) {
         self.apply_pointer_constraint_commit(key);
-        self.apply_surface_hints_commit(key);
+        self.surface_hints.apply_commit(key);
         self.committed_surfaces.insert(key);
         let (buffer, callbacks, damage) = damage::take_surface_commit_state(surface);
         let is_layer = self.layer_records.contains_key(&surface.id());
@@ -5009,7 +5013,8 @@ impl SessionState {
                             if self.config.wm_enabled {
                                 self.wm_commit_locked_toplevel(key, layer, callbacks, pending);
                             } else {
-                                let was_new = !self.window_ids.contains_key(&key);
+                                let was_new =
+                                    !self.window_ids.iter().any(|(entry, _)| *entry == key);
                                 match self.core.reduce(Event::RetainCommit { layer }) {
                                     Ok(effects) => {
                                         self.mark_hierarchy_node_mapped(key, layer_w, layer_h);
@@ -5085,7 +5090,8 @@ impl SessionState {
                                 }
                             }
                         }
-                        let was_new_window = !self.window_ids.contains_key(&key);
+                        let was_new_window =
+                            !self.window_ids.iter().any(|(entry, _)| *entry == key);
                         let effects_result = self.core.reduce(Event::Commit { layer });
                         match effects_result {
                             Ok(effects) => {
@@ -5788,6 +5794,7 @@ pub fn run_session(mut config: SessionConfig) -> Result<(), String> {
     presentation::create_global(&dh);
     surface_hints::create_globals(&dh);
     xdg_dialog::create_global(&dh);
+    xdg_toplevel_tag::create_globals(&dh);
     idle::create_global(&dh);
     let output_manager_state = OutputManagerState::new_with_xdg_output::<SessionState>(&dh);
 
@@ -5860,6 +5867,7 @@ pub fn run_session(mut config: SessionConfig) -> Result<(), String> {
         presentation: presentation::PresentationState::default(),
         surface_hints: surface_hints::SurfaceHintsState::default(),
         xdg_dialog: xdg_dialog::XdgDialogState::default(),
+        toplevel_tags: xdg_toplevel_tag::ToplevelTagState::default(),
         idle: idle::IdleAuthority::default(),
         focus_grab: focus_grab::FocusGrabState::default(),
         foreign_toplevel: foreign_toplevel::ForeignToplevelState::default(),
@@ -5926,7 +5934,7 @@ pub fn run_session(mut config: SessionConfig) -> Result<(), String> {
         synthetic_input_events: 0,
         synthetic_input_ignored: 0,
         synthetic_input_rejected: 0,
-        callbacks: BTreeMap::new(),
+        callbacks: Vec::new(),
         clients: Arc::new(ClientRegistry::new()),
         next_surface_id: 1,
         started: now,
@@ -5973,8 +5981,8 @@ pub fn run_session(mut config: SessionConfig) -> Result<(), String> {
         journal: Journal::new(),
         state_generation: 0,
         layout_generation: 0,
-        window_ids: BTreeMap::new(),
-        window_keys: BTreeMap::new(),
+        window_ids: Vec::new(),
+        window_keys: Vec::new(),
         next_window_id: 1,
         control_transactions: VecDeque::new(),
         control_pending_present: Vec::new(),
@@ -6397,6 +6405,7 @@ mod tests {
         presentation::create_global(&dh);
         surface_hints::create_globals(&dh);
         xdg_dialog::create_global(&dh);
+        xdg_toplevel_tag::create_globals(&dh);
         let output_manager_state = OutputManagerState::new_with_xdg_output::<SessionState>(&dh);
         let output = Output::new(
             "HEADLESS-1".to_string(),
@@ -6454,6 +6463,7 @@ mod tests {
             presentation: presentation::PresentationState::default(),
             surface_hints: surface_hints::SurfaceHintsState::default(),
             xdg_dialog: xdg_dialog::XdgDialogState::default(),
+            toplevel_tags: xdg_toplevel_tag::ToplevelTagState::default(),
             idle: idle::IdleAuthority::default(),
             focus_grab: focus_grab::FocusGrabState::default(),
             foreign_toplevel: foreign_toplevel::ForeignToplevelState::default(),
@@ -6520,7 +6530,7 @@ mod tests {
             synthetic_input_events: 0,
             synthetic_input_ignored: 0,
             synthetic_input_rejected: 0,
-            callbacks: BTreeMap::new(),
+            callbacks: Vec::new(),
             clients: Arc::new(ClientRegistry::new()),
             next_surface_id: 1,
             started: now,
@@ -6553,8 +6563,8 @@ mod tests {
             journal: Journal::new(),
             state_generation: 0,
             layout_generation: 0,
-            window_ids: BTreeMap::new(),
-            window_keys: BTreeMap::new(),
+            window_ids: Vec::new(),
+            window_keys: Vec::new(),
             next_window_id: 1,
             control_transactions: VecDeque::new(),
             control_pending_present: Vec::new(),

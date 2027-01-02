@@ -36,10 +36,6 @@ fn valid_activation_app_id(app_id: Option<&str>) -> bool {
 }
 
 impl SessionState {
-    fn activation_locked(&self) -> bool {
-        self.input_or_session_locked()
-    }
-
     fn prune_activation_tokens(&mut self) {
         self.activation
             .retain_tokens(|_, data| data.timestamp.elapsed() < ACTIVATION_TOKEN_MAX_AGE);
@@ -52,7 +48,7 @@ impl XdgActivationHandler for SessionState {
     }
 
     fn token_created(&mut self, _token: XdgActivationToken, data: XdgActivationTokenData) -> bool {
-        if self.activation_locked() || !valid_activation_app_id(data.app_id.as_deref()) {
+        if self.input_or_session_locked() || !valid_activation_app_id(data.app_id.as_deref()) {
             return false;
         }
         self.prune_activation_tokens();
@@ -69,7 +65,7 @@ impl XdgActivationHandler for SessionState {
         self.prune_activation_tokens();
         if token_data.timestamp.elapsed() >= ACTIVATION_TOKEN_MAX_AGE
             || !valid_activation_app_id(token_data.app_id.as_deref())
-            || self.activation_locked()
+            || self.input_or_session_locked()
             || !self.config.wm_enabled
             || self.input.focus_grab_active()
             || self.focus_grab.is_active()

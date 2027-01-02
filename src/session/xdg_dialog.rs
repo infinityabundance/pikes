@@ -47,9 +47,7 @@ use wayland_protocols::xdg::dialog::v1::server::xdg_dialog_v1::{self, XdgDialogV
 use wayland_protocols::xdg::dialog::v1::server::xdg_wm_dialog_v1::{self, XdgWmDialogV1};
 use wayland_protocols::xdg::shell::server::xdg_toplevel::XdgToplevel;
 
-use super::{
-    connection_capacity_allowed, resource_alive_for_client, retain_other_connections, SessionState,
-};
+use super::{connection_capacity_allowed, resource_alive_for_client, SessionState};
 use crate::core::ConnectionId;
 
 pub(super) const XDG_WM_DIALOG_VERSION: u32 = 1;
@@ -58,12 +56,12 @@ const MAX_DIALOGS_PER_CONNECTION: usize = 8;
 
 #[derive(Default)]
 pub(crate) struct XdgDialogState {
-    records: Vec<DialogRecord>,
+    pub(super) records: Vec<DialogRecord>,
 }
 
-struct DialogRecord {
+pub(super) struct DialogRecord {
     connection: ConnectionId,
-    toplevel: ObjectId,
+    pub(super) toplevel: ObjectId,
     dialog: ObjectId,
     #[allow(dead_code)]
     modal: bool,
@@ -109,15 +107,6 @@ impl XdgDialogState {
             !(record.connection == connection && record.dialog == *dialog)
         });
     }
-
-    pub(super) fn forget_toplevel(&mut self, toplevel: &ObjectId) {
-        self.records
-            .retain_compact(|record| record.toplevel != *toplevel);
-    }
-
-    pub(super) fn forget_connection(&mut self, connection: ConnectionId) {
-        retain_other_connections(&mut self.records, connection);
-    }
 }
 
 authority_global!(XdgWmDialogV1, XDG_WM_DIALOG_VERSION);
@@ -133,7 +122,7 @@ dispatch_request!(
             return;
         };
         let dialog = init_connection_data!(data_init, id, data.connection);
-        if !state.xdg_dialog_toplevel_tracked(&toplevel, client, data.connection) {
+        if !state.xdg_toplevel_tracked(&toplevel, client, data.connection) {
             return;
         }
         if state
@@ -171,7 +160,7 @@ dispatch_request_destroyed!(
 );
 
 impl SessionState {
-    fn xdg_dialog_toplevel_tracked(
+    pub(super) fn xdg_toplevel_tracked(
         &self,
         toplevel: &XdgToplevel,
         client: &Client,
@@ -203,6 +192,7 @@ impl SessionState {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::session::retain_other_connections;
 
     const CONN: ConnectionId = ConnectionId(1);
 
@@ -232,7 +222,9 @@ mod tests {
         assert!(!state.attach(CONN, toplevel.clone(), dialog.clone()));
         state.set_modal(&dialog, CONN, true);
         assert!(state.records[0].modal);
-        state.forget_toplevel(&toplevel);
+        state
+            .records
+            .retain_compact(|record| record.toplevel != toplevel);
         assert!(state.records.is_empty());
     }
 
@@ -272,7 +264,7 @@ mod tests {
             MAX_DIALOGS,
             MAX_DIALOGS_PER_CONNECTION
         ));
-        state.forget_connection(CONN);
+        retain_other_connections(&mut state.records, CONN);
         assert_eq!(
             state.records.len(),
             MAX_DIALOGS - MAX_DIALOGS_PER_CONNECTION
@@ -289,7 +281,7 @@ mod tests {
             MAX_DIALOGS,
             MAX_DIALOGS_PER_CONNECTION
         ));
-        state.forget_connection(ConnectionId(2));
+        retain_other_connections(&mut state.records, ConnectionId(2));
         assert!(!state
             .records
             .iter()

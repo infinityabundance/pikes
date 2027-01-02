@@ -22544,3 +22544,49 @@ Omarchy edit, no diagnose schema change (`field_count=76`), no minification.
   `performance_claim=NO`); no Verified parity classification; adapter evidence
   still reports 22 unsupported rules and 20 skipped installs; no oracle
   deployment rebuild.
+
+## D291 — Bounded `xdg_toplevel_tag_manager_v1` and `xdg_system_bell_v1`
+
+- **Decision.** Implement both staging utility protocols at version 1 in one
+  compact authority module (`src/session/xdg_toplevel_tag.rs`), reusing the
+  shared xdg-toplevel validation from D289 and the shared bounded record
+  helpers. Both are honest metadata/no-effect utilities: toplevel tag and
+  description are stored only (no window-rule/IPC exposure, matching the lack
+  of an observed pinned consumer), and the system bell is an accepted no-op
+  because Pikes has no bell service and the protocol explicitly permits doing
+  nothing.
+- **Semantics.** Globals v1 in both constructors; manager `destroy` no-op both.
+  `set_toplevel_tag`/`set_toplevel_description` validate a live same-connection
+  tracked `xdg_toplevel`; invalid/dead/foreign toplevels are ignored without a
+  protocol error. Labels are bounded control-free strings via `bounded_label`
+  (max 128 bytes each), independent fields, empty clears and an all-empty
+  record is removed; at most 64 records session-wide and 16 per connection
+  (over-limit new toplevels ignored, updates to existing records allowed).
+  Toplevel/xdg_surface/surface teardown removes both dialog and tag records
+  through one shared `forget_xdg_toplevel`; disconnect silently drops records;
+  authority-owned, worker-independent, no lock special-case. `ring` validates
+  the optional live same-connection surface and stores nothing.
+- **Alternatives.** Surfacing tags in window rules or status/IPC (rejected: no
+  pinned consumer evidence and would expand the policy contract without a
+  testable need); inventing a bell sound/visual (rejected: outside the
+  protocol and no bell service exists); posting errors for invalid toplevels
+  or surfaces (rejected: no protocol error codes exist); growing the authority
+  with another mapping structure (rejected: bounded vectors reused with
+  identical semantics and simpler codegen); editing ceilings or excluding code
+  (rejected: measured consolidation keeps every gate under budget).
+- **Acceptance.** Module unit tests for tag replace/clear/bounds/cleanup plus
+  `tests/xdg_toplevel_tag.rs` (10 real-client tests covering both protocols).
+  Fresh orchestrator gates: fmt PASS (`fmt-1798849019`); focused suites 150
+  passed / 1 ignored (`shell-1798849024`); full `./lab/run test` 1,176 passed /
+  0 failed / 61 ignored (`test-1798849036`); budget PASS (`budget-1798849111`):
+  authority 52,393/52,400 (7 headroom), max module 5,486/6,000,
+  `session/mod.rs` raw 6,903/7,130, renderer 2,367/2,400, adapter Rust
+  13,364/13,450 unchanged, deployment 72,637/72,800, authority stripped
+  4,694,800/4,700,000 B (5,200 B headroom), deployment stripped
+  6,532,432/6,650,000 B, ready RSS 5,564/6,656 KiB, idle CPU 0 ns / 0 context
+  switches; consumer audit PASS (`shell-1798849117`, manifest unchanged).
+- **Non-claims.** No observable tag/rule/IPC effect, no audible/visual bell
+  output, no differential/oracle or live `wayland-info` run after D291 (D290
+  live measured 29 interfaces at D289; current code advertises 31 by
+  construction); no Verified parity claim; `requirements-v3.tsv`, budgets and
+  adapter untouched.

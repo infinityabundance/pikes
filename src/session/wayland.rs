@@ -1897,7 +1897,7 @@ dispatch_request_destroyed!(
             xdg_surface::Request::Destroy => {
                 if let Some(record) = state.xdg_records.remove(&surface_id) {
                     if let Some(toplevel) = record.toplevel {
-                        state.xdg_dialog.forget_toplevel(&toplevel.id());
+                        state.forget_xdg_toplevel(&toplevel.id());
                     }
                     xdg_surface.post_error(
                         xdg_surface::Error::DefunctRoleObject,
@@ -2081,7 +2081,7 @@ dispatch_request_destroyed!(
         state.xdg_surface_map.remove(&resource.id());
         if let Some(record) = state.xdg_records.remove(&surface_id) {
             if let Some(toplevel) = record.toplevel {
-                state.xdg_dialog.forget_toplevel(&toplevel.id());
+                state.forget_xdg_toplevel(&toplevel.id());
             }
         }
         state.on_xdg_surface_gone(&surface_id);
@@ -2141,7 +2141,7 @@ dispatch_request_destroyed!(
                 let surface_id = data.wl_surface.id();
                 state.xdg_records.remove(&surface_id);
                 state.toplevel_map.remove(&_toplevel.id());
-                state.xdg_dialog.forget_toplevel(&_toplevel.id());
+                state.forget_xdg_toplevel(&_toplevel.id());
                 if let Some(decoration) = state.decoration_records.remove(&surface_id) {
                     decoration.decoration.post_error(
                         zxdg_toplevel_decoration_v1::Error::Orphaned,
@@ -2158,7 +2158,7 @@ dispatch_request_destroyed!(
     },
     |state, _client_id, resource, data| {
         state.toplevel_map.remove(&resource.id());
-        state.xdg_dialog.forget_toplevel(&resource.id());
+        state.forget_xdg_toplevel(&resource.id());
         let surface_id = data.wl_surface.id();
         if state.xdg_records.remove(&surface_id).is_some() {
             if let Some(key) = state.surface_keys.get(&surface_id).copied() {

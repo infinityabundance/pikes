@@ -47,7 +47,6 @@
 //!   commits follow the normal accepted path and are reported only when the
 //!   secure lock frame is acknowledged.
 
-use crate::RetainCompact;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
@@ -73,7 +72,7 @@ const MAX_FEEDBACK_OUTPUTS: usize = 8;
 
 #[derive(Default)]
 pub(crate) struct PresentationState {
-    records: Vec<FeedbackRecord>,
+    pub(super) records: Vec<FeedbackRecord>,
     /// Feedback objects initialized during request dispatch that must receive
     /// an immediate `discarded`. Sending a destructor event while the creating
     /// request is still being dispatched is rejected by the Wayland backend,
@@ -178,6 +177,23 @@ dispatch_request!(
     }
 );
 
+fn take_feedback(
+    records: &mut Vec<FeedbackRecord>,
+    mut pred: impl FnMut(&FeedbackRecord) -> bool,
+) -> Vec<FeedbackRecord> {
+    let mut taken = Vec::new();
+    let mut keep = Vec::new();
+    for record in std::mem::take(records) {
+        if pred(&record) {
+            taken.push(record);
+        } else {
+            keep.push(record);
+        }
+    }
+    *records = keep;
+    taken
+}
+
 impl SessionState {
     fn presentation_feedback(
         &mut self,
@@ -220,18 +236,9 @@ impl SessionState {
         connection: ConnectionId,
         surface: &ObjectId,
     ) -> Vec<FeedbackRecord> {
-        let mut taken = Vec::new();
-        let mut keep = Vec::new();
-        for record in std::mem::take(&mut self.presentation.records) {
-            if record.seq.is_none() && record.connection == connection && record.surface == *surface
-            {
-                taken.push(record);
-            } else {
-                keep.push(record);
-            }
-        }
-        self.presentation.records = keep;
-        taken
+        take_feedback(&mut self.presentation.records, |record| {
+            record.seq.is_none() && record.connection == connection && record.surface == *surface
+        })
     }
 
     pub(super) fn presentation_discard_all(&mut self, records: Vec<FeedbackRecord>) {
@@ -274,16 +281,9 @@ impl SessionState {
     /// acknowledged by the worker. Every feedback object attached to the same
     /// commit receives the same single clock sample.
     pub(super) fn presentation_complete_seq(&mut self, seq: u64) {
-        let mut completed = Vec::new();
-        let mut keep = Vec::new();
-        for record in std::mem::take(&mut self.presentation.records) {
-            if record.seq == Some(seq) {
-                completed.push(record);
-            } else {
-                keep.push(record);
-            }
-        }
-        self.presentation.records = keep;
+        let completed = take_feedback(&mut self.presentation.records, |record| {
+            record.seq == Some(seq)
+        });
         if completed.is_empty() {
             return;
         }
@@ -300,25 +300,10 @@ impl SessionState {
         connection: ConnectionId,
         surface: &ObjectId,
     ) {
-        let mut discarded = Vec::new();
-        let mut keep = Vec::new();
-        for record in std::mem::take(&mut self.presentation.records) {
-            if record.connection == connection && record.surface == *surface {
-                discarded.push(record);
-            } else {
-                keep.push(record);
-            }
-        }
-        self.presentation.records = keep;
+        let discarded = take_feedback(&mut self.presentation.records, |record| {
+            record.connection == connection && record.surface == *surface
+        });
         self.presentation_discard_all(discarded);
-    }
-
-    /// Drop all presentation feedback for a disconnected connection without
-    /// sending events (its protocol objects are gone).
-    pub(super) fn forget_presentation_connection(&mut self, connection: ConnectionId) {
-        self.presentation
-            .records
-            .retain_compact(|record| record.connection != connection);
     }
 
     /// Track a client's frame callbacks and presentation feedback against a
@@ -341,7 +326,7 @@ impl SessionState {
             return;
         };
         if !callbacks.is_empty() {
-            self.callbacks.insert(seq, (connection, callbacks));
+            self.callbacks.push((seq, (connection, callbacks)));
         }
         self.presentation_attach(seq, connection, pending);
     }

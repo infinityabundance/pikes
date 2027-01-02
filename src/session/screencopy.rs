@@ -266,10 +266,6 @@ impl SessionState {
             && self.worker.ipc.is_some()
     }
 
-    fn screencopy_unlocked(&self) -> bool {
-        !self.input_or_session_locked() && self.lock_phase == SessionLockPhase::Unlocked
-    }
-
     pub(super) fn output_valid(&self, output: &wl_output::WlOutput, client: &Client) -> bool {
         resource_alive_for_client(output, client)
             && self
@@ -354,7 +350,8 @@ impl SessionState {
             return;
         }
         if overlay_cursor != 0
-            || !self.screencopy_unlocked()
+            || self.input_or_session_locked()
+            || self.lock_phase != SessionLockPhase::Unlocked
             || !self.output_valid(output, client)
             || !self.screencopy_worker_ready()
             || !self.screencopy_capacity_allowed(connection)
@@ -425,7 +422,8 @@ impl SessionState {
             return;
         }
         if self.screencopy.pending.len() >= MAX_SCREENCOPY_PENDING
-            || !self.screencopy_unlocked()
+            || self.input_or_session_locked()
+            || self.lock_phase != SessionLockPhase::Unlocked
             || !self.screencopy_worker_ready()
         {
             self.screencopy_abort_frame(index, frame);
@@ -473,16 +471,22 @@ impl SessionState {
         );
     }
 
-    fn screencopy_frame_gone(&mut self, frame_id: &ObjectId, connection: ConnectionId) {
-        self.screencopy
-            .frames
-            .retain_compact(|record| !(record.connection == connection && record.id == *frame_id));
+    fn screencopy_cancel_pending(&mut self, mut pred: impl FnMut(&PendingScreencopy) -> bool) {
         for pending in self.screencopy.pending.values_mut() {
-            if pending.connection == connection && pending.frame_id == *frame_id {
+            if pred(pending) {
                 pending.canceled = true;
                 pending.frame = None;
             }
         }
+    }
+
+    fn screencopy_frame_gone(&mut self, frame_id: &ObjectId, connection: ConnectionId) {
+        self.screencopy
+            .frames
+            .retain_compact(|record| !(record.connection == connection && record.id == *frame_id));
+        self.screencopy_cancel_pending(|pending| {
+            pending.connection == connection && pending.frame_id == *frame_id
+        });
     }
 
     fn take_screencopy_pending(
@@ -521,7 +525,8 @@ impl SessionState {
             return;
         };
         let file = std::fs::File::from(pending.output_fd);
-        let success = self.screencopy_unlocked()
+        let success = !self.input_or_session_locked()
+            && self.lock_phase == SessionLockPhase::Unlocked
             && !pending.canceled
             && pending.width == width
             && pending.height == height
@@ -613,12 +618,7 @@ impl SessionState {
 
     pub(super) fn forget_screencopy_connection(&mut self, connection: ConnectionId) {
         retain_other_connections(&mut self.screencopy.frames, connection);
-        for pending in self.screencopy.pending.values_mut() {
-            if pending.connection == connection {
-                pending.canceled = true;
-                pending.frame = None;
-            }
-        }
+        self.screencopy_cancel_pending(|pending| pending.connection == connection);
     }
 
     pub(super) fn screencopy_drain_transport(&mut self) {

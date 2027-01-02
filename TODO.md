@@ -4296,6 +4296,42 @@ claim without evidence. Keep classifications honest and the authority razor-thin
   volumes preserved, standalone desktop untouched. lua adapter evidence still
   reports 22 unsupported rules and 20 skipped installs; adapter `modal=` rule
   matching remains unintegrated.
+  **D291 `xdg_toplevel_tag_manager_v1` and `xdg_system_bell_v1` (v1):** both
+  staging utility globals are now advertised at v1 from
+  `src/session/xdg_toplevel_tag.rs`. `set_toplevel_tag`/`set_toplevel_description`
+  validate a live same-connection tracked `xdg_toplevel` (shared
+  `xdg_toplevel_tracked` with D289) and store bounded control-free labels
+  (`MAX_TAG_BYTES` 128 each, tag/description independent, empty clears) in at
+  most 64 records session-wide / 16 per connection; invalid/dead/foreign
+  toplevels are ignored (no protocol error); toplevel/xdg_surface/surface
+  teardown removes both dialog and tag records via shared
+  `forget_xdg_toplevel`; disconnect drops records. Honest limitation: metadata
+  stored only — not surfaced in window rules, title/app_id, status or IPC; no
+  observable WM effect. `xdg_system_bell_v1.ring` validates the optional live
+  same-connection surface and is an accepted no-op with no audible/visual
+  output, no state/counters/journal (protocol permits doing nothing); manager
+  `destroy` no-op both. Tests: module unit tests plus `tests/xdg_toplevel_tag.rs`
+  (10 real-client tests: bind/destroy/rebind, tag+description independence/
+  replace/clear, invalid toplevel ignored, teardown/disconnect cleanup, bounds,
+  two clients, mapped presentation unchanged, bell None/Some/repeated/invalid/
+  after destroy). Consolidation: shared `forget_xdg_toplevel`,
+  `xdg_toplevel_tracked`, removed trivial forwarding helpers across protocol
+  modules, factored presentation `take_feedback` and foreign-toplevel
+  state/close helpers, and bounded `window_ids`/`window_keys`/`callbacks` lookup
+  maps replaced with bounded vectors (identical lookup/insert/remove semantics;
+  never iterated for external order). Fresh orchestrator verification: fmt PASS
+  (`fmt-1798849019`), focused suites 150 passed / 1 ignored
+  (`shell-1798849024`), full `./lab/run test` 1,176/0/61 (`test-1798849036`),
+  budget PASS (`budget-1798849111`): authority 52,393/52,400 (7 headroom), max
+  module 5,486/6,000, `session/mod.rs` raw 6,903/7,130, renderer 2,367/2,400,
+  adapter 13,364/13,450 unchanged, deployment 72,637/72,800, stripped authority
+  4,694,800/4,700,000 B (5,200 B headroom), deployment stripped
+  6,532,432/6,650,000 B, RSS 5,564/6,656 KiB, idle CPU 0 ns / 0 context
+  switches; consumer audit PASS (`shell-1798849117`, manifest unchanged). No
+  observable tag/bell effect claimed, no differential/live `wayland-info` run
+  after D291 (D290 live measured 29 interfaces at D289; current code
+  advertises 31 by construction); no Verified parity claim;
+  `requirements-v3.tsv`, budgets and adapter untouched.
 - [ ] **Full-resolution real applications and capture.** Prove at 1440p, 4K and
   5K with real full-screen GTK, Qt, Chromium, wallpaper layer surfaces and
   multiple tiled/overlapping windows, plus capture, resizing, renderer recovery
@@ -4738,18 +4774,20 @@ claim without evidence. Keep classifications honest and the authority razor-thin
   authority relative-motion semantics, so the current missing list is also
   minus `zwp_relative_pointer_manager_v1`; the 18/71 counts remain the
   historical pre-D276..D279 measurement (no new oracle `wayland-info` run).
-  **D283..D289 note:** `zwp_pointer_constraints_v1` (D283),
+  **D283..D291 note:** `zwp_pointer_constraints_v1` (D283),
   `zwlr_screencopy_manager_v1` v3 (D284, wl_shm Xrgb8888 only, no cursor
   overlay/dmabuf), `zwlr_virtual_pointer_manager_v1` v2 (D285, immediate
   synthetic pointer application, no fabricated axis metadata events),
   `wp_presentation` v1 (D286, `presented` only from worker acks, refresh/seq
   zero, flags zero), `wp_content_type_manager_v1` +
   `wp_tearing_control_manager_v1` v1 (D287, tracked hints without scanout or
-  tearing) and `xdg_wm_dialog_v1` v1 (D289, modal hint tracked only) are now
-  advertised, so the current missing list is also minus those seven; the
-  18/71 counts remain the historical pre-D276..D289 measurement (D290 live
-  `wayland-info` now measures 29 candidate interfaces against reference 71 and
-  confirms the seven new globals live; D282 measured 22). Still
+  tearing), `xdg_wm_dialog_v1` v1 (D289, modal hint tracked only) and
+  `xdg_toplevel_tag_manager_v1` + `xdg_system_bell_v1` v1 (D291, tag
+  metadata stored only, bell accepted no-op) are now advertised, so the
+  current missing list is also minus those nine; the 18/71 counts remain the
+  historical pre-D276..D291 measurement (D290 live `wayland-info` measured 29
+  candidate interfaces at D289 against reference 71; current code advertises
+  31 by construction, not live-measured after D291). Still
   open: comparison/harness image builds and live comparison run, the named
   workflow rows, protocol closure, and differential parity claims (none
   claimed).
@@ -4790,8 +4828,11 @@ claim without evidence. Keep classifications honest and the authority razor-thin
   `zwp_pointer_constraints_v1`, D284 added `zwlr_screencopy_manager_v1` v3,
   D285 added `zwlr_virtual_pointer_manager_v1` v2, D286 added
   `wp_presentation` v1, D287 added `wp_content_type_manager_v1` +
-  `wp_tearing_control_manager_v1` v1 and D289 added `xdg_wm_dialog_v1` v1 in
-  code (29 interfaces by construction; not live-measured in the comparison).
+  `wp_tearing_control_manager_v1` v1, D289 added `xdg_wm_dialog_v1` v1, D290
+  measured 29 live interfaces in the comparison (all seven D283–D289 globals
+  present vs reference 71), and D291 added `xdg_toplevel_tag_manager_v1` +
+  `xdg_system_bell_v1` v1 (31 interfaces by construction; D291 not yet
+  live-measured in the comparison).
 - [ ] **Fair timing comparison in the same emulator.** Time menu open, workspace
   switch and wallpaper change on Hyprland and Pikes under identical emulated
   hardware, reporting medians and tail observations honestly (emulator/TCG

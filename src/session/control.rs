@@ -134,7 +134,7 @@ fn key_control_error(err: &'static str) -> ControlDispatch {
 impl SessionState {
     fn wm_control_ready(&self) -> Result<(), ControlDispatch> {
         reject_if(!self.config.wm_enabled, "err wm disabled\n")?;
-        reject_if(self.control_locked(), "err locked\n")?;
+        reject_if(self.session_locked(), "err locked\n")?;
         Ok(())
     }
 
@@ -367,7 +367,7 @@ impl SessionState {
             }
             Some("omarchy-reload") => {
                 reject_if(parts.next().is_some(), "err usage: omarchy-reload\n")?;
-                if self.control_locked() {
+                if self.session_locked() {
                     self.adapter.note_reload_rejected("locked");
                     return Err("err reload locked\n".into());
                 }

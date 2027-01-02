@@ -70,7 +70,7 @@ use smithay::reexports::wayland_server::{
     Client, DataInit, Dispatch, DisplayHandle, GlobalDispatch, New, Resource, WEnum,
 };
 
-use super::{connection_capacity_allowed, retain_other_connections, SessionState};
+use super::{connection_capacity_allowed, SessionState};
 use crate::core::input::{AXIS_HORIZONTAL, AXIS_VERTICAL, MAX_POINTER_COORD};
 use crate::core::ConnectionId;
 
@@ -80,10 +80,10 @@ const MAX_VIRTUAL_POINTERS_PER_CONNECTION: usize = 8;
 
 #[derive(Default)]
 pub(crate) struct VirtualPointerState {
-    pointers: Vec<VirtualPointerRecord>,
+    pub(super) pointers: Vec<VirtualPointerRecord>,
 }
 
-struct VirtualPointerRecord {
+pub(super) struct VirtualPointerRecord {
     resource: ZwlrVirtualPointerV1,
     connection: ConnectionId,
 }
@@ -260,10 +260,6 @@ impl SessionState {
         self.virtual_pointer.pointers.retain_compact(|record| {
             !(record.connection == connection && record.resource.id() == *pointer_id)
         });
-    }
-
-    pub(super) fn forget_virtual_pointer_connection(&mut self, connection: ConnectionId) {
-        retain_other_connections(&mut self.virtual_pointer.pointers, connection);
     }
 
     fn virtual_pointer_motion(&mut self, dx: f64, dy: f64) {

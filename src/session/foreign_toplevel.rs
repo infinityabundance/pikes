@@ -97,8 +97,23 @@ authority_global!(
     FOREIGN_TOPLEVEL_MANAGER_VERSION
 );
 
-fn push_state(states: &mut Vec<u8>, state: u32) {
-    states.extend_from_slice(&state.to_ne_bytes());
+fn toplevel_states(activated: bool, fullscreen: bool) -> Vec<u8> {
+    let mut states = Vec::new();
+    if activated {
+        states.extend_from_slice(&FOREIGN_TOPLEVEL_STATE_ACTIVATED.to_ne_bytes());
+    }
+    if fullscreen {
+        states.extend_from_slice(&FOREIGN_TOPLEVEL_STATE_FULLSCREEN.to_ne_bytes());
+    }
+    states
+}
+
+fn close_handles(manager: &ManagerRecord) {
+    for record in &manager.handles {
+        if let Some(data) = record.handle.data::<ForeignToplevelHandleData>() {
+            data.closed.store(true, Ordering::Release);
+        }
+    }
 }
 
 fn send_closed(handle: &ZwlrForeignToplevelHandleV1) {
@@ -114,10 +129,6 @@ fn send_closed(handle: &ZwlrForeignToplevelHandleV1) {
 }
 
 impl SessionState {
-    fn foreign_toplevel_locked(&self) -> bool {
-        self.session_locked()
-    }
-
     fn foreign_toplevel_handle_active(
         &self,
         handle_id: &ObjectId,
@@ -164,13 +175,8 @@ impl SessionState {
             return;
         }
         for manager in &self.foreign_toplevel.managers {
-            if manager.connection != connection {
-                continue;
-            }
-            for record in &manager.handles {
-                if let Some(data) = record.handle.data::<ForeignToplevelHandleData>() {
-                    data.closed.store(true, Ordering::Release);
-                }
+            if manager.connection == connection {
+                close_handles(manager);
             }
         }
         retain_other_connections(&mut self.foreign_toplevel.managers, connection);
@@ -186,11 +192,7 @@ impl SessionState {
                 manager.id == *manager_id && manager.connection == connection
             })?;
         let manager = self.foreign_toplevel.managers.remove(pos);
-        for record in &manager.handles {
-            if let Some(data) = record.handle.data::<ForeignToplevelHandleData>() {
-                data.closed.store(true, Ordering::Release);
-            }
-        }
+        close_handles(&manager);
         Some(manager)
     }
 
@@ -276,7 +278,7 @@ impl SessionState {
                 .output
                 .client_outputs(&client)
                 .find(|output| output.is_alive());
-            let locked = self.foreign_toplevel_locked();
+            let locked = self.session_locked();
             for workspace in 0..self.wm.workspace_slots() {
                 let order = self.wm.workspace_windows(workspace);
                 for &key in order {
@@ -313,14 +315,7 @@ impl SessionState {
                         let app_id_owned = app_id.to_string();
                         handle.title(title_owned.clone());
                         handle.app_id(app_id_owned.clone());
-                        let mut states = Vec::new();
-                        if activated {
-                            push_state(&mut states, FOREIGN_TOPLEVEL_STATE_ACTIVATED);
-                        }
-                        if fullscreen {
-                            push_state(&mut states, FOREIGN_TOPLEVEL_STATE_FULLSCREEN);
-                        }
-                        handle.state(states);
+                        handle.state(toplevel_states(activated, fullscreen));
                         let mut stored_output = None;
                         if let Some(output) = current_output.as_ref() {
                             handle.output_enter(output);
@@ -356,14 +351,7 @@ impl SessionState {
                     if record.activated != activated || record.fullscreen != fullscreen {
                         record.activated = activated;
                         record.fullscreen = fullscreen;
-                        let mut states = Vec::new();
-                        if activated {
-                            push_state(&mut states, FOREIGN_TOPLEVEL_STATE_ACTIVATED);
-                        }
-                        if fullscreen {
-                            push_state(&mut states, FOREIGN_TOPLEVEL_STATE_FULLSCREEN);
-                        }
-                        record.handle.state(states);
+                        record.handle.state(toplevel_states(activated, fullscreen));
                         dirty = true;
                     }
                     let output_changed = match (&record.output, current_output.as_ref()) {
@@ -483,7 +471,7 @@ dispatch_request_destroyed!(
             }
             zwlr_foreign_toplevel_handle_v1::Request::Activate { seat } => {
                 if !active
-                    || state.foreign_toplevel_locked()
+                    || state.session_locked()
                     || !state.config.wm_enabled
                     || !state.wm.contains(data.key)
                 {
@@ -503,7 +491,7 @@ dispatch_request_destroyed!(
             }
             zwlr_foreign_toplevel_handle_v1::Request::Close => {
                 if !active
-                    || state.foreign_toplevel_locked()
+                    || state.session_locked()
                     || !state.config.wm_enabled
                     || !state.wm.contains(data.key)
                 {
@@ -559,7 +547,7 @@ dispatch_request_destroyed!(
             zwlr_foreign_toplevel_handle_v1::Request::SetFullscreen { output } => {
                 if !active
                     || handle.version() < FULLSCREEN_STATE_SINCE
-                    || state.foreign_toplevel_locked()
+                    || state.session_locked()
                     || !state.config.wm_enabled
                     || !state.wm.contains(data.key)
                 {
@@ -578,7 +566,7 @@ dispatch_request_destroyed!(
             zwlr_foreign_toplevel_handle_v1::Request::UnsetFullscreen => {
                 if !active
                     || handle.version() < FULLSCREEN_STATE_SINCE
-                    || state.foreign_toplevel_locked()
+                    || state.session_locked()
                     || !state.config.wm_enabled
                     || !state.wm.contains(data.key)
                 {

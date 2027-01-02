@@ -60,9 +60,7 @@ use wayland_protocols::wp::relative_pointer::zv1::server::zwp_relative_pointer_v
     self, ZwpRelativePointerV1,
 };
 
-use super::{
-    connection_capacity_allowed, resource_alive_for_client, retain_other_connections, SessionState,
-};
+use super::{connection_capacity_allowed, resource_alive_for_client, SessionState};
 use crate::core::ConnectionId;
 
 pub(super) const RELATIVE_POINTER_MANAGER_VERSION: u32 = 1;
@@ -71,10 +69,10 @@ const MAX_RELATIVE_POINTERS_PER_CONNECTION: usize = 8;
 
 #[derive(Default)]
 pub(crate) struct RelativePointerState {
-    records: Vec<RelativePointerRecord>,
+    pub(super) records: Vec<RelativePointerRecord>,
 }
 
-struct RelativePointerRecord {
+pub(super) struct RelativePointerRecord {
     resource: ZwpRelativePointerV1,
     connection: ConnectionId,
     pointer_id: ObjectId,
@@ -123,10 +121,6 @@ impl SessionState {
         self.relative_pointer.records.retain_compact(|record| {
             !(record.connection == connection && record.resource.id() == *relative_id)
         });
-    }
-
-    pub(super) fn forget_relative_pointer_connection(&mut self, connection: ConnectionId) {
-        retain_other_connections(&mut self.relative_pointer.records, connection);
     }
 
     fn relative_pointer_request(

@@ -96,10 +96,6 @@ impl FocusGrabState {
 }
 
 impl SessionState {
-    pub(super) fn focus_grab_locked(&self) -> bool {
-        self.input.lock_active() || self.lock_phase != SessionLockPhase::Unlocked
-    }
-
     fn focus_grab_capacity_allowed(&self, manager_id: &ObjectId, connection: ConnectionId) -> bool {
         connection_capacity_allowed(
             self.focus_grab.grabs.iter(),
@@ -230,7 +226,7 @@ impl SessionState {
         let new_empty = new_committed.is_empty();
         let is_active = self.focus_grab.active.as_ref() == Some(grab_id);
         if old_empty && !new_empty {
-            if self.focus_grab_locked() {
+            if self.input.lock_active() || self.lock_phase != SessionLockPhase::Unlocked {
                 if old_committed != new_committed {
                     self.bump_state_generation();
                 }

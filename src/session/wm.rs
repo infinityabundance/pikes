@@ -72,7 +72,7 @@ impl SessionState {
     /// build time (D188/D201).
     pub(super) fn wm_opacity_active(&self, wm: &Wm, key: SurfaceKey) -> bool {
         let preview = self.lock_unlock_preview;
-        if !preview && self.control_locked() {
+        if !preview && self.session_locked() {
             return false;
         }
         if !preview && (self.input.lock_active() || self.lock_phase != SessionLockPhase::Unlocked) {
@@ -102,7 +102,7 @@ impl SessionState {
     /// displayed effective workspace only when it also owns effective seat
     /// keyboard focus (unlocked; no layer, panel, popup or focus-grab override).
     pub(super) fn focused_window(&self) -> Option<SurfaceKey> {
-        if self.control_locked() || self.input.lock_active() {
+        if self.session_locked() || self.input.lock_active() {
             return None;
         }
         let key = self.wm.focused()?;

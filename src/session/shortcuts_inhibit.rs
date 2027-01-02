@@ -56,7 +56,7 @@ use wayland_protocols::wp::keyboard_shortcuts_inhibit::zv1::server::zwp_keyboard
     self, ZwpKeyboardShortcutsInhibitorV1,
 };
 
-use super::{connection_capacity_allowed, retain_other_connections, SessionState};
+use super::{connection_capacity_allowed, SessionState};
 use crate::core::{ConnectionId, SurfaceKey};
 
 pub(super) const KEYBOARD_SHORTCUTS_INHIBIT_MANAGER_VERSION: u32 = 1;
@@ -65,10 +65,10 @@ const MAX_SHORTCUTS_INHIBITORS_PER_CONNECTION: usize = 8;
 
 #[derive(Default)]
 pub(crate) struct ShortcutsInhibitState {
-    inhibitors: Vec<InhibitorRecord>,
+    pub(super) inhibitors: Vec<InhibitorRecord>,
 }
 
-struct InhibitorRecord {
+pub(super) struct InhibitorRecord {
     resource: ZwpKeyboardShortcutsInhibitorV1,
     connection: ConnectionId,
     surface: SurfaceKey,
@@ -133,10 +133,6 @@ impl SessionState {
         self.shortcuts_inhibit
             .inhibitors
             .retain_compact(|record| record.surface != surface);
-    }
-
-    pub(super) fn forget_shortcuts_inhibit_connection(&mut self, connection: ConnectionId) {
-        retain_other_connections(&mut self.shortcuts_inhibit.inhibitors, connection);
     }
 
     fn shortcuts_inhibitor_removed(&mut self, inhibitor_id: &ObjectId, connection: ConnectionId) {

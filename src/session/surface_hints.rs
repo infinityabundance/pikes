@@ -91,37 +91,10 @@ struct HintSlot {
     pending: u32,
 }
 
-impl HintSlot {
-    fn set_pending(&mut self, value: u32) {
-        self.pending = value;
-    }
-
-    fn reset_pending(&mut self) {
-        self.pending = 0;
-    }
-
-    fn commit(&mut self) {
-        self.committed = self.pending;
-    }
-
-    fn is_default(&self) -> bool {
-        self.committed == 0 && self.pending == 0
-    }
-}
-
 #[derive(Clone)]
 struct HintEntry {
     id: Option<ObjectId>,
     slot: HintSlot,
-}
-
-impl HintEntry {
-    fn new(id: ObjectId) -> Self {
-        Self {
-            id: Some(id),
-            slot: HintSlot::default(),
-        }
-    }
 }
 
 struct HintRecord {
@@ -182,7 +155,10 @@ impl SurfaceHintsState {
             if !self.capacity_allowed(kind, connection) {
                 return HintAttach::Inert;
             }
-            self.records[index].entries[kind as usize] = Some(HintEntry::new(id));
+            self.records[index].entries[kind as usize] = Some(HintEntry {
+                id: Some(id),
+                slot: HintSlot::default(),
+            });
             return HintAttach::Attached;
         }
         if !self.capacity_allowed(kind, connection) {
@@ -193,7 +169,10 @@ impl SurfaceHintsState {
             surface,
             entries: [None, None],
         };
-        record.entries[kind as usize] = Some(HintEntry::new(id));
+        record.entries[kind as usize] = Some(HintEntry {
+            id: Some(id),
+            slot: HintSlot::default(),
+        });
         self.records.push(record);
         HintAttach::Attached
     }
@@ -209,7 +188,7 @@ impl SurfaceHintsState {
             return;
         };
         if let Some(entry) = &mut record.entries[kind as usize] {
-            entry.slot.set_pending(value);
+            entry.slot.pending = value;
         }
     }
 
@@ -226,8 +205,8 @@ impl SurfaceHintsState {
         let record = &mut self.records[index];
         if let Some(entry) = &mut record.entries[kind as usize] {
             entry.id = None;
-            entry.slot.reset_pending();
-            if entry.slot.is_default() {
+            entry.slot.pending = 0;
+            if entry.slot.committed == 0 && entry.slot.pending == 0 {
                 record.entries[kind as usize] = None;
             }
         }
@@ -237,7 +216,7 @@ impl SurfaceHintsState {
     }
 
     #[inline(never)]
-    fn apply_commit(&mut self, surface: SurfaceKey) {
+    pub(super) fn apply_commit(&mut self, surface: SurfaceKey) {
         let Some(index) = self
             .records
             .iter()
@@ -248,8 +227,8 @@ impl SurfaceHintsState {
         let record = &mut self.records[index];
         for kind in [HintKind::Content, HintKind::Tearing] {
             if let Some(entry) = &mut record.entries[kind as usize] {
-                entry.slot.commit();
-                if entry.id.is_none() && entry.slot.is_default() {
+                entry.slot.committed = entry.slot.pending;
+                if entry.id.is_none() && entry.slot.committed == 0 && entry.slot.pending == 0 {
                     record.entries[kind as usize] = None;
                 }
             }
@@ -260,13 +239,13 @@ impl SurfaceHintsState {
     }
 
     #[inline(never)]
-    fn forget_surface(&mut self, surface: SurfaceKey) {
+    pub(super) fn forget_surface(&mut self, surface: SurfaceKey) {
         self.records
             .retain_compact(|record| record.surface != surface);
     }
 
     #[inline(never)]
-    fn forget_connection(&mut self, connection: ConnectionId) {
+    pub(super) fn forget_connection(&mut self, connection: ConnectionId) {
         retain_other_connections(&mut self.records, connection);
     }
 }
@@ -384,20 +363,6 @@ hint_object_dispatch!(
     HintKind::Tearing,
 );
 
-impl SessionState {
-    pub(super) fn apply_surface_hints_commit(&mut self, key: SurfaceKey) {
-        self.surface_hints.apply_commit(key);
-    }
-
-    pub(super) fn forget_surface_hints_surface(&mut self, key: SurfaceKey) {
-        self.surface_hints.forget_surface(key);
-    }
-
-    pub(super) fn forget_surface_hints_connection(&mut self, connection: ConnectionId) {
-        self.surface_hints.forget_connection(connection);
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -414,19 +379,19 @@ mod tests {
     #[test]
     fn hint_slot_double_buffers() {
         let mut slot = HintSlot::default();
-        slot.set_pending(2);
+        slot.pending = 2;
         assert_eq!((slot.committed, slot.pending), (0, 2));
-        slot.commit();
+        slot.committed = slot.pending;
         assert_eq!((slot.committed, slot.pending), (2, 2));
-        slot.set_pending(3);
+        slot.pending = 3;
         assert_eq!((slot.committed, slot.pending), (2, 3));
-        slot.commit();
+        slot.committed = slot.pending;
         assert_eq!((slot.committed, slot.pending), (3, 3));
-        slot.reset_pending();
+        slot.pending = 0;
         assert_eq!((slot.committed, slot.pending), (3, 0));
-        slot.commit();
+        slot.committed = slot.pending;
         assert_eq!((slot.committed, slot.pending), (0, 0));
-        assert!(slot.is_default());
+        assert!(slot.committed == 0 && slot.pending == 0);
     }
 
     #[test]
