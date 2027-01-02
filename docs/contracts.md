@@ -16428,3 +16428,54 @@ IPC request coverage baseline (D224)
   `output_power_control_command_and_set_mode_share_state`), the
   `src/session/output_power.rs` mode/request-mapping unit test, and the
   existing `tests/dpms.rs` coverage.
+
+## 150. Pinned relative workspace selectors (`r±1`/`m±1`) and live `hl.dsp.exit()` quit (D304)
+
+- **Accepted grammar.** The Hyprland compatibility adapter accepts exactly the
+  closed pinned Omarchy stock-gesture relative workspace selectors `r+1`,
+  `r-1`, `m+1` and `m-1` in `hl.dsp.focus({ workspace = ... })`,
+  `hl.dsp.window.move({ workspace = ..., follow = true|false,
+  window = <window ref> })` and legacy `workspace <selector>`. The parser is
+  closed: `r+0`, `r+01`, `r+11`/`r+99`, `r+2`, `r*x`, `e+1`, `name:x`,
+  whitespace, other letters, leading zeros and unknown selectors are rejected
+  fail-closed. Numeric slots and `o.workspaces.focus(<slot>)` /
+  `o.workspaces.move_window(<slot>)` stay absolute numeric-only.
+- **Focus mapping.** `hl.dsp.focus({ workspace = "r+1"|"m+1" })` and
+  `"...r-1"|"m-1"` map to the existing typed
+  `DispatchAction::WorkspaceRelative(+1|-1)`, the single authority
+  `omarchy-workspace-relative +1|-1` implementation wrapping
+  `(current + delta) rem_euclid 10` over the fixed 10-slot layout. `m±1` and
+  `r±1` coincide on the single output.
+- **Move mapping.** `hl.dsp.window.move({ workspace = <relative> })` computes
+  the bounded absolute target slot
+  `((snapshot.workspace - 1 + delta) rem_euclid workspace_count) + 1` (wraps
+  1→10 and 10→1), preserves explicit `window` selection through
+  `resolve_window_field` and `follow` (default `true`, explicit `false`
+  respected), and emits the existing `DispatchAction::MoveWindow`, reusing
+  `omarchy-move-window <id> <slot> follow|nofollow` and existing WM semantics.
+  No new authority command is added.
+- **Bounds and non-claims.** Pikes has a fixed 10-slot workspace set
+  (`workspace_count = 10`); the relative step is a bounded cyclic
+  approximation of the pinned Hyprland 0.57.2 same-monitor (`r±N`) and
+  monitor-relative (`m±N`) resolvers. Named/empty workspace selectors,
+  selecting a different monitor, and Hyprland's >10 dynamic workspace
+  creation are not modelled and remain rejected. `lua_semantics` remains
+  `n/a` for these dispatch forms.
+- **Q107 live exit proof.** `hl.dsp.exit()` maps to authority `quit` through
+  the real adapter; the integration test
+  `hypr_ipc_dispatch_exit_quits_real_authority` connects a real authority
+  session, adapter and SHM client, proves locked dispatch is refused
+  (`err locked`) with the authority still alive, then dispatches
+  `hl.dsp.exit()` and observes adapter `ok`, clean authority process exit
+  (status success), removal of the runtime `ready`/`ctl.sock`/Wayland
+  sockets, a refused follow-up authority connection and a failed follow-up
+  adapter dispatch (`authority unavailable`). Inventory Q107 is therefore
+  `Implemented:Implemented` (Q46/Q49 notes record the new relative selectors;
+  Q46 remains Partial for named/empty workspaces and unsupported monitor
+  selectors).
+- **Verification.** `src/compat_adapter/hypr_ipc.rs`
+  (`dispatch_relative_workspace_selectors_focus_and_move`,
+  `dispatch_pinned_workspace_replay_forms_map_and_reject`) and
+  `tests/hypr_ipc_adapter.rs`
+  (`hypr_ipc_relative_workspace_selectors_focus_and_move`,
+  `hypr_ipc_dispatch_exit_quits_real_authority`).

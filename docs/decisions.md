@@ -23499,3 +23499,57 @@ Omarchy edit, no diagnose schema change (`field_count=76`), no minification.
   output-manager, no hypridle/sleep integration, no differential oracle claim;
   `requirements-v3.tsv`, `lab/budgets.env` and ceilings untouched. No manifest
   change (Q79 already Implemented; companion integration unchanged).
+
+## D304 — Relative workspace selectors (`r±1`/`m±1`) and verified live exit (`Q46`/`Q49`/`Q107`)
+
+- **Decision.** Accept the pinned stock Omarchy relative workspace selectors
+  `r+1`/`r-1`/`m+1`/`m-1` (used by `default/hypr/gestures.lua:11-20`) through
+  one shared bounded adapter helper (`relative_workspace` in
+  `src/compat_adapter/hypr_ipc.rs`) for `hl.dsp.focus({ workspace = ... })`,
+  `hl.dsp.window.move({ workspace = ... })` and legacy `workspace <selector>`.
+  Focus maps to the existing `WorkspaceRelative(±1)` authority command
+  (`omarchy-workspace-relative`); window move resolves the selector to the
+  fixed-10-slot cyclic absolute target
+  `((workspace - 1 + delta) rem_euclid count) + 1` and reuses the existing
+  `MoveWindow` (`omarchy-move-window`) with default/explicit `follow` and
+  optional `window` unchanged. No new authority command or second workspace
+  model. Closed grammar rejects `r+0`, leading zeros, multi-step/large
+  offsets, `e+1`, named/empty workspaces and other selectors; documented
+  bounded difference: Pikes wraps within 10 slots and single-output `m`/`r`
+  coincide (no Hyprland >10 workspace creation).
+  Also added a real integration test proving `hl.dsp.exit()` (Q107) through the
+  real hypr adapter reaches authority `quit`: adapter returns `ok`, the real
+  authority exits with success and removes its `ready`/`ctl.sock`/Wayland
+  sockets, follow-up requests are refused, and locked dispatch returns `err
+  locked` with the authority alive. Q107 reclassified Implemented; inventory
+  **84 Implemented / 13 Partial / 10 Missing / 0 Verified parity**.
+- **Consolidation required for budget.** Adapter Rust headroom was 11 lines;
+  four genuine trivial wrappers were removed with identical expressions:
+  `status_json()` → `STATUS_JSON`, `sanitize_event_text()` →
+  `bounded_clean_text(..., MAX_LABEL_BYTES, ...)`, `synthetic_physical_mm()`
+  → the same rounded 96-DPI expression, `cursorpos_plain()` → the same
+  `format!("{}, {}")`. Final adapter Rust 13,448/13,450; authority 52,379
+  unchanged; renderer 2,399 unchanged.
+- **Acceptance.** Unit test `dispatch_relative_workspace_selectors_focus_and_move`
+  (typed focus/move actions for `r±1`/`m±1`, wrapped targets from slots 1 and
+  10, explicit window + `follow = false`, legacy relative, closed rejection
+  matrix); integration `hypr_ipc_relative_workspace_selectors_focus_and_move`
+  (real authority + adapter + SHM client: focus wrap 1↔10, m±1, move with
+  follow=false and default follow); integration
+  `hypr_ipc_dispatch_exit_quits_real_authority` (Q107). `tests/common/mod.rs`
+  adds `SessionProc::is_running`/`wait_exit_success`. Manifest Q46/Q49 notes
+  updated; Q107 Implemented. Fresh orchestrator gates: fmt PASS
+  (`fmt-1798873176`); focused (`shell-1798873182`): hypr bin 50/0,
+  `hypr_ipc_adapter` 56/0, `compat_lua_adapter` 100/0; full `./lab/run test`
+  1,265 passed / 0 failed / 61 ignored (`test-1798873204`); budget PASS
+  (`budget-1798873279`): authority 52,379/52,400, renderer 2,399/2,400,
+  adapter Rust 13,448/13,450, Lua shim 2,244/2,250, deployment 72,739/72,800,
+  authority stripped 4,217,280/4,700,000 B, deployment stripped
+  5,946,336/6,650,000 B, RSS 5,352/6,656 KiB, idle 0/0; consumer audit PASS
+  (`shell-1798873289`, rows=107 citations=188 content_matches=107
+  citation_matches=188 evidence_symbols=50 uncovered_dynamic=0
+  uncovered_companion=0).
+- **Non-claims.** No named/empty workspaces, no Hyprland >10 workspace
+  creation, no multi-output monitor-relative distinction, no live greeter-flow
+  exit run (harness-verified quit), no differential oracle claim;
+  `requirements-v3.tsv`, `lab/budgets.env` and ceilings untouched.

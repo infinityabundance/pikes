@@ -1670,6 +1670,30 @@ impl SessionProc {
         utime.saturating_add(stime)
     }
 
+    /// Non-blocking authority child liveness check (true while running).
+    pub fn is_running(&mut self) -> bool {
+        matches!(self.child.try_wait(), Ok(None))
+    }
+
+    /// Wait for the authority child to exit with a clean success status,
+    /// without sending another control request. Used when an IPC dispatch
+    /// itself terminates the real authority.
+    pub fn wait_exit_success(&mut self, timeout: Duration, what: &str) {
+        let deadline = Instant::now() + timeout;
+        loop {
+            match self.child.try_wait().expect("try_wait session child") {
+                Some(status) => {
+                    assert!(status.success(), "{what}: authority exit {status:?}");
+                    return;
+                }
+                None => {
+                    assert!(Instant::now() < deadline, "{what}: authority did not exit");
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            }
+        }
+    }
+
     pub fn quit(&mut self) {
         let _ = ctl::ctl_request(&self.runtime_dir, "quit");
         let deadline = Instant::now() + Duration::from_secs(3);

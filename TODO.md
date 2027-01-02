@@ -4645,6 +4645,31 @@ claim without evidence. Keep classifications honest and the authority razor-thin
   blanking only (no physical DPMS, multi-output,
   `zwlr_output_power_manager_v1`, hypridle, Lua `hl.dispatch` wrapper or
   differential oracle claim).
+  **D304 Q46/Q49/Q107 relative workspace selectors and verified live exit:**
+  shared `relative_workspace` in `hypr_ipc.rs` accepts closed
+  `r+1`/`r-1`/`m+1`/`m-1` (pinned `default/hypr/gestures.lua:11-20`) for
+  `hl.dsp.focus`, `hl.dsp.window.move` and legacy `workspace`: focus maps to
+  existing `WorkspaceRelative(±1)`, move resolves the fixed-10-slot cyclic
+  target and reuses `MoveWindow` (`follow`/`window` unchanged), rejecting
+  `r+0`, leading zeros, large/other offsets, `e+1`, named/empty workspaces.
+  Real integration test `hypr_ipc_dispatch_exit_quits_real_authority` proves
+  `hl.dsp.exit()` -> authority `quit`: adapter `ok`, clean real-authority
+  success exit, runtime sockets removed, follow-up refused, locked refusal
+  leaves authority alive (Q107 Implemented; `SessionProc::is_running`/
+  `wait_exit_success` added in `tests/common/mod.rs`). Tests:
+  `dispatch_relative_workspace_selectors_focus_and_move`,
+  `hypr_ipc_relative_workspace_selectors_focus_and_move`,
+  `hypr_ipc_dispatch_exit_quits_real_authority`. Manifest: 84 Implemented /
+  13 Partial / 10 Missing / 0 Verified parity. Consolidation removed four
+  trivial adapter wrappers (adapter Rust 13,448/13,450). Fresh verification:
+  fmt PASS (`fmt-1798873176`); focused (`shell-1798873182`): hypr bin 50/0,
+  hypr_ipc_adapter 56/0, compat_lua 100/0; full `./lab/run test` 1,265/0/61
+  (`test-1798873204`); budget PASS (`budget-1798873279`): authority 52,379,
+  renderer 2,399, adapter 13,448, deployment 72,739, stripped authority
+  4,217,280 B, deployment stripped 5,946,336 B, RSS 5,352, idle 0/0; audit
+  PASS (`shell-1798873289`, evidence_symbols=50). Non-claims: no named/empty
+  workspaces, >10 workspace creation, multi-output monitor selectors, live
+  greeter exit run or differential oracle claim.
 - [ ] **Full-resolution real applications and capture.** Prove at 1440p, 4K and
   5K with real full-screen GTK, Qt, Chromium, wallpaper layer surfaces and
   multiple tiled/overlapping windows, plus capture, resizing, renderer recovery

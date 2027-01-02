@@ -37,8 +37,10 @@
 //!   closed. Lua `hl.dispatch(hl.dsp.dpms(...))` is not part of the shim's
 //!   runtime dispatch subset.)
 //! * `hl.dsp.focus({ workspace = "<N>" })`
-//! * `hl.dsp.focus({ workspace = "m+1"|"m-1" })` -> authority
-//!   `omarchy-workspace-relative +1|-1`
+//! * `hl.dsp.focus({ workspace = "r+1"|"r-1"|"m+1"|"m-1" })` -> authority
+//!   `omarchy-workspace-relative +1|-1` (closed one-slot fixed-10-slot cyclic
+//!   step; `m` and `r` coincide on the single output; no Hyprland >10
+//!   workspace creation or named/empty workspaces)
 //! * `hl.dsp.focus({ workspace = "previous_per_monitor" })` -> authority
 //!   `omarchy-workspace-previous`
 //! * `hl.dsp.focus({ monitor = "<name>"|"+1"|"-1" })` (single output:
@@ -55,8 +57,10 @@
 //! * `hl.dsp.window.swap({ direction = "l"|"r"|"u"|"d" })`
 //! * `hl.dsp.window.set_prop({ prop = "no_anim", value = "1"|"unset",
 //!   window = <window ref> })` (Pikes has no animations: ok no-op)
-//! * `hl.dsp.window.move({ workspace = "<N>", follow = true|false,
-//!   window = <window ref> })` (`follow` optional, default true)
+//! * `hl.dsp.window.move({ workspace = "<N>"|"r+1"|"r-1"|"m+1"|"m-1",
+//!   follow = true|false, window = <window ref> })` (`follow` optional, default
+//!   true; relative selectors resolve to the fixed-10-slot cyclic absolute
+//!   target and reuse `omarchy-move-window`)
 //! * `hl.dsp.workspace.toggle_special("<name>")` (bounded name,
 //!   1..=32 ASCII alphanumeric/`_`/`-`)
 //! * `hl.dsp.window.move({ workspace = "special:<name>", follow = true|false,
@@ -107,7 +111,7 @@
 //! * `hl.dsp.exec_cmd("<command>")` (no option object; bounded printable
 //!   trimmed command <=1024 bytes -> authority `session-exec <hex>`; the
 //!   exact stock shell launcher keeps its locker-launcher role) and
-//!   `hl.dsp.exit()` -> authority `quit`; legacy `workspace <slot>`,
+//!   `hl.dsp.exit()` -> authority `quit`; legacy `workspace <slot>|r+1|r-1|m+1|m-1`,
 //!   `focuswindow address:<hex>` and `exec <command>` map to the same typed
 //!   actions. Non-launcher dispatch is refused while locked.
 //! * `dispatch function(..)..end`: the exact closed multiline Lua dispatch
@@ -135,9 +139,11 @@
 //! needed. Selectors are bounded to 1040 bytes (longest prefix plus the
 //! 1024-byte pattern bound) and reject control characters; unsupported or
 //! over-budget regex syntax fails closed. Everything else is rejected explicitly:
-//! relative/named workspaces (only the pinned `m+1`, `m-1` and
-//! `previous_per_monitor` focus selectors are accepted; `special:<name>` is
-//! accepted only by the two commands above; `hl.dsp.focus` still rejects it),
+//! relative/named workspaces (only the closed `r+1`, `r-1`, `m+1`, `m-1`
+//! one-slot fixed-10-slot cyclic selectors and `previous_per_monitor` are
+//! accepted; `special:<name>` is accepted only by the two commands above;
+//! `hl.dsp.focus` still rejects it; no named/empty workspaces, monitor-relative
+//! difference across outputs or Hyprland >10 workspace creation),
 //! `maximized` as a
 //! `fullscreen` mode, unknown/extra/duplicate fields, malformed/overflowing
 //! integers, escapes, control characters, multiline non-function
@@ -485,16 +491,6 @@ impl DispatchAction {
     }
 }
 
-fn synthetic_physical_mm(pixels: u32) -> u64 {
-    // Synthetic 96 DPI physical size in millimetres (rounded, always nonzero).
-    (u64::from(pixels) * 127 + 240) / 480
-}
-
-/// `j/status` response (Quickshell treats `configProvider=lua` as Lua mode).
-pub fn status_json() -> String {
-    STATUS_JSON.to_string()
-}
-
 /// Truthful `j/version` object: Pikes identity only. This build embeds no VCS
 /// revision/date, so those fields are explicitly `unknown` rather than
 /// fabricating Hyprland commit data.
@@ -624,9 +620,9 @@ pub fn binds_plain(entries: &[BindEntry]) -> String {
             out,
             "bind\n\tflags: 0\n\tmodmask: {}\n\tsubmap: \n\tkey: {}\n\tkeycode: {}\n\tcatchall: 0\n\tdescription: {}\n\tdispatcher: __lua\n\targ: \n",
             entry.modifiers,
-            sanitize_event_text(&entry.key, false),
+            bounded_clean_text(&entry.key, MAX_LABEL_BYTES, false),
             entry.keycode,
-            sanitize_event_text(&entry.description, false)
+            bounded_clean_text(&entry.description, MAX_LABEL_BYTES, false)
         );
     }
     out
@@ -728,8 +724,8 @@ fn monitor_metrics(snapshot: &Snapshot) -> (i64, i64, i64, i64, u64, u64) {
         i64::from(uy).clamp(0, i64::from(height)),
         (i64::from(width) - (i64::from(ux) + i64::from(uw))).clamp(0, i64::from(width)),
         (i64::from(height) - (i64::from(uy) + i64::from(uh))).clamp(0, i64::from(height)),
-        synthetic_physical_mm(snapshot.output_width).max(1),
-        synthetic_physical_mm(snapshot.output_height).max(1),
+        ((u64::from(snapshot.output_width) * 127 + 240) / 480).max(1),
+        ((u64::from(snapshot.output_height) * 127 + 240) / 480).max(1),
     )
 }
 
@@ -825,7 +821,7 @@ pub fn active_window_plain(snapshot: &Snapshot) -> String {
     format!(
         "Window {:x} -> {}:\n\tmapped: 1\n\thidden: 0\n\tvisible: {}\n\tacceptsInput: 1\n\tat: {},{}\n\tsize: {},{}\n\tworkspace: {} ({})\n\tfloating: {}\n\tmonitor: 0\n\tclass: {}\n\ttitle: {}\n\tinitialClass: {}\n\tinitialTitle: {}\n\tpid: {}\n\txwayland: 0\n\tpinned: {}\n\tfullscreen: {}\n\tfullscreenClient: {}\n\tfocusHistoryID: 0\n",
         window.id,
-        sanitize_event_text(&window.title, false),
+        bounded_clean_text(&window.title, MAX_LABEL_BYTES, false),
         u8::from(window.visible),
         window.x,
         window.y,
@@ -834,10 +830,10 @@ pub fn active_window_plain(snapshot: &Snapshot) -> String {
         window.workspace,
         window.workspace,
         u8::from(window.floating),
-        sanitize_event_text(&window.app_id, true),
-        sanitize_event_text(&window.title, false),
-        sanitize_event_text(&window.app_id, true),
-        sanitize_event_text(&window.title, false),
+        bounded_clean_text(&window.app_id, MAX_LABEL_BYTES, true),
+        bounded_clean_text(&window.title, MAX_LABEL_BYTES, false),
+        bounded_clean_text(&window.app_id, MAX_LABEL_BYTES, true),
+        bounded_clean_text(&window.title, MAX_LABEL_BYTES, false),
         window.pid,
         u8::from(window.pinned),
         u8::from(window.fullscreen != 0),
@@ -1127,11 +1123,6 @@ pub fn cursorpos_json(snapshot: &Snapshot) -> String {
     format!("{{\"x\":{x},\"y\":{y}}}")
 }
 
-/// Plain `cursorpos` response in Hyprland's `"x, y"` form.
-pub fn cursorpos_plain(snapshot: &Snapshot) -> String {
-    format!("{}, {}", snapshot.pointer_x, snapshot.pointer_y)
-}
-
 fn option_bool_json(option: &str, value: bool) -> String {
     format!("{{\"option\":\"{option}\",\"int\":0,\"bool\":{value}}}")
 }
@@ -1180,10 +1171,6 @@ pub fn getoption_json(snapshot: &Snapshot, name: &str) -> Result<String, &'stati
         "decoration:shadow:enabled" => Ok(option_bool_json(name, snapshot.decoration_shadow)),
         _ => Err(ERR_UNSUPPORTED),
     }
-}
-
-fn sanitize_event_text(value: &str, for_class: bool) -> String {
-    bounded_clean_text(value, MAX_LABEL_BYTES, for_class)
 }
 
 fn active_workspace_fullscreen(snapshot: &Snapshot) -> bool {
@@ -1296,7 +1283,7 @@ pub fn diff_events(previous: &Snapshot, next: &Snapshot) -> Vec<String> {
             events.push(format!(
                 "windowtitlev2>>0x{:x},{}",
                 window.id,
-                sanitize_event_text(&window.title, false)
+                bounded_clean_text(&window.title, MAX_LABEL_BYTES, false)
             ));
         }
     }
@@ -1307,8 +1294,8 @@ pub fn diff_events(previous: &Snapshot, next: &Snapshot) -> Vec<String> {
             let _ = write!(
                 event,
                 ",{},{}",
-                sanitize_event_text(&window.app_id, true),
-                sanitize_event_text(&window.title, false)
+                bounded_clean_text(&window.app_id, MAX_LABEL_BYTES, true),
+                bounded_clean_text(&window.title, MAX_LABEL_BYTES, false)
             );
             events.push(event);
         }
@@ -1595,6 +1582,22 @@ fn parse_workspace_arg(value: &str, snapshot: &Snapshot) -> Result<u32, &'static
         return Err(ERR_UNSUPPORTED);
     }
     Ok(workspace)
+}
+
+/// Resolve the closed pinned relative workspace selectors `r+1`, `r-1`,
+/// `m+1` and `m-1` into a signed one-slot delta and the fixed-slot cyclic
+/// absolute target. `m` and `r` coincide on the single output; Hyprland's
+/// >10 workspace creation and named/empty selectors are not modelled.
+fn relative_workspace(value: &str, snapshot: &Snapshot) -> Option<(i32, u32)> {
+    let count = snapshot.workspace_count.max(1);
+    let delta = match (value, snapshot.workspace) {
+        ("r+1" | "m+1", ws) if (1..=count).contains(&ws) => 1,
+        ("r-1" | "m-1", ws) if (1..=count).contains(&ws) => -1,
+        _ => return None,
+    };
+    let ws = i64::from(snapshot.workspace);
+    let slot = (ws - 1 + i64::from(delta)).rem_euclid(i64::from(count)) + 1;
+    Some((delta, slot as u32))
 }
 
 /// Address hex of a syntactically valid bounded window reference token.
@@ -1902,9 +1905,12 @@ pub fn parse_dispatch(
         return checked_exec_command(&command);
     }
     if let Some(rest) = trimmed.strip_prefix("workspace ") {
+        let rest = rest.trim_matches(' ');
+        if let Some((delta, _)) = relative_workspace(rest, snapshot) {
+            return Ok(DispatchAction::WorkspaceRelative(delta));
+        }
         return Ok(DispatchAction::Workspace(parse_workspace_arg(
-            rest.trim_matches(' '),
-            snapshot,
+            rest, snapshot,
         )?));
     }
     if let Some(rest) = trimmed.strip_prefix("sendshortcut ") {
@@ -2150,14 +2156,18 @@ pub fn parse_dispatch(
             }
             let (key, value) = fields.iter().next().ok_or(ERR_UNSUPPORTED)?;
             match key.as_str() {
-                "workspace" => match expect_str(value)? {
-                    "m+1" => Ok(DispatchAction::WorkspaceRelative(1)),
-                    "m-1" => Ok(DispatchAction::WorkspaceRelative(-1)),
-                    "previous_per_monitor" => Ok(DispatchAction::WorkspacePrevious),
-                    other => Ok(DispatchAction::Workspace(parse_workspace_arg(
-                        other, snapshot,
-                    )?)),
-                },
+                "workspace" => {
+                    let workspace = expect_str(value)?;
+                    if let Some((delta, _)) = relative_workspace(workspace, snapshot) {
+                        Ok(DispatchAction::WorkspaceRelative(delta))
+                    } else if workspace == "previous_per_monitor" {
+                        Ok(DispatchAction::WorkspacePrevious)
+                    } else {
+                        Ok(DispatchAction::Workspace(parse_workspace_arg(
+                            workspace, snapshot,
+                        )?))
+                    }
+                }
                 "monitor" => {
                     let monitor = expect_str(value)?;
                     if monitor == snapshot.output_name || matches!(monitor, "+1" | "-1") {
@@ -2236,7 +2246,10 @@ pub fn parse_dispatch(
                         follow,
                     });
                 }
-                let workspace = parse_workspace_arg(workspace_arg, snapshot)?;
+                let workspace = match relative_workspace(workspace_arg, snapshot) {
+                    Some((_, target)) => target,
+                    None => parse_workspace_arg(workspace_arg, snapshot)?,
+                };
                 Ok(DispatchAction::MoveWindow {
                     window,
                     workspace,
@@ -2911,7 +2924,7 @@ mod tests {
     fn formats_status_monitors_workspaces_and_clients_json() {
         // Lock phase truthfulness (`lost` carries LOCK, unlock clears it) is
         // exercised below across parsed live snapshots.
-        assert_eq!(status_json(), "{\"configProvider\":\"lua\"}");
+        assert_eq!(STATUS_JSON, "{\"configProvider\":\"lua\"}");
         let mut snapshot = snap(
             "s1",
             1,
@@ -3019,7 +3032,10 @@ mod tests {
         snapshot.pointer_x = -12;
         snapshot.pointer_y = 84;
         assert_eq!(cursorpos_json(&snapshot), "{\"x\":-12,\"y\":84}");
-        assert_eq!(cursorpos_plain(&snapshot), "-12, 84");
+        assert_eq!(
+            format!("{}, {}", snapshot.pointer_x, snapshot.pointer_y),
+            "-12, 84"
+        );
     }
 
     #[test]
@@ -3706,6 +3722,14 @@ mod tests {
                 Some("omarchy-workspace-relative -1"),
             ),
             (
+                "hl.dsp.focus({ workspace = \"r+1\" })",
+                Some("omarchy-workspace-relative +1"),
+            ),
+            (
+                "hl.dsp.focus({ workspace = \"r-1\" })",
+                Some("omarchy-workspace-relative -1"),
+            ),
+            (
                 "hl.dsp.focus({ workspace = \"previous_per_monitor\" })",
                 Some("omarchy-workspace-previous"),
             ),
@@ -3773,7 +3797,6 @@ mod tests {
             "hl.dsp.focus({ workspace = \"m+2\" })",
             "hl.dsp.focus({ workspace = \"m-2\" })",
             "hl.dsp.focus({ workspace = \"e+1\" })",
-            "hl.dsp.focus({ workspace = \"r-1\" })",
             "hl.dsp.focus({ workspace = \"m+0\" })",
             "hl.dsp.focus({ workspace = \"m\" })",
             "hl.dsp.focus({ workspace = \"previous\" })",
@@ -3790,6 +3813,115 @@ mod tests {
                 parse_dispatch(expression, &snapshot).is_err(),
                 "expression must be rejected: {expression:?}"
             );
+        }
+    }
+
+    #[test]
+    fn dispatch_relative_workspace_selectors_focus_and_move() {
+        let mut alpha = win(0x1a, "1:10", 1, "pikes.alpha", "alpha", false, false);
+        alpha.focused = true;
+        let beta = win(0x1b, "1:11", 1, "pikes.beta", "beta", false, false);
+        let snapshot = snap("s1", 1, Some("1:10"), vec![alpha.clone(), beta.clone()]);
+        for (selector, delta) in [("r+1", 1), ("r-1", -1), ("m+1", 1), ("m-1", -1)] {
+            let expression = format!("hl.dsp.focus({{ workspace = \"{selector}\" }})");
+            let action = parse_dispatch(&expression, &snapshot)
+                .unwrap_or_else(|err| panic!("{expression:?} rejected: {err}"));
+            assert_eq!(
+                action,
+                DispatchAction::WorkspaceRelative(delta),
+                "{selector}"
+            );
+            let line = action.authority_line();
+            assert_eq!(
+                line.as_deref(),
+                Some(if delta > 0 {
+                    "omarchy-workspace-relative +1"
+                } else {
+                    "omarchy-workspace-relative -1"
+                }),
+                "{selector}"
+            );
+        }
+        for (selector, expected) in [("r+1", 2u32), ("r-1", 10), ("m+1", 2), ("m-1", 10)] {
+            let expression = format!(
+                "hl.dsp.window.move({{ workspace = \"{selector}\", window = \"address:0x1a\" }})"
+            );
+            assert_eq!(
+                parse_dispatch(&expression, &snapshot).unwrap(),
+                DispatchAction::MoveWindow {
+                    window: 0x1a,
+                    workspace: expected,
+                    follow: true,
+                },
+                "{selector}"
+            );
+        }
+        let on_ten = snap("s1", 10, Some("1:10"), vec![alpha, beta]);
+        for (selector, expected) in [("r+1", 1u32), ("r-1", 9), ("m+1", 1), ("m-1", 9)] {
+            let expression = format!("hl.dsp.window.move({{ workspace = \"{selector}\" }})");
+            assert_eq!(
+                parse_dispatch(&expression, &on_ten).unwrap(),
+                DispatchAction::MoveWindow {
+                    window: 0x1a,
+                    workspace: expected,
+                    follow: true,
+                },
+                "snapshot workspace 10 {selector}"
+            );
+        }
+        assert_eq!(
+            parse_dispatch(
+                "hl.dsp.window.move({ workspace = \"r+1\", follow = false, window = \"address:0x1b\" })",
+                &snapshot
+            ),
+            Ok(DispatchAction::MoveWindow {
+                window: 0x1b,
+                workspace: 2,
+                follow: false,
+            })
+        );
+        for (expression, expected) in [
+            ("workspace r+1", DispatchAction::WorkspaceRelative(1)),
+            ("workspace m-1", DispatchAction::WorkspaceRelative(-1)),
+        ] {
+            assert_eq!(
+                parse_dispatch(expression, &snapshot),
+                Ok(expected),
+                "{expression}"
+            );
+        }
+        for selector in [
+            "r+0", "r+01", "r+11", "r+99", "r+2", "r*x", "e+1", "name:x", "r+", "r++1", "R+1",
+            "m+10", "r-10",
+        ] {
+            for template in [
+                "hl.dsp.focus({ workspace = \"{}\" })",
+                "hl.dsp.window.move({ workspace = \"{}\" })",
+                "workspace {}",
+            ] {
+                let expression = template.replace("{}", selector);
+                assert!(
+                    parse_dispatch(&expression, &snapshot).is_err(),
+                    "accepted relative selector {selector:?}: {expression:?}"
+                );
+            }
+        }
+        for selector in [" m+1", "m+1 ", "r+1 "] {
+            for template in [
+                "hl.dsp.focus({ workspace = \"{}\" })",
+                "hl.dsp.window.move({ workspace = \"{}\" })",
+            ] {
+                let expression = template.replace("{}", selector);
+                assert!(
+                    parse_dispatch(&expression, &snapshot).is_err(),
+                    "accepted whitespace selector {selector:?}: {expression:?}"
+                );
+            }
+        }
+        for selector in ["r+1", "r-1", "m+1", "m-1"] {
+            let expression =
+                format!("hl.dsp.focus({{ workspace = \"{selector}\", monitor = \"HEADLESS-1\" }})");
+            assert!(parse_dispatch(&expression, &snapshot).is_err());
         }
     }
 
@@ -4134,7 +4266,6 @@ mod tests {
             "",
             "hyprctl dispatch workspace 2",
             "hl.dsp.focus({ workspace = \"m+2\" })",
-            "hl.dsp.focus({ workspace = \"r-1\" })",
             "hl.dsp.focus({ workspace = \"special:scratchpad\" })",
             "hl.dsp.workspace.toggle_special(\"\")",
             "hl.dsp.workspace.toggle_special(\"special:scratchpad\")",

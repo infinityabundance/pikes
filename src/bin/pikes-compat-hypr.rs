@@ -548,7 +548,7 @@ fn handle_request(
 ) -> Option<String> {
     Some(match request {
         Request::Reload => return None,
-        Request::Status => hypr::status_json(),
+        Request::Status => hypr::STATUS_JSON.to_string(),
         Request::Monitors => monitor_response(&opts.runtime_dir, logger, None),
         Request::MonitorsPlain { all } => monitor_response(&opts.runtime_dir, logger, Some(all)),
         Request::Workspaces => hypr::workspaces_json(snapshot),
@@ -559,7 +559,7 @@ fn handle_request(
         Request::Layers => hypr::layers_json(snapshot),
         Request::Instances => hypr::instances_json(snapshot, &opts.signature),
         Request::CursorPosJson => hypr::cursorpos_json(snapshot),
-        Request::CursorPosPlain => hypr::cursorpos_plain(snapshot),
+        Request::CursorPosPlain => format!("{}, {}", snapshot.pointer_x, snapshot.pointer_y),
         Request::GetOption(name) => match fetch_snapshot(&opts.runtime_dir) {
             Ok(live) => hypr::getoption_json(&live, &name).unwrap_or_else(|code| code.to_string()),
             Err(code) => {

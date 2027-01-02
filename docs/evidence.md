@@ -21687,3 +21687,34 @@ no host devices, no Python). Artifacts are fresh under `lab/artifacts/`.
 - **Non-claims.** No physical DPMS hardware, multi-output/output-manager,
   hypridle/sleep integration or differential oracle claim;
   `requirements-v3.tsv`, `lab/budgets.env` and ceilings untouched.
+
+## D304 — Relative workspace selectors (`r±1`/`m±1`) and verified live exit (`Q46`/`Q49`/`Q107`)
+
+- **Commands run (orchestrator, bounded lab).** `./lab/run fmt`
+  (`fmt-1798873176`, exit 0); focused (`shell-1798873182`, exit 0): `--bin
+  pikes-compat-hypr` 50/0, `--test hypr_ipc_adapter` 56/0, `--test
+  compat_lua_adapter` 100/0; full `./lab/run test` (`test-1798873204`, exit
+  0, 1,265 passed / 0 failed / 61 ignored); budget (`budget-1798873279`,
+  `budget_verdict=PASS`); consumer audit (`shell-1798873289`, `verdict=PASS`,
+  `rows=107 citations=188 content_matches=107 citation_matches=188
+  evidence_symbols=50 uncovered_dynamic=0 uncovered_companion=0`). No live
+  desktop/oracle/comparison run in this increment.
+- **Budget evidence (`budget-1798873279`).** Authority SLOC 52,379/52,400;
+  renderer 2,399/2,400; adapter Rust 13,448/13,450; Lua shim 2,244/2,250;
+  deployment 72,739/72,800; authority stripped 4,217,280/4,700,000 B;
+  deployment stripped 5,946,336/6,650,000 B; ready RSS 5,352/6,656 KiB; idle
+  CPU 0 ns / 0 context switches.
+- **Behaviour-preservation evidence.** Removed adapter wrappers expand to the
+  exact prior expressions (`STATUS_JSON`, `bounded_clean_text(...,
+  MAX_LABEL_BYTES, ...)`, rounded 96-DPI formula, `format!("{}, {}")`); all
+  existing adapter tests pass unchanged. `relative_workspace` delegates focus
+  to the existing authority relative command and move to the existing
+  absolute `MoveWindow` command; no authority/renderer change.
+- **Semantics evidence.** `hypr_ipc_relative_workspace_selectors_focus_and_move`
+  proves real focus wrapping and window moves with/without follow;
+  `hypr_ipc_dispatch_exit_quits_real_authority` proves adapter `ok`, clean
+  real-authority success exit, socket removal, refused follow-up and locked
+  refusal with authority alive. Manifest 84/13/10/0.
+- **Non-claims.** No named/empty workspaces, >10 workspace creation,
+  multi-output monitor selectors, live greeter exit run or differential oracle
+  claim; `requirements-v3.tsv`, `lab/budgets.env` and ceilings untouched.

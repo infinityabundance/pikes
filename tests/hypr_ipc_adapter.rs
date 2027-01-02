@@ -6259,6 +6259,199 @@ fn hypr_ipc_workspace_move_relative_and_single_output_replay() {
 }
 
 #[test]
+fn hypr_ipc_relative_workspace_selectors_focus_and_move() {
+    let mut sess = SessionProc::launch_wm(1000, 3000, None);
+    sess.wait_epoch_running(1, T);
+    let xdg = create_private_xdg(&sess);
+    let signature = format!("hypr-relative-{}", std::process::id());
+    let adapter = AdapterProc::spawn(&sess, &xdg, &signature);
+
+    let mut alpha = WmFixtureClient::connect(&sess.socket_path, true).expect("connect alpha");
+    alpha.set_title("alpha-title");
+    alpha.set_app_id("pikes.alpha");
+    alpha
+        .commit_solid(COL_A, 320, 240, T)
+        .expect("commit alpha");
+    let (_, wins) = wait_authority(
+        &sess,
+        |_, windows| windows.len() == 1 && windows[0].visible && windows[0].workspace == 1,
+        "one mapped window on workspace 1",
+    );
+    let id_a = wins[0].id;
+    let addr = format!("0x{id_a:x}");
+
+    assert_eq!(
+        adapter.dispatch("hl.dsp.focus({ workspace = \"r-1\" })"),
+        "ok"
+    );
+    wait_workspace(&sess, "10", "r-1 wraps focus from workspace 1 to 10");
+    assert_eq!(
+        adapter.dispatch("hl.dsp.focus({ workspace = \"r+1\" })"),
+        "ok"
+    );
+    wait_workspace(&sess, "1", "r+1 wraps focus from workspace 10 to 1");
+    assert_eq!(
+        adapter.dispatch("hl.dsp.focus({ workspace = \"m+1\" })"),
+        "ok"
+    );
+    wait_workspace(&sess, "2", "m+1 switches focus to workspace 2");
+    assert_eq!(
+        adapter.dispatch("hl.dsp.focus({ workspace = \"m-1\" })"),
+        "ok"
+    );
+    wait_workspace(&sess, "1", "m-1 switches focus back to workspace 1");
+
+    assert_eq!(
+        adapter.dispatch(&format!(
+            "hl.dsp.window.move({{ workspace = \"r-1\", follow = false, window = \"address:{addr}\" }})"
+        )),
+        "ok"
+    );
+    wait_authority(
+        &sess,
+        |map, windows| {
+            map.get("workspace").is_some_and(|value| value == "1")
+                && windows
+                    .iter()
+                    .any(|window| window.id == id_a && window.workspace == 10 && !window.visible)
+        },
+        "window moved r-1 to wrapped workspace 10 without following",
+    );
+
+    assert_eq!(
+        adapter.dispatch("hl.dsp.focus({ workspace = \"10\" })"),
+        "ok"
+    );
+    wait_authority(
+        &sess,
+        |map, windows| {
+            map.get("workspace").is_some_and(|value| value == "10")
+                && windows
+                    .iter()
+                    .any(|window| window.id == id_a && window.workspace == 10 && window.visible)
+        },
+        "focus workspace 10 with alpha visible",
+    );
+    assert_eq!(
+        adapter.dispatch(&format!(
+            "hl.dsp.window.move({{ workspace = \"r+1\", follow = false, window = \"address:{addr}\" }})"
+        )),
+        "ok"
+    );
+    wait_authority(
+        &sess,
+        |map, windows| {
+            map.get("workspace").is_some_and(|value| value == "10")
+                && windows
+                    .iter()
+                    .any(|window| window.id == id_a && window.workspace == 1 && !window.visible)
+        },
+        "window moved r+1 to wrapped workspace 1 without following",
+    );
+
+    assert_eq!(
+        adapter.dispatch(&format!(
+            "hl.dsp.window.move({{ workspace = \"r-1\", window = \"address:{addr}\" }})"
+        )),
+        "ok"
+    );
+    wait_authority(
+        &sess,
+        |map, windows| {
+            map.get("workspace").is_some_and(|value| value == "9")
+                && windows
+                    .iter()
+                    .any(|window| window.id == id_a && window.workspace == 9 && window.visible)
+        },
+        "window moved r-1 following to workspace 9",
+    );
+
+    drop(alpha);
+    sess.quit();
+}
+
+#[test]
+fn hypr_ipc_dispatch_exit_quits_real_authority() {
+    let mut sess = SessionProc::launch_wm(1000, 3000, None);
+    sess.wait_epoch_running(1, T);
+    let xdg = create_private_xdg(&sess);
+    let signature = format!("hypr-exit-{}", std::process::id());
+    let adapter = AdapterProc::spawn(&sess, &xdg, &signature);
+
+    let mut client = WmFixtureClient::connect(&sess.socket_path, true).expect("connect client");
+    client.set_title("exit-title");
+    client.set_app_id("pikes.exit");
+    client
+        .commit_solid(COL_A, 320, 240, T)
+        .expect("commit window");
+    wait_authority(
+        &sess,
+        |_, windows| windows.len() == 1 && windows[0].visible,
+        "one mapped window before exit",
+    );
+
+    let mut lock =
+        LockFixtureClient::connect(&sess.lock_socket_path, true).expect("connect lock fixture");
+    lock.lock_and_commit(LOCK_COL, 320, 240, T)
+        .expect("lock and commit");
+    lock.wait_locked(T).expect("locked event");
+    sess.wait_status(
+        |status| {
+            status
+                .get("lock_phase")
+                .is_some_and(|value| value == "locked")
+                && status.get("locked").is_some_and(|value| value == "1")
+        },
+        T,
+        "session locked",
+    );
+    wait_request_contains(&adapter, "j/locked", "true", "adapter locked state");
+
+    assert_eq!(adapter.dispatch("hl.dsp.exit()"), "err locked");
+    assert!(
+        sess.is_running(),
+        "locked exit dispatch must leave the authority alive"
+    );
+    assert!(sess.ctl("omarchy-state").starts_with("ok\n"));
+
+    lock.unlock_and_destroy().expect("unlock");
+    sess.wait_status(
+        |status| {
+            status
+                .get("lock_phase")
+                .is_some_and(|value| value == "unlocked")
+        },
+        T,
+        "session unlocked",
+    );
+    wait_request_contains(&adapter, "j/locked", "false", "adapter unlocked state");
+
+    assert_eq!(adapter.dispatch("hl.dsp.exit()"), "ok");
+    sess.wait_exit_success(T, "hl.dsp.exit() quits real authority");
+    assert!(
+        !sess.runtime_dir.join("ready").exists(),
+        "ready marker removed"
+    );
+    assert!(
+        !sess.runtime_dir.join("ctl.sock").exists(),
+        "authority ctl socket removed"
+    );
+    assert!(
+        !sess.socket_path.exists(),
+        "authority wayland socket removed"
+    );
+    assert!(
+        try_raw_request(&sess.runtime_dir.join("ctl.sock"), b"omarchy-state", true).is_err(),
+        "exited authority control socket must refuse connections"
+    );
+    assert_eq!(
+        adapter.dispatch("hl.dsp.focus({ workspace = \"1\" })"),
+        "authority unavailable"
+    );
+    drop(client);
+}
+
+#[test]
 fn hypr_ipc_exact_stock_shell_launcher_dispatch_marks_locker_launcher_role() {
     let mut sess = SessionProc::launch_wm(1000, 3000, None);
     sess.wait_epoch_running(1, T);
