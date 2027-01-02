@@ -4435,6 +4435,45 @@ claim without evidence. Keep classifications honest and the authority razor-thin
   a syntax check; eval call is bounded-synchronous on the request path; no
   live desktop rebuild or differential capture; no Verified parity claim;
   `requirements-v3.tsv`, `lab/budgets.env` and ceilings untouched.
+  **D294 Q91/Q92 field-less window drag/resize dispatch and
+  `omarchy-end-interaction`:** pinned `default/hypr/bindings/tiling.lua:85-86`
+  dispatches bare `hl.dsp.window.drag()` / `hl.dsp.window.resize()`. Hyprland
+  0.57.2 (`11cbc6c577b84ffb1edf4df3fc5b6128c3ae6947`) maps them to
+  `CA::mouse("movewindow")` / `CA::mouse("resizewindow 0")`
+  (`LuaBindingsDispatchers.cpp`), and `Actions::mouse` (`ConfigActions.cpp`)
+  only starts a drag when `m_passPressed == 1` (default `-1`,
+  `ConfigActions.hpp`); otherwise it ends any active drag target and returns
+  `ok`. The adapter therefore translates field-less `drag()`/`resize()` to the
+  new general authority primitive `omarchy-end-interaction` (exact args, `err
+  usage: omarchy-end-interaction`; `wm disabled`/`locked` fail closed; reply
+  `ok wm-end-interaction`; idempotent; no geometry, focus, scene or
+  layout-generation change) before any focus lookup; field-bearing
+  `drag({...})`, `resize({})` and `hl.dispatch(...)` wrappers stay rejected.
+  Starting a drag still comes only from a pressed pointer binding. Same-
+  behaviour consolidation for headroom: shared `SessionState::arena_stats()`
+  and `recovery_event_summary()` (three duplicated status/control renders) and
+  a single `retain_compact_impl!` macro in `lib.rs` for `Vec`/`VecDeque`.
+  Tests: hypr-ipc unit `dispatch_fieldless_window_drag_and_resize_end_
+  interaction`, fake-authority `omarchy-end-interaction` paths and locked
+  replay in `tests/hypr_ipc_adapter.rs`, usage/disabled/locked/idempotent and
+  unchanged-generation cases in `tests/omarchy_commands.rs`, and real-authority
+  plus synthetic pointer-cancel tiled/floating drag and resize cases in
+  `tests/compat_lua_adapter.rs`. Manifest: Q91/Q92/Q55 Implemented (inventory
+  now 77 Implemented / 17 Partial / 13 Missing, 0 Verified parity). Fresh
+  verification: fmt PASS (`fmt-1798856650`); focused suites 207 passed
+  (`shell-1798856660`); full `./lab/run test` 1,203/0/61
+  (`test-1798856689`); budget PASS (`budget-1798856767`): authority
+  52,374/52,400 (26 headroom), adapter Rust 13,442/13,450 (8 headroom), Lua
+  shim 2,236/2,250 (14 headroom), deployment 72,696/72,800, authority stripped
+  4,677,976/4,700,000 B, hypr adapter stripped 689,048/695,800 B, deployment
+  stripped 6,516,240/6,650,000 B, readiness RSS 5,724/6,656 KiB, idle CPU 0 ns
+  / 0 context switches; consumer audit PASS (`shell-1798856778`, `rows=107
+  citations=188 content_matches=107 citation_matches=188 evidence_symbols=48
+  uncovered_dynamic=0 uncovered_companion=0`). Non-claims: bare dispatch never
+  starts a drag; `hl.dispatch(...)` and Lua callback dispatch of drag/resize
+  remain unsupported; no shim change; no live desktop rebuild or differential
+  run; no Verified parity claim; `requirements-v3.tsv`, `lab/budgets.env` and
+  ceilings untouched.
 - [ ] **Full-resolution real applications and capture.** Prove at 1440p, 4K and
   5K with real full-screen GTK, Qt, Chromium, wallpaper layer surfaces and
   multiple tiled/overlapping windows, plus capture, resizing, renderer recovery

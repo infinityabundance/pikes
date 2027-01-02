@@ -626,16 +626,7 @@ impl SessionState {
     }
 
     fn control_render_inspect_resources(&self) -> Result<String, String> {
-        let (arena_bytes, arena_free_bytes, arena_allocations, arena_reuses) =
-            match self.arena.as_ref() {
-                Some(arena) => (
-                    arena.len(),
-                    arena.free_bytes(),
-                    arena.allocations(),
-                    arena.reuses(),
-                ),
-                None => (0, 0, 0, 0),
-            };
+        let (arena_bytes, arena_free_bytes, arena_allocations, arena_reuses) = self.arena_stats();
         let reader_epoch_entries = self.reader_epoch_entries();
         let mut b = self.control_inspect_builder(&INSPECT_RESOURCES_SCHEMA, "resources");
         b.u64("snapshots", self.snapshots.len() as u64);
@@ -725,18 +716,7 @@ impl SessionState {
     }
 
     fn control_render_inspect_recovery(&self) -> Result<String, String> {
-        let recovery_event = self
-            .journal
-            .last_matching(super::status::is_recovery_journal_kind);
-        let (event_label, event_seq, event_gen, event_epoch) = match recovery_event {
-            Some(record) => (
-                record.kind.label(),
-                record.seq,
-                record.state_generation,
-                record.epoch,
-            ),
-            None => ("none", 0, 0, 0),
-        };
+        let (event_label, event_seq, event_gen, event_epoch) = self.recovery_event_summary();
         let mut b = self.control_inspect_builder(&INSPECT_RECOVERY_SCHEMA, "recovery");
         b.u64("worker_epoch", self.core.epoch.0);
         b.u64("output_epoch", self.output_epoch);

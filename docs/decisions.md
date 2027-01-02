@@ -22784,3 +22784,85 @@ Omarchy edit, no diagnose schema change (`field_count=76`), no minification.
   `EVAL_SHIM_TIMEOUT`/`INVOKE_TIMEOUT` precedent; no live desktop rebuild,
   Quickshell differential capture or Verified parity claim;
   `requirements-v3.tsv`, `budgets.env` and ceilings untouched.
+
+## D294 — Field-less `hl.dsp.window.drag()`/`resize()` dispatch and `omarchy-end-interaction` (`Q91`, `Q92`, `Q55`)
+
+- **Decision.** Implement the pinned field-less drag/resize dispatch forms with
+  the exact pinned 0.57.2 `CA::mouse` no-press semantics, and add the missing
+  general authority primitive to end an in-progress interactive move/resize.
+  Upstream source (compat commit 11cbc6c577b84ffb1edf4df3fc5b6128c3ae6947):
+  `LuaBindingsDispatchers.cpp` `hlWindowDrag` → `CA::mouse("movewindow")` and
+  no-arg `hlWindowResize` → `CA::mouse("resizewindow 0")`; `ConfigActions.cpp`
+  `Actions::mouse`: `PRESSED = state()->m_passPressed == 1`; `if (!PRESSED) {
+  if (dragController()->target()) endDragTarget(); return {}; }` and only a
+  pressed invocation calls `beginDragTarget`. `ConfigActions.hpp`:
+  `m_passPressed = -1` default. Therefore a bare IPC dispatch is accepted
+  (`ok`) and ends any active drag target; it never starts a drag. Starting an
+  interactive move/resize happens only from a pressed mouse binding, which
+  Pikes already implements natively (shim `translate_dispatcher` →
+  `window_drag`/`window_resize`, authority `pointer_wm_button_press` →
+  `start_pointer_interaction`, floating and tiled, D227/D245).
+- **Semantics.** `parse_dispatch` (field-less `hl.dsp.*()` branch) maps
+  `["window","drag"]` and `["window","resize"]` to new
+  `DispatchAction::EndPointerInteraction`, resolved before any focused-window
+  lookup (matching pinned: no focus needed on the `!PRESSED` path). Field-bearing
+  `hl.dsp.window.drag({...})` remains rejected; field-bearing `resize({...})`
+  forms are unchanged; `hl.dispatch(...)` wrapper forms remain rejected by the
+  direct IPC parser as before. `authority_line()` emits
+  `omarchy-end-interaction`. Authority `control.rs` adds
+  `omarchy-end-interaction`: exact args (`err usage: omarchy-end-interaction\n`
+  on extras), `wm_control_ready()` guard (`err wm disabled\n` / `err locked\n`),
+  `self.input.end_pointer_interaction()` only, reply
+  `ok wm-end-interaction\n`; idempotent when idle; no geometry/focus/drop or
+  generation change (matching `clear_binding_input_state`). After the command
+  further pointer motion does not move/resize and the button release does not
+  trigger a tiled drop because the interaction is already ended.
+- **Alternatives.** Starting a drag from IPC (rejected: diverges from pinned
+  `CA::mouse` `!PRESSED` branch); adding a Hyprland-specific phrase path
+  (rejected: the authority command is a general interaction-cancel primitive);
+  putting the cancel in the adapter as a no-op (rejected: pinned ends an active
+  drag target, which is observable); raising ceilings (rejected: same-behaviour
+  consolidation kept every gate under budget).
+- **Consolidation required for headroom.** Authority (`status.rs`): added
+  `SessionState::arena_stats()` and `recovery_event_summary()` and reused them
+  in `diagnose_text`, `status_text`, `control_render_inspect_resources` and
+  `control_render_inspect_recovery` (the arena tuple was duplicated three
+  times; the status `None` path writes the identical four `arena_*=0` lines);
+  `lib.rs`: the two identical `RetainCompact` impls (`Vec`, `VecDeque`) share
+  one macro expansion with identical iteration/removal order. Net authority
+  SLOC 52,392 → 52,374 including the new command (27 freed, 18 net
+  reduction → 26 headroom). Adapter: +5 SLOC within existing headroom, no
+  adapter consolidation needed.
+- **Acceptance.** Unit test
+  `dispatch_fieldless_window_drag_and_resize_end_interaction` (both forms,
+  `authority_line`, no-focus acceptance, rejects `drag({})`, field-bearing
+  drag, `resize({})` and wrapper forms); `tests/hypr_ipc_adapter.rs` recording
+  fake-authority daemon tests proving both dispatches send
+  `omarchy-end-interaction` and reply `ok`, locked rejects with `err locked`
+  and no control call, and extension of the real-authority locked replay loop;
+  `tests/omarchy_commands.rs` usage error, wm-disabled/locked guards and
+  idempotent idle `ok` with unchanged authority/layout/scene generations;
+  `tests/compat_lua_adapter.rs` real authority + synthetic pointer cancel test
+  covering tiled drag (including release over a target tile with no reorder or
+  geometry change), tiled resize, floating drag and floating resize: command
+  `ok`, post-cancel motion leaves geometry unchanged, release leaves geometry
+  unchanged. Fresh orchestrator gates: fmt PASS (`fmt-1798856650`); focused
+  suites 207 passed / 0 failed (`shell-1798856660`: architecture_budget 6,
+  compat_lua_adapter 97, hypr_ipc_adapter 46, input 12, omarchy_commands 15,
+  wm 31); full `./lab/run test` 1,203 passed / 0 failed / 61 ignored
+  (`test-1798856689`); budget PASS (`budget-1798856767`): authority
+  52,374/52,400 (26 headroom), adapter Rust 13,442/13,450 (8 headroom), Lua
+  shim 2,236/2,250 (14), deployment 72,696/72,800 (104), authority stripped
+  4,677,976/4,700,000 B, hypr adapter stripped 689,048/695,800 B, deployment
+  stripped 6,516,240/6,650,000 B, ready RSS 5,724/6,656 KiB, idle CPU 0 ns / 0
+  context switches; consumer audit PASS (`shell-1798856778`, `rows=107
+  citations=188 content_matches=107 citation_matches=188 evidence_symbols=48
+  uncovered_dynamic=0 uncovered_companion=0`), Q91/Q92 and Q55 now Implemented
+  (inventory: 77 Implemented / 17 Partial / 13 Missing, 0 Verified parity).
+- **Non-claims.** Bare IPC dispatch deliberately does not start an interactive
+  drag/resize (matches pinned no-press semantics); `hl.dispatch(hl.dsp.window.
+  drag())` wrapper and Lua callback `hl.dispatch` of drag/resize remain
+  unsupported (`lua_semantics=no` on Q91/Q92, consistent with sibling direct
+  dispatch rows; binding registration path already existed); no shim change;
+  no live desktop rebuild or differential Hyprland run; no Verified parity
+  claim; `requirements-v3.tsv`, `lab/budgets.env` and ceilings untouched.

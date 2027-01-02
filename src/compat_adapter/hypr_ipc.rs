@@ -60,6 +60,11 @@
 //!   (bounded valid tag <=32 bytes, window optional focused snapshot window;
 //!   maps to `omarchy-tag-window <id> +|-name`)
 //! * `hl.dsp.window.close({ window = <window ref> })`
+//! * `hl.dsp.window.drag()` and field-less `hl.dsp.window.resize()` (`ok`,
+//!   pinned `CA::mouse` no-press semantics: ends any active pointer
+//!   interaction via `omarchy-end-interaction` and never starts one; the
+//!   interactive drag/resize starts only from a pressed mouse binding and
+//!   field-bearing `hl.dsp.window.drag({...})` is rejected)
 //! * `hl.dsp.window.float({ action = "toggle"|"on"|"off",
 //!   window = <window ref> })` (`window` optional: focused snapshot window)
 //! * `hl.dsp.window.fullscreen({ mode = "fullscreen",
@@ -311,6 +316,7 @@ pub enum DispatchAction {
         x: i32,
         y: i32,
     },
+    EndPointerInteraction,
     SendKeyState {
         mods: u32,
         keycode: u32,
@@ -420,6 +426,7 @@ impl DispatchAction {
                 if *top { "top" } else { "bottom" }
             )),
             DispatchAction::PointerWarp { x, y } => Some(format!("omarchy-pointer-warp {x} {y}")),
+            DispatchAction::EndPointerInteraction => Some("omarchy-end-interaction".to_string()),
             DispatchAction::SendKeyState {
                 mods,
                 keycode,
@@ -1996,6 +2003,9 @@ pub fn parse_dispatch(
     if parser.peek() == Some(b')') {
         parser.pos += 1;
         parser.finish()?;
+        if matches!(path.as_slice(), ["window", "drag"] | ["window", "resize"]) {
+            return Ok(DispatchAction::EndPointerInteraction);
+        }
         let window = focus_window_id(snapshot).ok_or(ERR_UNSUPPORTED)?;
         return match path.as_slice() {
             ["window", "close"] => Ok(DispatchAction::CloseWindow(window)),
@@ -3497,6 +3507,43 @@ mod tests {
             .unwrap(),
             DispatchAction::ToggleFloat(0x1a)
         );
+    }
+
+    #[test]
+    fn dispatch_fieldless_window_drag_and_resize_end_interaction() {
+        let mut alpha = win(0x1a, "1:10", 1, "pikes.alpha", "alpha", false, false);
+        alpha.focused = true;
+        let snapshot = snap("s1", 1, Some("1:10"), vec![alpha]);
+        for expression in ["hl.dsp.window.drag()", "hl.dsp.window.resize()"] {
+            let action = parse_dispatch(expression, &snapshot)
+                .unwrap_or_else(|err| panic!("{expression:?} rejected: {err}"));
+            assert_eq!(action, DispatchAction::EndPointerInteraction);
+            assert_eq!(
+                action.authority_line().as_deref(),
+                Some("omarchy-end-interaction")
+            );
+        }
+        // Pinned CA::mouse no-press semantics need no focused window.
+        let empty = snap("s1", 1, None, vec![]);
+        for expression in ["hl.dsp.window.drag()", "hl.dsp.window.resize()"] {
+            assert_eq!(
+                parse_dispatch(expression, &empty).unwrap(),
+                DispatchAction::EndPointerInteraction,
+                "{expression:?}"
+            );
+        }
+        for expression in [
+            "hl.dsp.window.drag({})",
+            "hl.dsp.window.drag({ window = \"address:0x1a\" })",
+            "hl.dsp.window.resize({})",
+            "hl.dispatch(hl.dsp.window.drag())",
+            "hl.dispatch(hl.dsp.window.resize())",
+        ] {
+            assert!(
+                parse_dispatch(expression, &snapshot).is_err(),
+                "accepted {expression:?}"
+            );
+        }
     }
 
     #[test]

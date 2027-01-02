@@ -3186,6 +3186,269 @@ fn authority_pointer_drag_threshold_border_resize_and_consumed_buttons() {
 
 #[cfg(feature = "lab-hooks")]
 #[test]
+fn authority_pointer_interaction_cancel_ends_drag_and_resize() {
+    const COL_A: [u8; 4] = [0x10, 0x20, 0x30, 0xFF];
+    const COL_B: [u8; 4] = [0x40, 0x50, 0x60, 0xFF];
+    let mut sess = SessionProc::launch_wm(1000, 3000, None);
+    sess.wait_epoch_running(1, T);
+    let mut adapter = AdapterClient::connect(&sess);
+    adapter.send(HELLO_LINE);
+    assert_eq!(adapter.recv(), "ok hello\n");
+    let ok = install_records(
+        &mut adapter,
+        1,
+        &[
+            "cfg general.gaps_in 0",
+            "cfg general.gaps_out 0",
+            "cfg general.border_size 0",
+            "cfg binds.drag_threshold 8",
+            "rec 64 1019 native window_drag mouse",
+            "rec 64 1020 native window_resize mouse",
+        ],
+    );
+    assert!(ok.starts_with("ok install token=1"), "install: {ok}");
+    let mut a = WmFixtureClient::connect(&sess.socket_path, false).expect("connect a");
+    let mut b = WmFixtureClient::connect(&sess.socket_path, false).expect("connect b");
+    a.commit_solid(COL_A, 320, 240, T).expect("a frame");
+    b.commit_solid(COL_B, 320, 240, T).expect("b frame");
+    let status = sess.wait_status(
+        |s| {
+            parse_wm_layout(s).is_ok_and(|l| {
+                l.len() == 2 && l.iter().all(|e| e.visible && e.tile_w > 0 && e.tile_h > 0)
+            })
+        },
+        T,
+        "two tiled clients",
+    );
+    let mut sorted = parse_wm_layout(&status).expect("initial layout");
+    sorted.sort_by_key(|e| (e.x, e.y));
+    let left_key = sorted[0].key();
+    let (lx, ly) = (
+        sorted[0].x + sorted[0].tile_w as i32 / 2,
+        sorted[0].y + sorted[0].tile_h as i32 / 2,
+    );
+    let (rx, ry) = (
+        sorted[1].x + sorted[1].tile_w as i32 / 2,
+        sorted[1].y + sorted[1].tile_h as i32 / 2,
+    );
+    let geom = |sess: &SessionProc| -> BTreeMap<String, (i32, i32, u32, u32)> {
+        parse_wm_layout(&sess.status())
+            .expect("parse layout")
+            .into_iter()
+            .filter(|e| e.visible)
+            .map(|e| (e.key(), (e.x, e.y, e.tile_w, e.tile_h)))
+            .collect()
+    };
+    let focus = |sess: &SessionProc| -> (String, String, String) {
+        let s = sess.status();
+        (
+            s["pointer_focus"].clone(),
+            s["keyboard_focus"].clone(),
+            s["wm_focus"].clone(),
+        )
+    };
+    let pointer = |sess: &SessionProc, line: &str| {
+        let out = sess.ctl(line);
+        assert!(out.starts_with("ok"), "{line}: {out}");
+    };
+    let cancel = |sess: &SessionProc| {
+        assert_eq!(
+            sess.ctl("omarchy-end-interaction").trim_end(),
+            "ok wm-end-interaction"
+        );
+    };
+    let initial = geom(&sess);
+    synth_modifiers(&sess, MOD_SUPER);
+
+    // Tiled drag: threshold reached while crossing to the other tile; the
+    // cancel ends the interaction so motion and release cannot drop/reorder.
+    pointer(&sess, &format!("synthetic-pointer-move {lx} {ly}"));
+    pointer(&sess, "synthetic-pointer-button 272 pressed");
+    pointer(
+        &sess,
+        &format!("synthetic-pointer-move {} {}", lx + 10, ly + 10),
+    );
+    pointer(&sess, &format!("synthetic-pointer-move {rx} {ry}"));
+    let tiled_drag_focus = focus(&sess);
+    cancel(&sess);
+    assert_eq!(geom(&sess), initial, "tiled drag cancel geometry");
+    assert_eq!(focus(&sess), tiled_drag_focus, "tiled drag cancel focus");
+    pointer(
+        &sess,
+        &format!("synthetic-pointer-move {} {}", rx + 5, ry + 5),
+    );
+    assert_eq!(geom(&sess), initial, "tiled drag post-cancel motion");
+    assert_eq!(focus(&sess), tiled_drag_focus, "tiled drag motion focus");
+    pointer(&sess, &format!("synthetic-pointer-move {lx} {ly}"));
+    pointer(&sess, "synthetic-pointer-button 272 released");
+    assert_eq!(sess.status()["pointer_buttons"], "0");
+    assert_eq!(
+        geom(&sess),
+        initial,
+        "cancelled tiled drag release must not drop or reorder"
+    );
+    assert_eq!(focus(&sess), tiled_drag_focus, "tiled drag release focus");
+
+    // Cancel while resting over the other tile and release there: a completed
+    // interaction must not drop/reorder (the uncancelled target drop is
+    // established by the existing tiled reorder test).
+    pointer(&sess, &format!("synthetic-pointer-move {lx} {ly}"));
+    pointer(&sess, "synthetic-pointer-button 272 pressed");
+    pointer(
+        &sess,
+        &format!("synthetic-pointer-move {} {}", lx + 10, ly + 10),
+    );
+    pointer(&sess, &format!("synthetic-pointer-move {rx} {ry}"));
+    cancel(&sess);
+    pointer(
+        &sess,
+        &format!("synthetic-pointer-move {} {}", rx + 5, ry + 5),
+    );
+    assert_eq!(
+        geom(&sess),
+        initial,
+        "tiled drag cancel over target post-cancel motion"
+    );
+    pointer(&sess, "synthetic-pointer-button 272 released");
+    assert_eq!(sess.status()["pointer_buttons"], "0");
+    assert_eq!(
+        geom(&sess),
+        initial,
+        "cancelled tiled drag release over target must not drop or reorder"
+    );
+
+    // Tiled resize: threshold crossing then growth; cancel freezes geometry and
+    // the following motion/release cannot resize further.
+    pointer(&sess, &format!("synthetic-pointer-move {lx} {ly}"));
+    pointer(&sess, "synthetic-pointer-button 273 pressed");
+    pointer(
+        &sess,
+        &format!("synthetic-pointer-move {} {}", lx + 10, ly + 10),
+    );
+    assert_eq!(geom(&sess), initial, "tiled resize below/at threshold");
+    pointer(
+        &sess,
+        &format!("synthetic-pointer-move {} {}", lx + 30, ly + 10),
+    );
+    let resized = geom(&sess);
+    assert_ne!(resized, initial, "tiled resize changed split geometry");
+    let tiled_resize_focus = focus(&sess);
+    cancel(&sess);
+    assert_eq!(geom(&sess), resized, "tiled resize cancel geometry");
+    assert_eq!(
+        focus(&sess),
+        tiled_resize_focus,
+        "tiled resize cancel focus"
+    );
+    pointer(
+        &sess,
+        &format!("synthetic-pointer-move {} {}", lx + 50, ly + 10),
+    );
+    assert_eq!(geom(&sess), resized, "tiled resize post-cancel motion");
+    pointer(&sess, "synthetic-pointer-button 273 released");
+    assert_eq!(sess.status()["pointer_buttons"], "0");
+    assert_eq!(geom(&sess), resized, "cancelled tiled resize release");
+    assert_eq!(
+        focus(&sess),
+        tiled_resize_focus,
+        "tiled resize release focus"
+    );
+    synth_modifiers(&sess, 0);
+
+    // Floating drag resize: geometry changes during motion; cancel freezes it.
+    let id = state_window_id(&sess.ctl("omarchy-state"), &left_key);
+    assert!(sess
+        .ctl(&format!("omarchy-toggle-float {id}"))
+        .starts_with("ok"));
+    assert!(sess
+        .ctl(&format!("omarchy-float-resize {id} 200 120"))
+        .starts_with("ok"));
+    assert!(sess
+        .ctl(&format!("omarchy-float-center {id}"))
+        .starts_with("ok"));
+    let floating = geom(&sess);
+    let (fx, fy, fw, fh) = floating[&left_key];
+    let (cx, cy) = (fx + fw as i32 / 2, fy + fh as i32 / 2);
+    synth_modifiers(&sess, MOD_SUPER);
+    pointer(&sess, &format!("synthetic-pointer-move {cx} {cy}"));
+    pointer(&sess, "synthetic-pointer-button 272 pressed");
+    pointer(
+        &sess,
+        &format!("synthetic-pointer-move {} {}", cx + 10, cy + 10),
+    );
+    assert_eq!(geom(&sess), floating, "floating drag threshold crossing");
+    pointer(
+        &sess,
+        &format!("synthetic-pointer-move {} {}", cx + 25, cy + 25),
+    );
+    let moved = geom(&sess);
+    assert_ne!(moved, floating, "floating drag moved geometry");
+    let float_drag_focus = focus(&sess);
+    cancel(&sess);
+    assert_eq!(geom(&sess), moved, "floating drag cancel geometry");
+    assert_eq!(focus(&sess), float_drag_focus, "floating drag cancel focus");
+    pointer(
+        &sess,
+        &format!("synthetic-pointer-move {} {}", cx + 45, cy + 45),
+    );
+    assert_eq!(geom(&sess), moved, "floating drag post-cancel motion");
+    pointer(&sess, "synthetic-pointer-button 272 released");
+    assert_eq!(sess.status()["pointer_buttons"], "0");
+    assert_eq!(geom(&sess), moved, "cancelled floating drag release");
+    assert_eq!(
+        focus(&sess),
+        float_drag_focus,
+        "floating drag release focus"
+    );
+
+    // Floating resize: cancel freezes the interactive edge resize.
+    let (mx, my, mw, mh) = moved[&left_key];
+    let (px, py) = (mx + mw as i32 - 20, my + mh as i32 - 20);
+    pointer(&sess, &format!("synthetic-pointer-move {px} {py}"));
+    pointer(&sess, "synthetic-pointer-button 273 pressed");
+    pointer(
+        &sess,
+        &format!("synthetic-pointer-move {} {}", px + 10, py + 10),
+    );
+    assert_eq!(geom(&sess), moved, "floating resize threshold crossing");
+    pointer(
+        &sess,
+        &format!("synthetic-pointer-move {} {}", px + 25, py + 25),
+    );
+    let grown = geom(&sess);
+    assert_ne!(grown, moved, "floating resize grew geometry");
+    let float_resize_focus = focus(&sess);
+    cancel(&sess);
+    assert_eq!(geom(&sess), grown, "floating resize cancel geometry");
+    assert_eq!(
+        focus(&sess),
+        float_resize_focus,
+        "floating resize cancel focus"
+    );
+    let (gx, gy, gw, gh) = grown[&left_key];
+    pointer(
+        &sess,
+        &format!(
+            "synthetic-pointer-move {} {}",
+            gx + gw as i32 / 2,
+            gy + gh as i32 / 2
+        ),
+    );
+    assert_eq!(geom(&sess), grown, "floating resize post-cancel motion");
+    pointer(&sess, "synthetic-pointer-button 273 released");
+    assert_eq!(sess.status()["pointer_buttons"], "0");
+    assert_eq!(geom(&sess), grown, "cancelled floating resize release");
+    assert_eq!(
+        focus(&sess),
+        float_resize_focus,
+        "floating resize release focus"
+    );
+    synth_modifiers(&sess, 0);
+    sess.quit();
+}
+
+#[cfg(feature = "lab-hooks")]
+#[test]
 fn authority_pointer_tiled_reorder_split_resize_border_lock_and_worker_recovery() {
     const COL_A: [u8; 4] = [0x10, 0x20, 0x30, 0xFF];
     const COL_B: [u8; 4] = [0x40, 0x50, 0x60, 0xFF];

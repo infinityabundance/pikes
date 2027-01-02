@@ -125,6 +125,30 @@ fn push_bounded_ids<I: Iterator<Item = u64>>(out: &mut String, name: &str, ids: 
 }
 
 impl SessionState {
+    pub(super) fn arena_stats(&self) -> (usize, usize, u64, u64) {
+        match self.arena.as_ref() {
+            Some(arena) => (
+                arena.len(),
+                arena.free_bytes(),
+                arena.allocations(),
+                arena.reuses(),
+            ),
+            None => (0, 0, 0, 0),
+        }
+    }
+
+    pub(super) fn recovery_event_summary(&self) -> (&'static str, u64, u64, u64) {
+        match self.journal.last_matching(is_recovery_journal_kind) {
+            Some(record) => (
+                record.kind.label(),
+                record.seq,
+                record.state_generation,
+                record.epoch,
+            ),
+            None => ("none", 0, 0, 0),
+        }
+    }
+
     fn layer_geometry(&self, surface: &crate::core::layer::LayerSurface) -> (i32, i32, u32, u32) {
         match compute_geometry(&surface.state, self.output_width(), self.output_height()) {
             Ok(rect) => (rect.x, rect.y, rect.width, rect.height),
@@ -402,31 +426,13 @@ impl SessionState {
     /// Total payload is bounded by `MAX_DIAGNOSE_BYTES`.
     #[inline(never)]
     pub(super) fn diagnose_text(&self) -> String {
-        let recovery_event = self.journal.last_matching(is_recovery_journal_kind);
-        let (event_label, event_seq, event_gen, event_epoch) = match recovery_event {
-            Some(record) => (
-                record.kind.label(),
-                record.seq,
-                record.state_generation,
-                record.epoch,
-            ),
-            None => ("none", 0, 0, 0),
-        };
+        let (event_label, event_seq, event_gen, event_epoch) = self.recovery_event_summary();
         let fallback_reason = self
             .presenter
             .fallback_reason()
             .map(FallbackReason::label)
             .unwrap_or("none");
-        let (arena_bytes, arena_free_bytes, arena_allocations, arena_reuses) =
-            match self.arena.as_ref() {
-                Some(arena) => (
-                    arena.len(),
-                    arena.free_bytes(),
-                    arena.allocations(),
-                    arena.reuses(),
-                ),
-                None => (0, 0, 0, 0),
-            };
+        let (arena_bytes, arena_free_bytes, arena_allocations, arena_reuses) = self.arena_stats();
         use crate::core::diagnose::{DiagnoseBuilder, DIAGNOSE_VERSION};
         let lock_outputs_committed = self.lock_outputs_committed();
         let lock_outputs_secure_verified = self.lock_outputs_secure_verified();
@@ -743,16 +749,11 @@ impl SessionState {
         write_field!(out, "output_live_snapshot_bytes", output_bytes);
         let output_budget = crate::core::MAX_AGGREGATE_OUTPUT_SNAPSHOT_BYTES;
         write_field!(out, "output_snapshot_budget_bytes", output_budget);
-        if let Some(arena) = self.arena.as_ref() {
-            write_field!(out, "arena_bytes", arena.len());
-            write_field!(out, "arena_free_bytes", arena.free_bytes());
-            write_field!(out, "arena_allocations", arena.allocations());
-            write_field!(out, "arena_reuses", arena.reuses());
-        } else {
-            out.push_str(
-                "arena_bytes=0\narena_free_bytes=0\narena_allocations=0\narena_reuses=0\n",
-            );
-        }
+        let (arena_bytes, arena_free_bytes, arena_allocations, arena_reuses) = self.arena_stats();
+        write_field!(out, "arena_bytes", arena_bytes);
+        write_field!(out, "arena_free_bytes", arena_free_bytes);
+        write_field!(out, "arena_allocations", arena_allocations);
+        write_field!(out, "arena_reuses", arena_reuses);
         write_field!(out, "arena_retiring_slots", self.arena_retire.len());
         let v = self.arena_quarantine_reclaims;
         write_field!(out, "arena_quarantine_reclaims", v);

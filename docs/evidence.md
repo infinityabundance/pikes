@@ -21259,3 +21259,47 @@ no host devices, no Python). Artifacts are fresh under `lab/artifacts/`.
   validation is not a syntax check; eval call is bounded-synchronous on the
   request path; no live desktop rebuild or differential capture; no Verified
   parity claim; `requirements-v3.tsv`, `lab/budgets.env` and ceilings untouched.
+
+## D294 — Field-less `hl.dsp.window.drag()`/`resize()` dispatch and `omarchy-end-interaction` (`Q91`, `Q92`, `Q55`)
+
+- **Commands run (orchestrator, bounded lab).** `./lab/run fmt`
+  (`fmt-1798856650`, exit 0); focused suites `cargo test --locked --offline
+  --features lab-hooks -j 2 --test omarchy_commands --test hypr_ipc_adapter
+  --test compat_lua_adapter --test wm --test input --test architecture_budget
+  -- --test-threads=2` (207 passed / 0 failed: architecture_budget 6,
+  compat_lua_adapter 97, hypr_ipc_adapter 46, input 12, omarchy_commands 15,
+  wm 31; `shell-1798856660`); full `./lab/run test` (`test-1798856689`, exit 0,
+  1,203 passed / 0 failed / 61 ignored); budget (`budget-1798856767`,
+  `budget_verdict=PASS`); consumer audit (`shell-1798856778`, `verdict=PASS`,
+  `rows=107 citations=188 content_matches=107 citation_matches=188
+  evidence_symbols=48 uncovered_dynamic=0 uncovered_companion=0`); no live
+  desktop/oracle/comparison run in this increment.
+- **Budget evidence (`budget-1798856767`).** Authority SLOC 52,374/52,400
+  (26 headroom; 18 net reduction after adding the command); adapter Rust
+  13,442/13,450 (8 headroom); Lua shim 2,236/2,250 unchanged; deployment SLOC
+  72,696/72,800; authority stripped 4,677,976/4,700,000 B; hypr adapter
+  stripped 689,048/695,800 B; deployment stripped 6,516,240/6,650,000 B;
+  authority ready RSS 5,724/6,656 KiB; idle CPU 0 ns / 0 context switches.
+- **Behavior-preservation evidence.** Consolidation verified by reading each
+  hunk: `arena_stats()` returns the same
+  `(arena.len(), arena.free_bytes(), arena.allocations(), arena.reuses())` tuple
+  with `(0,0,0,0)` for `None`; `recovery_event_summary()` returns the same
+  `(label, seq, state_generation, epoch)` / `("none",0,0,0)`; `status_text`
+  writes the same four field names in the same order (the former raw string for
+  `None` is the identical `arena_bytes=0\narena_free_bytes=0\n
+  arena_allocations=0\narena_reuses=0\n`); `RetainCompact` macro expands to the
+  previous per-type implementations verbatim. All existing tests pass
+  unchanged. `omarchy-end-interaction` reuses the same
+  `end_pointer_interaction()` call used by `clear_binding_input_state` and
+  window-removal cancel; no other authority state is touched.
+- **Protocol/command semantics.** `hl.dsp.window.drag()` and field-less
+  `hl.dsp.window.resize()` parse in the field-less `hl.dsp.*()` branch before
+  any focus lookup and map to `omarchy-end-interaction`; field-bearing
+  `drag({...})`, `resize({})` and `hl.dispatch(...)` wrappers rejected.
+  Authority command: exact args; `wm_control_ready()` guard; reply
+  `ok wm-end-interaction\n`; idempotent; no generation change. Binding press
+  path (native `window_drag`/`window_resize`, floating + tiled) unchanged.
+- **Non-claims.** Bare dispatch never starts a drag (pinned no-press
+  semantics); no Lua callback dispatch of drag/resize and no wrapper form; no
+  shim change; no live desktop/differential run; no Verified parity claim;
+  `requirements-v3.tsv`, `lab/budgets.env` and ceilings untouched.

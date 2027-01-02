@@ -2946,6 +2946,8 @@ fn hypr_ipc_answers_reads_and_rejects_dispatch_while_locked() {
         "hl.dsp.window.resize({ x = -10, y = 0, relative = true })".to_string(),
         "fullscreenstate 0 2".to_string(),
         "hl.dsp.focus({ monitor = \"HEADLESS-1\" })".to_string(),
+        "hl.dsp.window.drag()".to_string(),
+        "hl.dsp.window.resize()".to_string(),
         "hl.dsp.exec_cmd(\"touch /tmp/pikes-locked-exec-cmd\")".to_string(),
         "exec touch /tmp/pikes-locked-exec-cmd".to_string(),
         "hl.dsp.exit()".to_string(),
@@ -6281,6 +6283,150 @@ fn fake_authority_state(output: &str) -> String {
     format!(
         "ok\nv=1\nsession_id=0123456789abcdef\npid=1000\nwl_socket=wayland-0\nsession_time=1700000000\noutput_name={output}\noutput_width=320\noutput_height=240\noutput_scale=1\nwm=1\nworkspace=1\nworkspace_count=1\nworkspace_entry=1,1,0\nfocus_key=-\nfocus_app_hex=\nfocus_title_hex=\npointer_x=-1\npointer_y=-1\nlocked=0\nlock_phase=unlocked\nwm_layout=dwindle\nwm_gaps_in=0\nwm_gaps_out=0\nwm_border_size=0\ndecoration_rounding=0\nanimations_enabled=0\ndecoration_blur=0\ndecoration_shadow=0\nmisc_disable_autoreload=1\ndebug_suppress_errors=0\nkeymap_layout=us\nkeymap_variant=\nusable_area=0,0,320,240\nwindows_total=0\nwindows_emitted=0\ntruncated=0\nend\n"
     )
+}
+
+fn spawn_recording_authority(
+    runtime_dir: &Path,
+    locked: bool,
+) -> (
+    Arc<AtomicBool>,
+    Arc<Mutex<Vec<String>>>,
+    thread::JoinHandle<()>,
+) {
+    let listener = UnixListener::bind(runtime_dir.join("ctl.sock")).expect("bind fake ctl.sock");
+    listener
+        .set_nonblocking(true)
+        .expect("nonblocking fake ctl listener");
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_thread = stop.clone();
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let requests_thread = requests.clone();
+    let handle = thread::spawn(move || {
+        while !stop_thread.load(Ordering::Relaxed) {
+            let (mut stream, _) = match listener.accept() {
+                Ok(pair) => pair,
+                Err(err) if err.kind() == ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(1));
+                    continue;
+                }
+                Err(_) => break,
+            };
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(1)));
+            let _ = stream.set_write_timeout(Some(Duration::from_secs(1)));
+            let mut request = String::new();
+            let _ = BufReader::new(&stream).read_line(&mut request);
+            let request = request.trim_end().to_string();
+            requests_thread
+                .lock()
+                .expect("record fake request")
+                .push(request.clone());
+            let state = fake_authority_state("HEADLESS-1");
+            let state = if locked {
+                state.replace(
+                    "locked=0\nlock_phase=unlocked",
+                    "locked=1\nlock_phase=locked",
+                )
+            } else {
+                state
+            };
+            let response =
+                if request.starts_with("omarchy-state") || request.starts_with("omarchy-watch") {
+                    state
+                } else if request.starts_with("session-identity") {
+                    "ok identity\n".to_string()
+                } else if request == "omarchy-end-interaction" {
+                    "ok wm-end-interaction\n".to_string()
+                } else {
+                    "err unknown command\n".to_string()
+                };
+            let _ = stream.write_all(response.as_bytes());
+            let _ = stream.shutdown(Shutdown::Both);
+        }
+    });
+    (stop, requests, handle)
+}
+
+#[test]
+fn hypr_ipc_fieldless_window_drag_and_resize_dispatch_end_interaction() {
+    let runtime =
+        std::env::temp_dir().join(format!("pikes-hypr-end-interaction-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&runtime);
+    fs::create_dir_all(&runtime).expect("create fake authority runtime");
+    let (stop, requests, handle) = spawn_recording_authority(&runtime, false);
+    let xdg = runtime.join("xdg");
+    DirBuilder::new()
+        .mode(0o700)
+        .create(&xdg)
+        .expect("create fake xdg dir");
+    let signature = format!("hypr-end-interaction-{}", std::process::id());
+    let mut adapter = AdapterProc::spawn_in(&runtime, &xdg, &signature, Some(20));
+    for (expression, expected) in [
+        ("hl.dsp.window.drag()", "ok"),
+        ("hl.dsp.window.resize()", "ok"),
+    ] {
+        assert_eq!(adapter.dispatch(expression), expected, "{expression}");
+    }
+    for expression in [
+        "hl.dsp.window.drag({})",
+        "hl.dsp.window.drag({ window = \"address:0x1a\" })",
+        "hl.dsp.window.resize({})",
+    ] {
+        let response = adapter.dispatch(expression);
+        assert!(
+            response != "ok" && !response.starts_with("ok"),
+            "{expression:?} must be rejected: {response:?}"
+        );
+    }
+    let end_count = requests
+        .lock()
+        .expect("recorded requests")
+        .iter()
+        .filter(|request| request.as_str() == "omarchy-end-interaction")
+        .count();
+    assert_eq!(end_count, 2, "two fieldless dispatches reach authority");
+    adapter.kill();
+    stop.store(true, Ordering::Relaxed);
+    let _ = handle.join();
+    let _ = fs::remove_dir_all(&runtime);
+}
+
+#[test]
+fn hypr_ipc_locked_fieldless_window_drag_and_resize_reject_without_authority_call() {
+    let runtime = std::env::temp_dir().join(format!(
+        "pikes-hypr-end-interaction-locked-{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&runtime);
+    fs::create_dir_all(&runtime).expect("create fake authority runtime");
+    let (stop, requests, handle) = spawn_recording_authority(&runtime, true);
+    let xdg = runtime.join("xdg");
+    DirBuilder::new()
+        .mode(0o700)
+        .create(&xdg)
+        .expect("create fake xdg dir");
+    let signature = format!("hypr-end-interaction-locked-{}", std::process::id());
+    let mut adapter = AdapterProc::spawn_in(&runtime, &xdg, &signature, Some(20));
+    wait_until(
+        || adapter.request("j/locked", false) == "{\"locked\":true}",
+        T,
+        "locked fake snapshot",
+    )
+    .expect("adapter observed locked fake snapshot");
+    for expression in ["hl.dsp.window.drag()", "hl.dsp.window.resize()"] {
+        assert_eq!(adapter.dispatch(expression), "err locked", "{expression}");
+    }
+    assert!(
+        requests
+            .lock()
+            .expect("recorded requests")
+            .iter()
+            .all(|request| request.as_str() != "omarchy-end-interaction"),
+        "locked dispatch must not call the authority"
+    );
+    adapter.kill();
+    stop.store(true, Ordering::Relaxed);
+    let _ = handle.join();
+    let _ = fs::remove_dir_all(&runtime);
 }
 
 fn spawn_fake_authority(

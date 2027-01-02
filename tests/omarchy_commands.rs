@@ -1110,6 +1110,7 @@ fn omarchy_window_commands_fail_closed_without_wm() {
         "omarchy-adapter-action universal_paste",
         "omarchy-global-shortcut omarchy:menu.root",
         "omarchy-pointer-warp 10 10",
+        "omarchy-end-interaction",
     ] {
         let response = sess.ctl(command);
         assert_eq!(response.trim_end(), "err wm disabled", "ctl {command:?}");
@@ -1170,6 +1171,7 @@ fn omarchy_window_commands_reject_while_locked() {
         "omarchy-adapter-action universal_paste".to_string(),
         "omarchy-global-shortcut omarchy:menu.root".to_string(),
         "omarchy-pointer-warp 10 10".to_string(),
+        "omarchy-end-interaction".to_string(),
     ] {
         let response = sess.ctl(&command);
         assert_eq!(response.trim_end(), "err locked", "ctl {command:?}");
@@ -1177,6 +1179,41 @@ fn omarchy_window_commands_reject_while_locked() {
     assert_eq!(sess.ctl("omarchy-state"), baseline_state);
     assert_eq!(sess.status()["workspace"], baseline_workspace);
     lock.unlock_and_destroy().expect("unlock");
+}
+
+#[test]
+fn omarchy_end_interaction_is_bounded_idle_noop() {
+    let mut sess = SessionProc::launch_wm(1000, 3000, None);
+    sess.wait_epoch_running(1, T);
+    let baseline_state = sess.ctl("omarchy-state");
+    let baseline = sess.status();
+    for command in [
+        "omarchy-end-interaction extra",
+        "omarchy-end-interaction extra args",
+    ] {
+        assert_eq!(
+            sess.ctl(command).trim_end(),
+            "err usage: omarchy-end-interaction",
+            "ctl {command:?}"
+        );
+    }
+    assert_eq!(sess.ctl("omarchy-state"), baseline_state);
+    let reply = ctl_ok(&sess, "omarchy-end-interaction");
+    assert_eq!(reply.trim_end(), "ok wm-end-interaction");
+    assert_eq!(
+        sess.ctl("omarchy-end-interaction").trim_end(),
+        "ok wm-end-interaction"
+    );
+    assert_eq!(sess.ctl("omarchy-state"), baseline_state);
+    let status = sess.status();
+    for key in [
+        "authority_state_generation",
+        "layout_generation",
+        "scene_generation",
+    ] {
+        assert_eq!(status[key], baseline[key], "{key}");
+    }
+    sess.quit();
 }
 
 #[test]

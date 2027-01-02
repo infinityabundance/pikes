@@ -665,6 +665,15 @@ impl SessionState {
                 }
                 format!("ok wm-pointer-warp {x} {y}\n")
             }
+            Some("omarchy-end-interaction") => {
+                reject_if(
+                    parts.next().is_some(),
+                    "err usage: omarchy-end-interaction\n",
+                )?;
+                self.wm_control_ready()?;
+                self.input.end_pointer_interaction();
+                "ok wm-end-interaction\n".to_string()
+            }
             Some("omarchy-key-state") => {
                 let [mods, keycode, state] = required_args::<3>(
                     &mut parts,

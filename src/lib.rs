@@ -26,28 +26,22 @@ pub(crate) trait RetainCompact<T> {
     fn retain_compact(&mut self, keep: impl FnMut(&T) -> bool);
 }
 
-impl<T> RetainCompact<T> for Vec<T> {
-    fn retain_compact(&mut self, mut keep: impl FnMut(&T) -> bool) {
-        let mut index = 0usize;
-        while index < self.len() {
-            if keep(&self[index]) {
-                index += 1;
-            } else {
-                drop(self.remove(index));
+macro_rules! retain_compact_impl {
+    ($ty:ty) => {
+        impl<T> RetainCompact<T> for $ty {
+            fn retain_compact(&mut self, mut keep: impl FnMut(&T) -> bool) {
+                let mut index = 0usize;
+                while index < self.len() {
+                    if keep(&self[index]) {
+                        index += 1;
+                    } else {
+                        drop(self.remove(index));
+                    }
+                }
             }
         }
-    }
+    };
 }
 
-impl<T> RetainCompact<T> for std::collections::VecDeque<T> {
-    fn retain_compact(&mut self, mut keep: impl FnMut(&T) -> bool) {
-        let mut index = 0usize;
-        while index < self.len() {
-            if keep(&self[index]) {
-                index += 1;
-            } else {
-                drop(self.remove(index));
-            }
-        }
-    }
-}
+retain_compact_impl!(Vec<T>);
+retain_compact_impl!(std::collections::VecDeque<T>);
