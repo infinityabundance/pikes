@@ -41,16 +41,19 @@ pub struct SnapshotEntry {
     /// (concatenated in `damage` rect order). Delivered instead of the mutable
     /// master so an incremental Present never reads the master file.
     pub present_patch: Option<File>,
-    /// For arena slots: every worker epoch to which a message referencing
-    /// this slot was enqueued for sending (pinned before the socket send
-    /// succeeds so backpressure cannot release the slot underneath a queued
-    /// message). Retirement requires each such epoch either to have
+    /// Every worker epoch to which a message reading this snapshot's backing
+    /// storage was delivered (the mutable master on copy transport, the sealed
+    /// file on mapped transport, or the arena slot). Pinned at enqueue time
+    /// for queued messages so backpressure cannot release the slot underneath a
+    /// queued message. Arena retirement requires each such epoch either to have
     /// acknowledged a superseding operation that no longer references the slot
     /// (current epoch) or to have been conclusively reaped (superseded epoch).
     /// Conclusively reaped epochs are pruned so persistent snapshots stay
     /// bounded across worker recovery. Acknowledging the original publication
     /// alone is not sufficient: the worker may still retain the slot in a
-    /// composed layer map.
+    /// composed layer map. Copy/mapped transports use the same epochs to scope
+    /// in-place rewrite blocking to snapshots delivered to a quarantined
+    /// retired worker.
     pub sent_epochs: BTreeSet<u64>,
 }
 
@@ -473,17 +476,33 @@ impl SessionState {
         })
     }
 
+    /// True when a currently quarantined/retired worker epoch was delivered a
+    /// message that read `id`'s backing storage, so rewriting `id` in place
+    /// could race a surviving reader. A missing snapshot has no backing
+    /// storage to rewrite; the caller verifies entry presence right after this
+    /// gate.
+    fn snapshot_sent_to_retired_worker(&self, id: SnapshotId) -> bool {
+        let Some(entry) = self.snapshots.get(&id) else {
+            return false;
+        };
+        self.worker
+            .retired
+            .iter()
+            .any(|record| entry.sent_epochs.contains(&record.epoch))
+    }
+
     /// True only when `id` may be rewritten in place: default copy transport,
-    /// no retired/quarantined worker, no queued message referencing `id`, no
-    /// pending capture/screencopy referencing `id` (captures pin only the ids
-    /// they sent), no pending target, lock Unlocked, no non-present reader of
-    /// `id`, and every in-flight Present of `id` carried the compact patch
-    /// descriptor (so it does not read the mutable master).
+    /// no live retired/quarantined worker that was delivered `id`'s backing
+    /// storage, no queued message referencing `id`, no pending
+    /// capture/screencopy referencing `id` (captures pin only the ids they
+    /// sent), no pending target, lock Unlocked, no non-present reader of `id`,
+    /// and every in-flight Present of `id` carried the compact patch descriptor
+    /// (so it does not read the mutable master).
     fn snapshot_rewrite_allowed(&self, key: SurfaceKey, id: SnapshotId) -> bool {
         let blocks = |p: &PendingMap| p.key == key || p.layer.snapshot == id;
         (self.config.snapshot_transport == SnapshotTransport::Copy
             && !self.config.in_process_presenter)
-            && (self.worker.retired.is_empty()
+            && (!self.snapshot_sent_to_retired_worker(id)
                 && self
                     .worker_outbound
                     .iter()

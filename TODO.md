@@ -5017,6 +5017,26 @@ claim without evidence. Keep classifications honest and the authority razor-thin
   idle 0/0; consumer audit PASS (`shell-1798859552`). Non-claims: renderer
   worker only; in-process control telemetry and accelerated/guest/nested
   workers unchanged; no snapshot/capture/lock/recovery semantics changed.
+  **D316 per-snapshot retired-worker gating:** `snapshot_rewrite_allowed` no
+  longer blocks every snapshot while any quarantined retired worker exists.
+  `SnapshotEntry::sent_epochs` now also marks every non-compact copy/mapped
+  worker delivery (direct success or accepted queue enqueue; compact patch
+  Presents send only immutable `present_patch` and do not mark; arena effect
+  marking unchanged). Only snapshots actually delivered to a live retired
+  epoch are blocked; new snapshots created after recovery stay incremental.
+  New test
+  `tests/snapshot_incremental.rs::retired_worker_does_not_block_snapshot_created_after_recovery`
+  proves a post-recovery window's 4x4 patch copies 64 B with one incremental
+  update/no full copy/no new snapshot while `retired_workers=1`, pre-crash
+  snapshot still forces a full copy, and post-reap updates stay incremental.
+  Fresh gates: fmt PASS (`fmt-1798886461`), focused `snapshot_incremental` 15/0
+  and `wm` 33/0, full suite 1,327/0/61 (`test-1798886472`), budget PASS
+  (`budget-1798886617`: authority 53,022/53,300, adapter 13,754/13,800, Lua shim
+  2,343/2,345, deployment 73,688/74,050, authority stripped
+  4,322,256/4,700,000 B, deployment stripped 6,077,496/6,650,000 B, RSS
+  5,568/6,656 KiB, idle 0/0), audit PASS (`shell-1798886466`). Remaining global
+  gates: `pending_target`, session lock; copy/mapped path only (arena/GL/guest
+  unchanged); no live deployment/oracle refresh.
 - [x] **Fault-injection court for renderer stall timeout.** Prove a genuinely
   stalled worker is fenced and recovered, a slow-but-progressing worker is not
   unnecessarily fenced, input/authority stay responsive during stalls, and

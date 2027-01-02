@@ -1047,6 +1047,115 @@ fn retired_quarantined_worker_blocks_in_place_snapshot_mutation() {
 }
 
 #[test]
+fn retired_worker_does_not_block_snapshot_created_after_recovery() {
+    let hold = std::env::temp_dir().join(format!("pikes-d316-hold-{}", std::process::id()));
+    let _ = std::fs::remove_file(&hold);
+    std::fs::write(&hold, b"").expect("create hold");
+    let mut sess = SessionProc::launch_quarantine_hold(300, 3000, &hold);
+    sess.wait_epoch_running(1, T);
+    let mut a = WmFixtureClient::connect(&sess.socket_path, false).expect("client A");
+    a.commit_solid(A, W, H, T).expect("initial A");
+    let mut expected = solid_output(A, W, H);
+    sess.wait_output_raw(1, &expected, T, "initial A");
+    quiet(&sess, "initial quiet");
+
+    // Kill the worker and hold its epoch quarantined while epoch1 restores A.
+    let epoch0 = sess.epoch();
+    sess.kill_worker(Signal::KILL);
+    sess.wait_status(
+        |s| {
+            s.get("epoch").is_some_and(|v| v != &epoch0.to_string())
+                && s.get("phase").is_some_and(|v| v == "running")
+                && s.get("retired_workers").is_some_and(|v| v == "1")
+                && s.get("in_flight").is_some_and(|v| v == "0")
+        },
+        T,
+        "replacement running with retired quarantine",
+    );
+    let epoch1 = sess.epoch();
+    sess.wait_output_raw(epoch1, &expected, T, "restored A");
+
+    // A new client created after recovery has a snapshot that retired epoch0
+    // never received; its updates must stay incremental while epoch0 remains
+    // quarantined.
+    let mut b = WmFixtureClient::connect(&sess.socket_path, false).expect("client B");
+    b.commit_solid(D, 10, 10, T).expect("initial B");
+    apply_patch(&mut expected, (0, 0, 10, 10), D);
+    sess.wait_output_raw(epoch1, &expected, T, "initial B on A");
+    quiet(&sess, "initial B quiet");
+    assert_eq!(sess.status()["retired_workers"], "1");
+
+    let before_copied = sess.val_u64("snapshot_bytes_copied");
+    let before_inc = sess.val_u64("snapshot_incremental_updates");
+    let before_full = sess.val_u64("snapshot_full_copies");
+    let before_created = sess.val_u64("snapshots_created");
+    let rect_b = (2u32, 2u32, 4u32, 4u32);
+    b.commit_solid_region(C, 10, 10, rect_b, T)
+        .expect("partial B while epoch0 quarantined");
+    apply_patch(&mut expected, rect_b, C);
+    sess.wait_output_raw(epoch1, &expected, T, "partial B oracle");
+    quiet(&sess, "partial B quiet");
+    assert_eq!(
+        sess.val_u64("snapshot_bytes_copied") - before_copied,
+        patch_bytes(rect_b),
+        "snapshot created after recovery must stay damage-proportional"
+    );
+    assert_eq!(sess.val_u64("snapshot_incremental_updates"), before_inc + 1);
+    assert_eq!(sess.val_u64("snapshot_full_copies"), before_full);
+    assert_eq!(sess.val_u64("snapshots_created"), before_created);
+    assert_eq!(sess.status()["retired_workers"], "1");
+
+    // Snapshot A was delivered to retired epoch0, so its in-place rewrite is
+    // still blocked and falls back to a full snapshot copy.
+    let before_copied = sess.val_u64("snapshot_bytes_copied");
+    let before_inc = sess.val_u64("snapshot_incremental_updates");
+    let before_full = sess.val_u64("snapshot_full_copies");
+    let before_created = sess.val_u64("snapshots_created");
+    let rect_a = (20u32, 15u32, 4u32, 4u32);
+    a.commit_solid_region(E, W, H, rect_a, T)
+        .expect("partial A while epoch0 quarantined");
+    apply_patch(&mut expected, rect_a, E);
+    sess.wait_output_raw(epoch1, &expected, T, "partial A oracle");
+    quiet(&sess, "partial A quiet");
+    assert_eq!(
+        sess.val_u64("snapshot_bytes_copied") - before_copied,
+        u64::from(W * H * 4),
+        "a snapshot delivered to the quarantined epoch must force a full copy"
+    );
+    assert_eq!(sess.val_u64("snapshot_incremental_updates"), before_inc);
+    assert_eq!(sess.val_u64("snapshot_full_copies"), before_full + 1);
+    assert_eq!(sess.val_u64("snapshots_created"), before_created + 1);
+    assert_eq!(sess.status()["retired_workers"], "1");
+
+    // Once the quarantined epoch is reaped, B stays incremental.
+    std::fs::remove_file(&hold).expect("release hold");
+    sess.wait_status(
+        |s| s["retired_workers"] == "0" && s["in_flight"] == "0",
+        T,
+        "retired quarantined worker reaped",
+    );
+    let before_copied = sess.val_u64("snapshot_bytes_copied");
+    let before_inc = sess.val_u64("snapshot_incremental_updates");
+    let before_full = sess.val_u64("snapshot_full_copies");
+    let before_created = sess.val_u64("snapshots_created");
+    let rect_b2 = (4u32, 4u32, 4u32, 4u32);
+    b.commit_solid_region(F, 10, 10, rect_b2, T)
+        .expect("partial B after retire reaped");
+    apply_patch(&mut expected, rect_b2, F);
+    sess.wait_output_raw(epoch1, &expected, T, "post-retire B oracle");
+    quiet(&sess, "post-retire B quiet");
+    assert_eq!(
+        sess.val_u64("snapshot_bytes_copied") - before_copied,
+        patch_bytes(rect_b2)
+    );
+    assert_eq!(sess.val_u64("snapshot_incremental_updates"), before_inc + 1);
+    assert_eq!(sess.val_u64("snapshot_full_copies"), before_full);
+    assert_eq!(sess.val_u64("snapshots_created"), before_created);
+    let _ = std::fs::remove_file(&hold);
+    sess.quit();
+}
+
+#[test]
 fn lock_and_pending_capture_block_mutation_and_recover_byte_exact() {
     let mut sess = SessionProc::launch(1000, 3000, None);
     sess.wait_epoch_running(1, T);

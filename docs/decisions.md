@@ -24183,3 +24183,61 @@ Omarchy edit, no diagnose schema change (`field_count=76`), no minification.
   matching the output; screencopy destination buffers remain writable SHM only;
   software-headless path only; heavy courts beyond the default suite were not
   rerun; clippy retains pre-existing unrelated diagnostics.
+
+## D316 — Per-snapshot retired-worker gating for incremental retained snapshots
+
+- **Decision.** Replace the remaining global `self.worker.retired.is_empty()`
+  gate in `snapshot_rewrite_allowed` with per-snapshot retired-worker read
+  tracking. `SnapshotEntry::sent_epochs` (already used for arena slot
+  ownership) now records every non-compact worker delivery of a snapshot's
+  backing storage on the copy/mapped paths as well. An in-place mutable rewrite
+  is blocked only when a still-quarantined retired worker epoch is present in
+  that snapshot's `sent_epochs`; a snapshot never delivered to the retired
+  epoch (for example a window created after worker recovery) remains
+  damage-proportional while an old worker waits to be reaped.
+- **Lifetime invariant.** `send_worker_message_files` marks the message epoch
+  only when a non-patch message (which transfers `entry.file()`, the mutable
+  master or sealed file) is actually delivered directly or accepted into
+  `worker_outbound`; compact patch Presents transfer only the immutable
+  `present_patch` descriptor and never mark the mutable master. Failed sends,
+  clone failures and rejected enqueues do not mark. Arena paths keep their
+  existing `WorkerStateEffect` marking (idempotent set insertion). Existing
+  `live_reader_epochs`/`prune_reader_epochs` already retain current, live
+  retired and queued epochs and prune conclusively reaped epochs on recovery
+  reap paths, so retired tracking stays bounded. All other rewrite gates are
+  unchanged: copy transport/non-in-process, queued outbound references,
+  pending captures/screencopy per snapshot, pending target, per-surface pending
+  maps, unlocked phase, Running phase, and the non-present reader gate.
+- **Code/scope.** `src/session/snapshot.rs` adds
+  `snapshot_sent_to_retired_worker(id)` and updates the `sent_epochs` and
+  `snapshot_rewrite_allowed` contracts; `src/session/mod.rs` adds epoch marking
+  at the two successful delivery points in `send_worker_message_files`. No
+  renderer, protocol, adapter, shim or dependency change; no new status field
+  or schema change.
+- **Acceptance.** New real two-window test
+  `tests/snapshot_incremental.rs::retired_worker_does_not_block_snapshot_created_after_recovery`
+  holds a retired worker epoch quarantined via the hold fixture, creates a new
+  window after recovery, proves its 4x4 partial update copies exactly 64 bytes
+  with one incremental update and no full copy/new snapshot while
+  `retired_workers=1`, proves an update to the pre-crash window whose snapshot
+  the retired epoch did receive still forces a full snapshot copy, and proves
+  post-reap updates stay incremental. Existing
+  `retired_quarantined_worker_blocks_in_place_snapshot_mutation` remains
+  unchanged and passes. Fresh bounded-lab gates: fmt PASS
+  (`fmt-1798886461`); focused `snapshot_incremental` 15/0 and `wm` 33/0 plus
+  targeted epoch-pruning/arena-pin unit tests 1/0 each; full `./lab/run test`
+  (`test-1798886472`) 1,327 passed / 0 failed / 61 ignored; budget
+  (`budget-1798886617`) `budget_verdict=PASS`: authority 53,022/53,300,
+  renderer 2,399/2,400, adapter Rust 13,754/13,800, Lua shim 2,343/2,345,
+  deployment 73,688/74,050, authority stripped 4,322,256/4,700,000 B, Lua
+  adapter 1,081,160/1,220,000 B, Hypr adapter 674,080/695,800 B, deployment
+  stripped 6,077,496/6,650,000 B, ready RSS 5,568/6,656 KiB, idle 0/0;
+  consumer audit (`shell-1798886466`) PASS rows=107 citations=188
+  content_matches=107 citation_matches=188 evidence_symbols=55 uncovered 0/0.
+- **Non-claims.** Applies to the copy/mapped snapshot backing-storage path and
+  retired-worker quarantine gate only; mapped/arena/in-process/GL/guest
+  workers keep their existing immutable/full paths; `pending_target` and
+  session-lock global gates remain; no live/deployment/oracle refresh,
+  differential parity or 4K workload rerun is claimed here (D295 already
+  records the continuous 4K three-window evidence); clippy retains pre-existing
+  unrelated diagnostics.

@@ -2095,6 +2095,7 @@ impl SessionState {
         label: &'static str,
         note: impl FnOnce(&mut Self),
     ) -> bool {
+        let epoch = message.epoch();
         if self.worker_outbound.is_empty() {
             let result = {
                 let files = snapshot_files(&self.snapshots, snapshot_ids, patch);
@@ -2109,6 +2110,12 @@ impl SessionState {
             match result {
                 Ok(()) => {
                     self.complete_direct_send(&message, &effect);
+                    // A non-patch message transfers the snapshot's backing file
+                    // itself, so this epoch may read its mutable master. Compact
+                    // patch messages transfer only the immutable patch descriptor.
+                    if !patch {
+                        self.mark_sent_epochs(epoch, snapshot_ids.iter().copied());
+                    }
                     note(self);
                     return true;
                 }
@@ -2129,6 +2136,9 @@ impl SessionState {
         };
         let sent = self.enqueue_worker_message(message, owned, effect);
         if sent {
+            if !patch {
+                self.mark_sent_epochs(epoch, snapshot_ids.iter().copied());
+            }
             note(self);
         }
         sent

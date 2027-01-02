@@ -16875,3 +16875,27 @@ IPC request coverage baseline (D224)
 - **Evidence.** See `docs/evidence.md` D315 and `docs/decisions.md` D315
   (`tests/single_pixel_buffer.rs`, `tests/cursor_shape.rs`, full suite
   1,326/0/61, budget PASS, audit PASS).
+
+## 158. Per-snapshot retired-worker gating for incremental retained snapshots (D316)
+
+- **Epoch tracking.** `SnapshotEntry::sent_epochs` records every worker epoch
+  delivered a message that reads that snapshot's backing storage: the mutable
+  master or sealed file on copy/mapped transports and arena slots. Copy/mapped
+  messages mark the epoch only when delivered directly or accepted into
+  `worker_outbound` with `patch == false`; compact Present messages transfer
+  only the immutable `present_patch` descriptor and do not expose the mutable
+  master. Arena effect marking is unchanged and idempotent. Failed sends,
+  clone failures and rejected enqueues do not mark.
+- **Rewrite gate.** In-place mutable snapshot rewrite is allowed only when the
+  snapshot's `sent_epochs` contains no still-quarantined retired worker epoch,
+  in addition to the existing per-snapshot gates (no queued outbound message
+  referencing it, no pending capture/screencopy referencing it, no pending
+  target, no matching pending map, unlocked phase, Running phase, no
+  non-present reader, and compact-patch in-flight Present readers). A snapshot
+  never delivered to a quarantined epoch (for example a window created after
+  worker recovery) remains damage-proportional while the old worker is still
+  unreaped; a snapshot that epoch did receive stays blocked until the epoch is
+  conclusively reaped and pruned.
+- **Evidence.** See `docs/evidence.md` D316 and `docs/decisions.md` D316
+  (`tests/snapshot_incremental.rs::retired_worker_does_not_block_snapshot_created_after_recovery`,
+  full suite 1,327/0/61, budget PASS, audit PASS).

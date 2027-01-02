@@ -22148,3 +22148,48 @@ no host devices, no Python). Artifacts are fresh under `lab/artifacts/`.
   and protocol interface hash remain stale; single-pixel lock surfaces still
   require SHM dimensions and screencopy destinations remain SHM-only; heavy
   courts not rerun; clippy pre-existing diagnostics unchanged.
+
+## D316 — Per-snapshot retired-worker gating for incremental retained snapshots
+
+- **Provenance/invariant.** Extends D244/D295/D310 per-snapshot reader gating
+  (docs/decisions.md D244, D295, D310) by tracking which retired worker epochs
+  were actually delivered a non-compact snapshot backing file. Existing
+  `SnapshotEntry::sent_epochs`, `live_reader_epochs` and `prune_reader_epochs`
+  remain the single epoch-lifecycle mechanism; compact patch Presents transfer
+  only the immutable `present_patch` and do not expose the mutable master.
+- **Implemented.** `src/session/snapshot.rs::snapshot_sent_to_retired_worker`
+  checks whether any currently quarantined `worker.retired` epoch is in the
+  snapshot's `sent_epochs`, replacing the global `worker.retired.is_empty()`
+  condition in `snapshot_rewrite_allowed`. `send_worker_message_files` in
+  `src/session/mod.rs` marks `message.epoch()` for the snapshot ids only on
+  successful direct delivery or accepted queue enqueue when `patch == false`;
+  failures, clone failures, rejected enqueues and compact patch messages do
+  not mark. Arena effect marking is unchanged and idempotent; other rewrite
+  gates (outbound references, per-snapshot captures/screencopy, pending target,
+  per-surface pending maps, lock, Running phase, non-present readers) remain
+  unchanged.
+- **Tests added.** `tests/snapshot_incremental.rs::retired_worker_does_not_block_snapshot_created_after_recovery`
+  proves a post-recovery window's 4x4 partial update copies exactly 64 bytes
+  with one incremental update, no full copy and no new snapshot while a
+  quarantined retired epoch exists; the pre-crash window snapshot delivered to
+  that retired epoch still falls back to a full snapshot (`W*H*4` copied, one
+  full copy/create, no incremental update); after hold release/reap updates
+  resume incremental. Existing retired/queued/compact/lock tests remain
+  unchanged.
+- **Verification (bounded lab).** `./lab/run fmt` PASS (`fmt-1798886461`);
+  focused `cargo test --test snapshot_incremental` 15/0 and `--test wm` 33/0,
+  targeted epoch-pruning/arena-pin unit tests 1/0 each; full `./lab/run test`
+  (`test-1798886472`) 1,327 passed / 0 failed / 61 ignored; `./lab/run budget`
+  (`budget-1798886617`) `budget_verdict=PASS`: authority 53,022/53,300,
+  renderer 2,399/2,400, adapter Rust 13,754/13,800, Lua shim 2,343/2,345,
+  deployment 73,688/74,050, client presentation 3,174/3,300, authority
+  stripped 4,322,256/4,700,000 B, Lua adapter 1,081,160/1,220,000 B, Hypr
+  adapter 674,080/695,800 B, deployment stripped 6,077,496/6,650,000 B, ready
+  RSS 5,568/6,656 KiB, idle 0/0; consumer audit (`shell-1798886466`) PASS:
+  rows=107 citations=188 content_matches=107 citation_matches=188
+  evidence_symbols=55 uncovered_dynamic=0 uncovered_companion=0.
+- **Non-claims.** Copy/mapped backing-storage path only; mapped/arena/
+  in-process/GL/guest workers keep existing immutable/full paths;
+  `pending_target` and session-lock global gates remain; no live deployment/
+  oracle/comparison refresh, no 4K rerun, no differential parity; clippy
+  pre-existing diagnostics unchanged.
