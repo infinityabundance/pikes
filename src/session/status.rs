@@ -278,6 +278,7 @@ impl SessionState {
         let v = u8::from(self.lock_phase != SessionLockPhase::Unlocked);
         write_field!(out, "locked", v);
         write_field!(out, "lock_phase", self.lock_phase.label());
+        write_field!(out, "dpms_status", u8::from(!self.core.dpms_off));
         write_field!(out, "theme_source", self.theme_source_label());
         let v = self.theme_background.as_deref().unwrap_or("-");
         write_field!(out, "theme_background", v);
@@ -438,8 +439,7 @@ impl SessionState {
             .unwrap_or("none");
         let (arena_bytes, arena_free_bytes, arena_allocations, arena_reuses) = self.arena_stats();
         use crate::core::diagnose::{DiagnoseBuilder, DIAGNOSE_VERSION};
-        let lock_outputs_committed = self.lock_outputs_committed();
-        let lock_outputs_secure_verified = self.lock_outputs_secure_verified();
+        let (lock_outputs_committed, lock_outputs_secure_verified) = self.lock_output_counts();
         let mut b = DiagnoseBuilder::new();
         b.numeric("diagnose_version", u64::from(DIAGNOSE_VERSION));
         b.label("scope", "session-authority");
@@ -959,6 +959,7 @@ impl SessionState {
         write_field!(out, "lock_phase", self.lock_phase.label());
         let v = u8::from(self.lock_phase != SessionLockPhase::Unlocked);
         write_field!(out, "locked", v);
+        write_field!(out, "dpms_status", u8::from(!self.core.dpms_off));
         out.push_str("lock_owner=");
         match self.lock_owner_connection {
             Some(connection) => {
@@ -987,9 +988,9 @@ impl SessionState {
         }
         out.push('\n');
         write_field!(out, "lock_outputs", self.lock_outputs.len());
-        write_field!(out, "lock_outputs_committed", self.lock_outputs_committed());
-        let v = self.lock_outputs_secure_verified();
-        write_field!(out, "lock_outputs_secure_verified", v);
+        let (committed, verified) = self.lock_output_counts();
+        write_field!(out, "lock_outputs_committed", committed);
+        write_field!(out, "lock_outputs_secure_verified", verified);
         write_field!(out, "lock_content_layers", self.lock_content_order.len());
         let v = self.lock_required_generation;
         write_field!(out, "lock_required_generation", v);

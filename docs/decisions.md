@@ -23388,3 +23388,68 @@ Omarchy edit, no diagnose schema change (`field_count=76`), no minification.
 - **Non-claims.** No live click/type session or physical GPU claim; no
   differential pixel or performance certification; volumes preserved; no
   oracle/comparison-reference change.
+
+## D302 — Bounded DPMS action, blanking and truthful `dpmsStatus` (`Q79`, `Q49`)
+
+- **Decision.** Add a bounded authority DPMS on/off state and closed
+  `omarchy-dpms enable|disable|toggle` control command, mapped from the pinned
+  `hl.dsp.dpms({ action, monitor })` dispatch grammar. When disabled the
+  authority publishes a retained full-output opaque black layer through the
+  existing scene machinery (no renderer change, no new snapshot-budget class);
+  ordinary commits continue to be retained/validated but are not presented
+  until re-enabled, worker `Hello`/recovery while off yields the blank, and lock
+  scene precedence is preserved (lock scene wins while locked; unlocking while
+  off shows the blank; enabling restores the retained scene). `monitors -j` /
+  `j/monitors` / plain `monitors` now report truthful `dpmsStatus` from the
+  authority state; adapters require the new additive `dpms_status` state field
+  strictly. This makes the stock `omarchy-brightness-display` screen off/on
+  flow, clamshell internal-panel DPMS calls and `omarchy-hyprland-monitor-
+  internal` wake path work with truthful state.
+- **Semantics and bounds.** Closed grammar: `action` omitted/empty/`toggle`,
+  `enable`/`on`, `disable`/`off` only (unknown values rejected fail-closed,
+  unlike upstream Hyprland's fallback-to-toggle, documented); optional `monitor`
+  accepts omitted, `current` or the live output name (`HEADLESS-1`); unknown
+  fields/monitors and non-strings reject. Blanking is presentation-only in
+  this headless/nested single-output implementation (no physical DPMS hardware,
+  no `zwlr_output_power_manager_v1`, no multi-output, no hypridle/sleep-lock
+  integration); Lua `hl.dispatch(hl.dsp.dpms(...))` remains outside the shim
+  runtime subset. Authority `omarchy-dpms` is allowed while locked (display
+  power control) while adapter `hyprctl dispatch` retains its existing locked
+  refusal.
+- **Q49 reclassification.** All cited pinned consumer forms of
+  `hl.dsp.window.move({...})` are implemented (workspace/special with `follow`,
+  absolute and `relative = true` floating moves, `out_of_group`/
+  `into_group` via Q104); the unreferenced `monitor` field remains rejected and
+  is noted. Manifest inventory: **83 Implemented / 14 Partial / 10 Missing /
+  0 Verified parity** (107 rows; Q79 Missing→Implemented, Q49
+  Partial→Implemented).
+- **Consolidation required for budget.** Authority headroom was 3 lines and
+  renderer 1 line. Genuine same-behaviour consolidation freed ~240 lines:
+  `src/main.rs` `feature_cli!` macro replacing 15 duplicated cfg-gated
+  wrappers (same error strings/features), `core/input.rs`/`core/wm.rs`/
+  `core/idle.rs` trivial getter/wrapper removals, `core/damage.rs`/`output.rs`/
+  `control.rs` unused helpers, adapter protocol/state wrappers, and
+  `session/mod.rs` shared `internal_solid_layer`, `blank_and_fence_for_lock`,
+  `present_lock_scene`, merged `HelloArena`/`SceneArena` and `lock_output_counts`.
+  Final authority 52,343/52,400 (57 headroom), renderer 2,399/2,400 unchanged,
+  adapter Rust 13,439/13,450, Lua shim 2,244/2,250, deployment
+  72,694/72,800, authority stripped 4,199,088/4,700,000 B,
+  deployment stripped 5,927,856/6,650,000 B.
+- **Acceptance.** New `tests/dpms.rs` (blank/restore/toggle/retained commits;
+  worker SIGKILL while off recovers blank and enable restores latest; lock
+  precedence/locked control/unlock blank); `tests/hypr_ipc_adapter.rs`
+  `hypr_ipc_dpms_dispatch_maps_closed_forms_and_rejects_invalid`,
+  `hypr_ipc_dpms_dispatch_follows_existing_locked_refusal`,
+  `hypr_ipc_dpms_monitor_status_tracks_authority_state` plus fixture updates;
+  `compat_lua_adapter` fixture only. Fresh orchestrator gates: fmt PASS
+  (`fmt-1798871213`); focused (`shell-1798871218`): dpms 6/0,
+  `hypr_ipc_adapter` 54/0, `compat_lua_adapter` 100/0, `--lib core` 164/0,
+  `--lib session` 58/0; full `./lab/run test` 1,251 passed / 0 failed / 61
+  ignored (`test-1798871239`); budget PASS (`budget-1798871314`); consumer
+  audit PASS (`shell-1798871322`, rows=107 citations=188 content_matches=107
+  citation_matches=188 evidence_symbols=50 uncovered_dynamic=0
+  uncovered_companion=0).
+- **Non-claims.** No physical DPMS/monitor power, no multi-output, no
+  `zwlr_output_power_manager_v1`, no hypridle integration, no Lua
+  `hl.dispatch(hl.dsp.dpms(...))` wrapper, no differential oracle claim;
+  `requirements-v3.tsv`, `lab/budgets.env` and ceilings untouched.

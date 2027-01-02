@@ -2776,12 +2776,6 @@ impl Wm {
         self.rect_for(surface, rect, rect)
     }
 
-    /// Rectangle of a tracked window inside an explicit usable area (with the
-    /// usable area doubling as the full output for legacy/fullscreen calls).
-    pub fn tile_for_area(&self, surface: SurfaceKey, area: TileRect) -> Option<TileRect> {
-        self.rect_for(surface, area, area)
-    }
-
     /// Current layout of one workspace (tiled/floating/fullscreen rectangles).
     pub fn layout(
         &self,
@@ -2791,11 +2785,6 @@ impl Wm {
     ) -> Vec<(SurfaceKey, TileRect)> {
         let rect = TileRect::new(0, 0, output_width, output_height);
         self.layout_in_output(workspace, rect, rect)
-    }
-
-    /// Current layout of one workspace inside an explicit usable area.
-    pub fn layout_in_area(&self, workspace: usize, area: TileRect) -> Vec<(SurfaceKey, TileRect)> {
-        self.layout_in_output(workspace, area, area)
     }
 
     /// Current layout of one workspace with an explicit full output rect and
@@ -4633,12 +4622,6 @@ impl Wm {
         true
     }
 
-    /// Remove a consumed key on release. Returns true when the release belongs
-    /// to a WM-consumed press and must not be forwarded to a client.
-    pub fn release_consumed(&mut self, keycode: u32) -> bool {
-        self.consumed_keys.remove(&keycode)
-    }
-
     /// Restore focus to a still-tracked window on its workspace when it
     /// workspace is current, using explicit output/usable geometry.
     pub fn focus_surface_in(
@@ -4663,26 +4646,6 @@ impl Wm {
         }
         ws.focused = Some(surface);
         true
-    }
-
-    /// Restore focus using the legacy full-output area.
-    pub fn focus_surface(&mut self, surface: SurfaceKey) -> bool {
-        let output = TileRect::new(0, 0, OUTPUT_WIDTH, OUTPUT_HEIGHT);
-        self.focus_surface_in(surface, output, output)
-    }
-
-    /// Copy the live transient consumed-key set from `other`.
-    ///
-    /// Layout/workspace/focus state may be transacted through a coalesced
-    /// candidate cloned earlier, but bound-shortcut key tracking is live input
-    /// state: accepting a stale snapshot must not drop a currently held key's
-    /// release tracking or resurrect already released keys.
-    pub fn copy_consumed_from(&mut self, other: &Wm) {
-        self.consumed_keys = other.consumed_keys.clone();
-    }
-
-    pub fn consumed_keys(&self) -> &BTreeSet<u32> {
-        &self.consumed_keys
     }
 }
 
@@ -5071,13 +5034,13 @@ mod tests {
         // Consumed key tracking is bounded and release-clears.
         assert!(wm.consume_key(KEY_L));
         assert!(wm.consume_key(KEY_L));
-        assert_eq!(wm.consumed_keys().len(), 1);
-        assert!(wm.release_consumed(KEY_L));
-        assert!(!wm.release_consumed(KEY_L));
+        assert_eq!(wm.consumed_keys.len(), 1);
+        assert!(wm.consumed_keys.remove(&KEY_L));
+        assert!(!wm.consumed_keys.remove(&KEY_L));
         for k in 0..(MAX_KEYS_DOWN as u32 + 4) {
             let _ = wm.consume_key(1000 + k);
         }
-        assert!(wm.consumed_keys().len() <= MAX_KEYS_DOWN);
+        assert!(wm.consumed_keys.len() <= MAX_KEYS_DOWN);
     }
 
     #[test]
@@ -5955,15 +5918,15 @@ mod tests {
         let mut candidate = live.clone();
         assert!(candidate.apply_command(WmCommand::SwapPrev).changed());
         // That key is released; a different bound key is now held.
-        assert!(live.release_consumed(KEY_H));
+        assert!(live.consumed_keys.remove(&KEY_H));
         assert!(live.consume_key(KEY_L));
         // Accepting the stale layout candidate must preserve live input state.
-        candidate.copy_consumed_from(&live);
+        candidate.consumed_keys = live.consumed_keys.clone();
         live = candidate;
-        assert!(live.consumed_keys().contains(&KEY_L));
-        assert!(!live.consumed_keys().contains(&KEY_H));
-        assert!(live.release_consumed(KEY_L));
-        assert!(live.consumed_keys().is_empty());
+        assert!(live.consumed_keys.contains(&KEY_L));
+        assert!(!live.consumed_keys.contains(&KEY_H));
+        assert!(live.consumed_keys.remove(&KEY_L));
+        assert!(live.consumed_keys.is_empty());
     }
 
     fn special(name: &str) -> SpecialWorkspaceName {

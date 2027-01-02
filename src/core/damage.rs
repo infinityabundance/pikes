@@ -148,12 +148,6 @@ pub fn bound_damage_rects(rects: Vec<IpcRect>) -> Vec<IpcRect> {
     bounds.into_iter().collect()
 }
 
-/// Merge two rectangle sets conservatively into a bounded set.
-pub fn merge_damage_rects(mut left: Vec<IpcRect>, right: &[IpcRect]) -> Vec<IpcRect> {
-    left.extend_from_slice(right);
-    bound_damage_rects(left)
-}
-
 /// Validate and clip client-supplied surface damage to the committed surface.
 ///
 /// `force_full` is used when the compositor cannot interpret the surface

@@ -583,7 +583,7 @@ fn parse_policy_reply_line(line: &str) -> Option<PolicyReply> {
 }
 
 pub(super) struct AdapterConnection {
-    stream: UnixStream,
+    pub(super) stream: UnixStream,
     read_buf: [u8; MAX_ADAPTER_LINE_BYTES],
     read_len: usize,
     write_buf: Vec<u8>,
@@ -616,7 +616,7 @@ impl AdapterConnection {
 #[derive(Default)]
 pub(super) struct AdapterBridge {
     socket_path: PathBuf,
-    listener: Option<UnixListener>,
+    pub(super) listener: Option<UnixListener>,
     pub(super) connection: Option<AdapterConnection>,
     pub(super) bindings: BindingTable,
     config: WmConfig,
@@ -838,10 +838,6 @@ impl AdapterBridge {
         }
     }
 
-    pub(super) fn disconnect_count(&self) -> u64 {
-        self.disconnects
-    }
-
     fn clear_key_queue(&mut self) {
         let dropped = self.key_queue.len() as u64;
         self.key_queue.clear();
@@ -860,14 +856,6 @@ impl AdapterBridge {
             }
             Err(_) => bump(&mut self.key_rejected, 1),
         }
-    }
-
-    pub(super) fn listener_ref(&self) -> Option<&UnixListener> {
-        self.listener.as_ref()
-    }
-
-    pub(super) fn connection_ref(&self) -> Option<&UnixStream> {
-        self.connection.as_ref().map(|conn| &conn.stream)
     }
 
     pub(super) fn wants_write(&self) -> bool {
@@ -903,10 +891,6 @@ impl AdapterBridge {
         self.bindings
             .match_pointer_record(keycode, depressed)
             .map(|record| (record.action.clone(), record.options))
-    }
-
-    pub(super) fn repeat_deadline(&self) -> Option<Instant> {
-        self.repeat.iter().map(|entry| entry.2).min()
     }
 
     fn start_repeat(&mut self, keycode: u32, depressed: u32, now: Instant) {
@@ -2203,7 +2187,7 @@ impl SessionState {
     pub(super) fn clear_binding_input_state(&mut self) {
         self.adapter.repeat.clear();
         self.wm.consumed_keys.clear();
-        self.input.end_pointer_interaction();
+        self.input.pointer_interaction.take();
         self.global_shortcuts.releases.clear();
     }
 
@@ -2392,10 +2376,10 @@ impl SessionState {
         let before_ok = self.adapter.installs_ok;
         let before_rejected = self.adapter.installs_rejected;
         let before_generation = self.adapter.bindings.generation;
-        let before_disconnects = self.adapter.disconnect_count();
+        let before_disconnects = self.adapter.disconnects;
         let was_connected = self.adapter.connection.is_some();
         self.adapter.service();
-        if self.adapter.disconnect_count() > before_disconnects && was_connected {
+        if self.adapter.disconnects > before_disconnects && was_connected {
             self.session_exec.locked_grants = 0;
             self.release_all_adapter_keys();
             self.fallback_all_pending_maps(PolicyFallback::Disconnected);

@@ -6319,7 +6319,7 @@ fn hypr_ipc_exact_stock_shell_launcher_dispatch_marks_locker_launcher_role() {
 
 fn fake_authority_state(output: &str) -> String {
     format!(
-        "ok\nv=1\nsession_id=0123456789abcdef\npid=1000\nwl_socket=wayland-0\nsession_time=1700000000\noutput_name={output}\noutput_width=320\noutput_height=240\noutput_scale=1\nwm=1\nworkspace=1\nworkspace_count=1\nworkspace_entry=1,1,0\nfocus_key=-\nfocus_app_hex=\nfocus_title_hex=\npointer_x=-1\npointer_y=-1\nlocked=0\nlock_phase=unlocked\nwm_layout=dwindle\nwm_gaps_in=0\nwm_gaps_out=0\nwm_border_size=0\ndecoration_rounding=0\nanimations_enabled=0\ndecoration_blur=0\ndecoration_shadow=0\nmisc_disable_autoreload=1\ndebug_suppress_errors=0\nkeymap_layout=us\nkeymap_variant=\nusable_area=0,0,320,240\nwindows_total=0\nwindows_emitted=0\ntruncated=0\nend\n"
+        "ok\nv=1\nsession_id=0123456789abcdef\npid=1000\nwl_socket=wayland-0\nsession_time=1700000000\noutput_name={output}\noutput_width=320\noutput_height=240\noutput_scale=1\nwm=1\nworkspace=1\nworkspace_count=1\nworkspace_entry=1,1,0\nfocus_key=-\nfocus_app_hex=\nfocus_title_hex=\npointer_x=-1\npointer_y=-1\nlocked=0\nlock_phase=unlocked\ndpms_status=1\nwm_layout=dwindle\nwm_gaps_in=0\nwm_gaps_out=0\nwm_border_size=0\ndecoration_rounding=0\nanimations_enabled=0\ndecoration_blur=0\ndecoration_shadow=0\nmisc_disable_autoreload=1\ndebug_suppress_errors=0\nkeymap_layout=us\nkeymap_variant=\nusable_area=0,0,320,240\nwindows_total=0\nwindows_emitted=0\ntruncated=0\nend\n"
     )
 }
 
@@ -6331,7 +6331,7 @@ fn selector_authority_state(locked: bool) -> String {
     let app_c = hex_lower(b"other");
     let title_c = hex_lower(b"Other");
     format!(
-        "ok\nv=1\nsession_id=0123456789abcdef\npid=1000\nwl_socket=wayland-0\nsession_time=1700000000\noutput_name=HEADLESS-1\noutput_width=320\noutput_height=240\noutput_scale=1\nwm=1\nworkspace=1\nworkspace_count=1\nworkspace_entry=1,1,3\nfocus_key=1:11\nfocus_app_hex=\nfocus_title_hex=\npointer_x=-1\npointer_y=-1\nlocked={}\nlock_phase={}\nwm_layout=dwindle\nwm_gaps_in=0\nwm_gaps_out=0\nwm_border_size=0\ndecoration_rounding=0\nanimations_enabled=0\ndecoration_blur=0\ndecoration_shadow=0\nmisc_disable_autoreload=1\ndebug_suppress_errors=0\nkeymap_layout=us\nkeymap_variant=\nusable_area=0,0,320,240\nwindow=1:10,1,0,0,160,240,0,1,{app_a},{title_a}\nwindow_meta=1:10,26,0,0\nwindow_tags=1:10,portal\nwindow_pin=1:10,0\nwindow_pid=1:10,77\nwindow=1:11,1,0,0,160,240,1,1,{app_b},{title_b}\nwindow_meta=1:11,27,1,0\nwindow_tags=1:11,terminal*\nwindow_pin=1:11,0\nwindow_pid=1:11,78\nwindow=1:12,1,0,0,160,240,0,1,{app_c},{title_c}\nwindow_meta=1:12,28,0,0\nwindow_pin=1:12,0\nwindow_pid=1:12,79\nwindows_total=3\nwindows_emitted=3\ntruncated=0\nend\n",
+        "ok\nv=1\nsession_id=0123456789abcdef\npid=1000\nwl_socket=wayland-0\nsession_time=1700000000\noutput_name=HEADLESS-1\noutput_width=320\noutput_height=240\noutput_scale=1\nwm=1\nworkspace=1\nworkspace_count=1\nworkspace_entry=1,1,3\nfocus_key=1:11\nfocus_app_hex=\nfocus_title_hex=\npointer_x=-1\npointer_y=-1\nlocked={}\nlock_phase={}\ndpms_status=1\nwm_layout=dwindle\nwm_gaps_in=0\nwm_gaps_out=0\nwm_border_size=0\ndecoration_rounding=0\nanimations_enabled=0\ndecoration_blur=0\ndecoration_shadow=0\nmisc_disable_autoreload=1\ndebug_suppress_errors=0\nkeymap_layout=us\nkeymap_variant=\nusable_area=0,0,320,240\nwindow=1:10,1,0,0,160,240,0,1,{app_a},{title_a}\nwindow_meta=1:10,26,0,0\nwindow_tags=1:10,portal\nwindow_pin=1:10,0\nwindow_pid=1:10,77\nwindow=1:11,1,0,0,160,240,1,1,{app_b},{title_b}\nwindow_meta=1:11,27,1,0\nwindow_tags=1:11,terminal*\nwindow_pin=1:11,0\nwindow_pid=1:11,78\nwindow=1:12,1,0,0,160,240,0,1,{app_c},{title_c}\nwindow_meta=1:12,28,0,0\nwindow_pin=1:12,0\nwindow_pid=1:12,79\nwindows_total=3\nwindows_emitted=3\ntruncated=0\nend\n",
         u8::from(locked),
         if locked { "locked" } else { "unlocked" },
     )
@@ -6343,7 +6343,7 @@ fn full_window_set_authority_state(locked: bool) -> String {
     let app = hex_lower(b"close-all");
     let title = hex_lower(b"Close All");
     let mut state = format!(
-        "ok\nv=1\nsession_id=0123456789abcdef\npid=1000\nwl_socket=wayland-0\nsession_time=1700000000\noutput_name=HEADLESS-1\noutput_width=320\noutput_height=240\noutput_scale=1\nwm=1\nworkspace=1\nworkspace_count=1\nworkspace_entry=1,1,32\nfocus_key=1:1\nfocus_app_hex=\nfocus_title_hex=\npointer_x=-1\npointer_y=-1\nlocked={}\nlock_phase={}\nwm_layout=dwindle\nwm_gaps_in=0\nwm_gaps_out=0\nwm_border_size=0\ndecoration_rounding=0\nanimations_enabled=0\ndecoration_blur=0\ndecoration_shadow=0\nmisc_disable_autoreload=1\ndebug_suppress_errors=0\nkeymap_layout=us\nkeymap_variant=\nusable_area=0,0,320,240\n",
+        "ok\nv=1\nsession_id=0123456789abcdef\npid=1000\nwl_socket=wayland-0\nsession_time=1700000000\noutput_name=HEADLESS-1\noutput_width=320\noutput_height=240\noutput_scale=1\nwm=1\nworkspace=1\nworkspace_count=1\nworkspace_entry=1,1,32\nfocus_key=1:1\nfocus_app_hex=\nfocus_title_hex=\npointer_x=-1\npointer_y=-1\nlocked={}\nlock_phase={}\ndpms_status=1\nwm_layout=dwindle\nwm_gaps_in=0\nwm_gaps_out=0\nwm_border_size=0\ndecoration_rounding=0\nanimations_enabled=0\ndecoration_blur=0\ndecoration_shadow=0\nmisc_disable_autoreload=1\ndebug_suppress_errors=0\nkeymap_layout=us\nkeymap_variant=\nusable_area=0,0,320,240\n",
         u8::from(locked),
         if locked { "locked" } else { "unlocked" },
     );
@@ -7832,5 +7832,225 @@ fn hypr_ipc_multiline_dispatch_fails_closed_while_locked() {
     let server = spawn_eval_server(&xdg, 1, "ok\n");
     assert_eq!(adapter.dispatch(DOCK_DISPATCH_FUNCTION), "ok");
     assert!(server.join().expect("eval server")[0].starts_with("dispatch_fn "));
+    sess.quit();
+}
+
+#[test]
+fn hypr_ipc_dpms_dispatch_maps_closed_forms_and_rejects_invalid() {
+    let runtime = std::env::temp_dir().join(format!("pikes-hypr-dpms-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&runtime);
+    fs::create_dir_all(&runtime).expect("create fake authority runtime");
+    let (stop, requests, handle) =
+        spawn_recording_authority_with_state(&runtime, false, fake_authority_state("HEADLESS-1"));
+    let xdg = runtime.join("xdg");
+    DirBuilder::new()
+        .mode(0o700)
+        .create(&xdg)
+        .expect("create fake xdg dir");
+    let signature = format!("hypr-dpms-{}", std::process::id());
+    let mut adapter = AdapterProc::spawn_in(&runtime, &xdg, &signature, Some(20));
+    wait_request_contains(
+        &adapter,
+        "j/monitors",
+        "\"name\":\"HEADLESS-1\"",
+        "dpms fake authority state",
+    );
+    for (expression, expected) in [
+        (
+            "hl.dsp.dpms({ action = \"disable\" })",
+            "omarchy-dpms disable",
+        ),
+        (
+            "hl.dsp.dpms({ action = \"enable\" })",
+            "omarchy-dpms enable",
+        ),
+        (
+            "hl.dsp.dpms({ action = \"enable\", monitor = \"HEADLESS-1\" })",
+            "omarchy-dpms enable",
+        ),
+        (
+            "hl.dsp.dpms({ action = \"disable\", monitor = \"current\" })",
+            "omarchy-dpms disable",
+        ),
+        ("hl.dsp.dpms({})", "omarchy-dpms toggle"),
+        (
+            "hl.dsp.dpms({ action = \"toggle\" })",
+            "omarchy-dpms toggle",
+        ),
+        ("hl.dsp.dpms({ action = \"\" })", "omarchy-dpms toggle"),
+        (
+            "hl.dsp.dpms({ monitor = \"current\" })",
+            "omarchy-dpms toggle",
+        ),
+        ("hl.dsp.dpms({ action = \"on\" })", "omarchy-dpms enable"),
+        ("hl.dsp.dpms({ action = \"off\" })", "omarchy-dpms disable"),
+    ] {
+        let before_len = requests.lock().expect("recorded requests").len();
+        assert_eq!(adapter.dispatch(expression), "ok", "{expression}");
+        wait_until(
+            || {
+                requests
+                    .lock()
+                    .expect("recorded requests")
+                    .get(before_len..)
+                    .is_some_and(|tail| tail.iter().any(|request| request == expected))
+            },
+            T,
+            "dpms authority dispatch",
+        )
+        .unwrap_or_else(|_| panic!("missing authority dispatch for {expression}"));
+    }
+    let before = recorded_command_count(&requests);
+    for expression in [
+        "hl.dsp.dpms({ action = \"maybe\" })",
+        "hl.dsp.dpms({ action = 1 })",
+        "hl.dsp.dpms({ action = \"disable\", monitor = \"HEADLESS-2\" })",
+        "hl.dsp.dpms({ action = \"disable\", monitor = \"\" })",
+        "hl.dsp.dpms({ action = \"disable\", monitor = 1 })",
+        "hl.dsp.dpms({ action = \"disable\", extra = \"x\" })",
+        "hl.dsp.dpms({ action = \"disable\" }) extra",
+        "hl.dsp.dpms({ action = \"disable\", action = \"enable\" })",
+        "hl.dsp.dpms(\"disable\")",
+        "hl.dsp.dpms()",
+        "hl.dispatch(hl.dsp.dpms({ action = \"disable\" }))",
+    ] {
+        let response = adapter.dispatch(expression);
+        assert!(
+            !response.starts_with("ok"),
+            "{expression:?} must be rejected: {response:?}"
+        );
+    }
+    assert_eq!(
+        recorded_command_count(&requests),
+        before,
+        "rejected dpms forms must not reach the authority"
+    );
+    adapter.kill();
+    stop.store(true, Ordering::Relaxed);
+    let _ = handle.join();
+    let _ = fs::remove_dir_all(&runtime);
+}
+
+#[test]
+fn hypr_ipc_dpms_dispatch_follows_existing_locked_refusal() {
+    let runtime = std::env::temp_dir().join(format!("pikes-hypr-dpms-lock-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&runtime);
+    fs::create_dir_all(&runtime).expect("create fake authority runtime");
+    let (stop, requests, handle) =
+        spawn_recording_authority_with_state(&runtime, true, fake_authority_state("HEADLESS-1"));
+    let xdg = runtime.join("xdg");
+    DirBuilder::new()
+        .mode(0o700)
+        .create(&xdg)
+        .expect("create fake xdg dir");
+    let signature = format!("hypr-dpms-lock-{}", std::process::id());
+    let mut adapter = AdapterProc::spawn_in(&runtime, &xdg, &signature, Some(20));
+    wait_request_contains(
+        &adapter,
+        "j/monitors",
+        "\"locked\":true",
+        "locked fake authority state",
+    );
+    let before = recorded_command_count(&requests);
+    assert_eq!(
+        adapter.dispatch("hl.dsp.dpms({ action = \"disable\" })"),
+        "err locked"
+    );
+    assert_eq!(
+        recorded_command_count(&requests),
+        before,
+        "locked dpms dispatch must fail closed without an authority command"
+    );
+    adapter.kill();
+    stop.store(true, Ordering::Relaxed);
+    let _ = handle.join();
+    let _ = fs::remove_dir_all(&runtime);
+}
+
+#[test]
+fn hypr_ipc_dpms_monitor_status_tracks_authority_state() {
+    let mut sess = SessionProc::launch_wm(1000, 3000, None);
+    sess.wait_epoch_running(1, T);
+    let xdg = create_private_xdg(&sess);
+    let signature = format!("hypr-dpms-monitors-{}", std::process::id());
+    let mut adapter = AdapterProc::spawn(&sess, &xdg, &signature);
+    let link = create_hyprctl_symlink(&xdg);
+    let work = create_shim_workdir(&xdg);
+    let monitors_on = wait_request_contains(
+        &adapter,
+        "j/monitors",
+        "\"dpmsStatus\":true",
+        "initial monitor dpms true",
+    );
+    assert!(monitors_on.contains("\"dpmsStatus\":true"));
+    assert!(wait_request_contains(
+        &adapter,
+        "monitors",
+        "dpmsStatus: 1",
+        "initial plain monitor dpms on"
+    )
+    .contains("dpmsStatus: 1"));
+
+    assert_eq!(
+        adapter.dispatch("hl.dsp.dpms({ action = \"disable\" })"),
+        "ok"
+    );
+    sess.wait_status(
+        |status| status.get("dpms_status").is_some_and(|value| value == "0"),
+        T,
+        "authority dpms off",
+    );
+    let monitors_off = wait_request_contains(
+        &adapter,
+        "j/monitors",
+        "\"dpmsStatus\":false",
+        "monitor dpms false",
+    );
+    assert!(monitors_off.contains("\"dpmsStatus\":false"));
+    assert!(wait_request_contains(
+        &adapter,
+        "monitors",
+        "dpmsStatus: 0",
+        "plain monitor dpms off"
+    )
+    .contains("dpmsStatus: 0"));
+    let (ok, stdout, stderr) = run_shim(
+        &link,
+        &work,
+        &["-j", "monitors"],
+        Some(&xdg),
+        Some(&signature),
+    );
+    assert!(ok, "monitors -j shim failed: {stderr}");
+    assert!(stderr.is_empty(), "monitors -j stderr={stderr:?}");
+    assert!(
+        stdout.contains("\"dpmsStatus\":false"),
+        "monitors -j output: {stdout}"
+    );
+
+    assert_eq!(
+        adapter.dispatch("hl.dsp.dpms({ action = \"enable\" })"),
+        "ok"
+    );
+    sess.wait_status(
+        |status| status.get("dpms_status").is_some_and(|value| value == "1"),
+        T,
+        "authority dpms on",
+    );
+    let monitors_back = wait_request_contains(
+        &adapter,
+        "j/monitors",
+        "\"dpmsStatus\":true",
+        "monitor dpms true after enable",
+    );
+    assert!(monitors_back.contains("\"dpmsStatus\":true"));
+    assert!(wait_request_contains(
+        &adapter,
+        "monitors",
+        "dpmsStatus: 1",
+        "plain monitor dpms on after enable"
+    )
+    .contains("dpmsStatus: 1"));
+    adapter.kill();
     sess.quit();
 }

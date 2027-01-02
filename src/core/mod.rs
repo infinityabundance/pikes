@@ -736,6 +736,13 @@ pub enum Event {
     UnlockScene {
         visible: Vec<Layer>,
     },
+    /// DPMS blanking: publish the supplied full-output opaque layer and retain
+    /// ordinary scene updates without presenting them until re-enabled.
+    DpmsDisable {
+        layer: Layer,
+    },
+    /// Clear DPMS blanking and publish the current logical visible scene again.
+    DpmsEnable,
     /// Retain one ordinary client commit in the hidden ordinary scene while
     /// the session is locked (no worker effect, no scene-generation bump).
     RetainCommit {
@@ -898,6 +905,8 @@ pub struct SessionCore {
     /// in-flight budget was full. Bounded: newer lock/unlock scenes replace
     /// `layers`/`generation` and only callback sequence ids accumulate.
     pending_override_scene: Option<PendingScene>,
+    pub dpms_off: bool,
+    dpms_layer: Option<Layer>,
     pub uncompleted: BTreeSet<u64>,
     pub pending_removes: BTreeSet<u64>,
     restore: Option<Restoration>,
@@ -931,6 +940,8 @@ impl SessionCore {
             lock_active: false,
             lock_keys: BTreeSet::new(),
             pending_override_scene: None,
+            dpms_off: false,
+            dpms_layer: None,
             restore_synth: BTreeMap::new(),
             in_flight: BTreeMap::new(),
             uncompleted: BTreeSet::new(),
@@ -982,6 +993,16 @@ impl SessionCore {
         self.pending_override_scene.is_some()
     }
 
+    /// Complete layer set currently published to the presentation worker:
+    /// the DPMS blank when blanking is active and the session is not locked
+    /// (lock scene precedence), otherwise the ordinary/lock visible scene.
+    fn published_layers(&self) -> Vec<Layer> {
+        if self.dpms_off && !self.lock_active && self.dpms_layer.is_some() {
+            return self.dpms_layer.iter().copied().collect();
+        }
+        self.visible_layers_ordered()
+    }
+
     fn regular_scene_len(&self) -> usize {
         self.scene
             .keys()
@@ -1014,18 +1035,15 @@ impl SessionCore {
     /// `SurfaceKey` convention. Used for `Hello` restoration, the in-process
     /// presenter and tests.
     pub fn visible_layers_ordered(&self) -> Vec<Layer> {
-        if !self.visible_order.is_empty() {
-            return self
-                .visible_order
-                .iter()
-                .filter(|key| self.visible.contains(key))
-                .filter_map(|key| self.scene.get(key).copied())
-                .collect();
-        }
-        self.scene
-            .iter()
-            .filter(|(key, _)| self.visible.contains(key))
-            .map(|(_, layer)| *layer)
+        let ordered: Vec<SurfaceKey> = if self.visible_order.is_empty() {
+            self.scene.keys().copied().collect()
+        } else {
+            self.visible_order.clone()
+        };
+        ordered
+            .into_iter()
+            .filter(|key| self.visible.contains(key))
+            .filter_map(|key| self.scene.get(&key).copied())
             .collect()
     }
 
@@ -1086,10 +1104,6 @@ impl SessionCore {
     /// can still read `snapshot` and every in-flight Present reader of it is
     /// accepted by `present_ok`. The accepted `scene` entry for the owning
     /// surface is checked separately by the caller and is not itself a reader.
-    pub fn snapshot_rewrite_readers_clear(&self, snapshot: SnapshotId) -> bool {
-        self.snapshot_rewrite_readers_clear_with(snapshot, &|_, snap| snap != snapshot)
-    }
-
     pub fn snapshot_rewrite_readers_clear_with(
         &self,
         snapshot: SnapshotId,
@@ -1111,21 +1125,10 @@ impl SessionCore {
             })
     }
 
-    /// Snapshots still referenced by the scene, an in-flight use or an
-    /// intervening commit waiting to be presented after restoration.
-    pub fn live_snapshots(&self) -> BTreeSet<SnapshotId> {
-        let mut live = BTreeSet::new();
-        for layer in self.scene.values() {
-            live.insert(layer.snapshot);
-        }
-        self.for_each_pending_reader(&mut |snapshot| {
-            live.insert(snapshot);
-        });
-        live
-    }
-
     fn snapshot_referenced(&self, snapshot: SnapshotId) -> bool {
-        self.scene.values().any(|l| l.snapshot == snapshot) || self.pending_readers_refer(snapshot)
+        self.scene.values().any(|l| l.snapshot == snapshot)
+            || self.dpms_layer.is_some_and(|l| l.snapshot == snapshot)
+            || self.pending_readers_refer(snapshot)
     }
 
     fn release_unreferenced_snapshot(&self, effects: &mut Vec<Effect>, snapshot: SnapshotId) {
@@ -1337,7 +1340,7 @@ impl SessionCore {
                 self.active.remove(&connection);
             }
             Event::Commit { layer } => {
-                if self.lock_active || self.pending_override_scene.is_some() {
+                if self.lock_active || (!self.dpms_off && self.pending_override_scene.is_some()) {
                     return Err(StateError::Locked);
                 }
                 layer.validate()?;
@@ -1346,16 +1349,19 @@ impl SessionCore {
                 {
                     return Err(StateError::LayerLimit);
                 }
+                let blanked = self.dpms_off;
                 let restoring = self.restore.is_some();
-                if (self.phase == WorkerPhase::Running || restoring)
-                    && self.in_flight.len() + self.restore_commits.len() >= MAX_IN_FLIGHT
-                {
-                    return Err(StateError::InFlightFull);
+                if !blanked {
+                    if (self.phase == WorkerPhase::Running || restoring)
+                        && self.in_flight.len() + self.restore_commits.len() >= MAX_IN_FLIGHT
+                    {
+                        return Err(StateError::InFlightFull);
+                    }
+                    if self.uncompleted.len() >= MAX_PENDING_CALLBACKS {
+                        return Err(StateError::PendingCallbacksFull);
+                    }
                 }
-                if self.uncompleted.len() >= MAX_PENDING_CALLBACKS {
-                    return Err(StateError::PendingCallbacksFull);
-                }
-                let seq = self.alloc_seq()?;
+                let seq = (!blanked).then(|| self.alloc_seq()).transpose()?;
                 let old = self.scene.insert(layer.surface, layer);
                 self.visible.insert(layer.surface);
                 if !self.visible_order.is_empty() && !self.visible_order.contains(&layer.surface) {
@@ -1365,17 +1371,19 @@ impl SessionCore {
                     self.visible_order.insert(at, layer.surface);
                 }
                 self.commits += 1;
-                self.uncompleted.insert(seq);
-                effects.push(Effect::Committed { seq });
-                if self.phase == WorkerPhase::Running {
-                    self.in_flight.insert(seq, InFlight::from_layer(&layer, 0));
-                    effects.push(Effect::SendPresent { seq, layer });
-                } else if restoring {
-                    // The restoration Hello already captured an earlier scene
-                    // and watermark. This commit is not in that frame; keep it
-                    // queued and present it only after restoration completes.
-                    self.restore_commits.push(PendingPresent { seq, layer });
-                    self.restore_removes.retain_compact(|s| *s != layer.surface);
+                if let Some(seq) = seq {
+                    self.uncompleted.insert(seq);
+                    effects.push(Effect::Committed { seq });
+                    if self.phase == WorkerPhase::Running {
+                        self.in_flight.insert(seq, InFlight::from_layer(&layer, 0));
+                        effects.push(Effect::SendPresent { seq, layer });
+                    } else if restoring {
+                        // The restoration Hello already captured an earlier scene
+                        // and watermark. This commit is not in that frame; keep it
+                        // queued and present it only after restoration completes.
+                        self.restore_commits.push(PendingPresent { seq, layer });
+                        self.restore_removes.retain_compact(|s| *s != layer.surface);
+                    }
                 }
                 if let Some(old) = old {
                     if old.snapshot != layer.snapshot {
@@ -1388,7 +1396,7 @@ impl SessionCore {
                 self.visible_order.retain_compact(|key| *key != surface);
                 self.restore_synth.remove(&surface);
                 if let Some(old) = self.scene.remove(&surface) {
-                    if was_visible {
+                    if was_visible && !self.dpms_off {
                         if self.phase == WorkerPhase::Running {
                             let seq = self.alloc_seq()?;
                             self.pending_removes.insert(seq);
@@ -1420,7 +1428,13 @@ impl SessionCore {
                 return Ok(effects);
             }
             Event::UnlockScene { visible } => {
-                return Ok(self.apply_unlock_scene(visible)?);
+                return self.apply_unlock_scene(visible);
+            }
+            Event::DpmsDisable { layer } => {
+                return self.apply_dpms_disable(layer);
+            }
+            Event::DpmsEnable => {
+                return self.apply_dpms_enable();
             }
             Event::RetainCommit { layer } => {
                 layer.validate()?;
@@ -1555,7 +1569,7 @@ impl SessionCore {
                         scene_generation: self.scene_generation,
                     });
                     self.phase = WorkerPhase::Recovering;
-                    let layers = self.visible_layers_ordered();
+                    let layers = self.published_layers();
                     effects.push(Effect::SendHello { epoch, seq, layers });
                     self.release_unreferenced_snapshots(&mut effects, superseded);
                 }
@@ -1716,7 +1730,7 @@ impl SessionCore {
         visible: Vec<Layer>,
         callback_pending: bool,
     ) -> Result<Vec<Effect>, StateError> {
-        if self.lock_active || self.pending_override_scene.is_some() {
+        if self.lock_active || (!self.dpms_off && self.pending_override_scene.is_some()) {
             return Err(StateError::Locked);
         }
         let mut effects = Vec::new();
@@ -1816,12 +1830,14 @@ impl SessionCore {
             && changed_layer.is_some_and(|layer| layer.surface == commits[0].surface))
         .then_some(())
         .and(changed_layer);
-        if callback_pending && self.uncompleted.len() >= MAX_PENDING_CALLBACKS {
+        let blanked = self.dpms_off;
+        if callback_pending && !blanked && self.uncompleted.len() >= MAX_PENDING_CALLBACKS {
             return Err(StateError::PendingCallbacksFull);
         }
         let restoring = self.phase == WorkerPhase::Recovering && self.restore.is_some();
         // Pre-check sequence availability and admission before mutating state.
         let alloc_count = match self.phase {
+            _ if blanked => 0,
             WorkerPhase::Running if visible_changed => 1,
             WorkerPhase::Recovering if restoring => usize::from(callback_pending),
             _ => usize::from(callback_pending && visible_changed),
@@ -1829,7 +1845,8 @@ impl SessionCore {
         if alloc_count > 0 && self.next_seq.checked_add(alloc_count as u64).is_none() {
             return Err(StateError::SequenceExhausted);
         }
-        if self.phase == WorkerPhase::Running
+        if !blanked
+            && self.phase == WorkerPhase::Running
             && visible_changed
             && self.in_flight_len() >= MAX_IN_FLIGHT
         {
@@ -1859,12 +1876,12 @@ impl SessionCore {
         }
         self.visible = desired_keys;
         self.visible_order = desired_order;
-        if visible_changed {
+        if visible_changed && !blanked {
             self.bump_scene_generation()?;
         }
         let generation = self.scene_generation;
         match self.phase {
-            WorkerPhase::Running => {
+            WorkerPhase::Running if !blanked => {
                 if visible_changed {
                     if let Some(layer) = present_only {
                         let seq = self.alloc_seq()?;
@@ -1886,7 +1903,7 @@ impl SessionCore {
                     }
                 }
             }
-            WorkerPhase::Recovering if restoring => {
+            WorkerPhase::Recovering if restoring && !blanked => {
                 if visible_changed {
                     self.queue_recovering_scene(
                         &mut effects,
@@ -1898,7 +1915,7 @@ impl SessionCore {
                 }
             }
             _ => {
-                if callback_pending && visible_changed {
+                if callback_pending && visible_changed && !blanked {
                     let seq = self.alloc_seq()?;
                     self.uncompleted.insert(seq);
                     effects.push(Effect::Committed { seq });
@@ -2107,24 +2124,30 @@ impl SessionCore {
         self.visible = desired_keys;
         self.visible_order = desired_order;
         self.lock_active = false;
-        if visible_changed {
+        let published: Vec<Layer> = if self.dpms_off {
+            self.dpms_layer.into_iter().collect()
+        } else {
+            visible
+        };
+        let publish_changed = visible_changed || self.dpms_off;
+        if publish_changed {
             self.bump_scene_generation()?;
         }
         let generation = self.scene_generation;
         match self.phase {
             WorkerPhase::Running => {
-                if visible_changed {
+                if publish_changed {
                     if self.in_flight_len() >= MAX_IN_FLIGHT {
                         self.queue_pending_scene(
                             true,
-                            &visible,
+                            &published,
                             generation,
                             std::mem::take(&mut carried_callbacks),
                         );
                     } else {
                         self.send_visible_scene(
                             &mut effects,
-                            &visible,
+                            &published,
                             generation,
                             false,
                             &mut carried_callbacks,
@@ -2132,10 +2155,10 @@ impl SessionCore {
                     }
                 }
             }
-            WorkerPhase::Recovering if restoring && visible_changed => {
+            WorkerPhase::Recovering if restoring && publish_changed => {
                 self.queue_recovering_scene(
                     &mut effects,
-                    &visible,
+                    &published,
                     generation,
                     false,
                     &mut carried_callbacks,
@@ -2180,6 +2203,67 @@ impl SessionCore {
             return Ok(());
         };
         self.send_scene_pending(effects, pending)
+    }
+
+    fn queue_override_publish(
+        &mut self,
+        effects: &mut Vec<Effect>,
+        layers: &[Layer],
+        generation: u64,
+    ) -> Result<(), StateError> {
+        match self.phase {
+            WorkerPhase::Running => {
+                if self.in_flight_len() >= MAX_IN_FLIGHT {
+                    self.queue_pending_scene(true, layers, generation, Vec::new());
+                } else {
+                    self.send_visible_scene(effects, layers, generation, false, &mut Vec::new())?;
+                }
+            }
+            WorkerPhase::Recovering if self.restore.is_some() => {
+                self.queue_pending_scene(true, layers, generation, Vec::new());
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn apply_dpms_disable(&mut self, layer: Layer) -> Result<Vec<Effect>, StateError> {
+        layer.validate_output()?;
+        reject_if(self.dpms_off, StateError::InvalidGeometry)?;
+        reject_if(
+            self.scene.contains_key(&layer.surface) || self.lock_keys.contains(&layer.surface),
+            StateError::InvalidGeometry,
+        )?;
+        self.dpms_off = true;
+        let mut effects = Vec::new();
+        if let Some(old) = self
+            .dpms_layer
+            .replace(layer)
+            .filter(|old| old.snapshot != layer.snapshot)
+        {
+            self.release_unreferenced_snapshot(&mut effects, old.snapshot);
+        }
+        if !self.lock_active {
+            self.bump_scene_generation()?;
+            let generation = self.scene_generation;
+            self.queue_override_publish(&mut effects, &[layer], generation)?;
+        }
+        Ok(effects)
+    }
+
+    fn apply_dpms_enable(&mut self) -> Result<Vec<Effect>, StateError> {
+        if !self.dpms_off {
+            return Ok(Vec::new());
+        }
+        self.dpms_off = false;
+        let mut effects = Vec::new();
+        if !self.lock_active {
+            self.bump_scene_generation()?;
+            let generation = self.scene_generation;
+            let layers = self.visible_layers_ordered();
+            self.queue_override_publish(&mut effects, &layers, generation)?;
+        }
+        Ok(effects)
     }
 }
 

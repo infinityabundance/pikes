@@ -385,6 +385,24 @@ impl SessionState {
                 reject_if(parts.next().is_some(), "err usage: omarchy-binds\n")?;
                 self.omarchy_binds_text()
             }
+            Some("omarchy-dpms") => {
+                let [action] = required_args::<1>(
+                    &mut parts,
+                    "err usage: omarchy-dpms enable|disable|toggle\n",
+                )?;
+                let enable = match action {
+                    "enable" => true,
+                    "disable" => false,
+                    "toggle" => self.core.dpms_off,
+                    _ => return Err("err invalid dpms action\n".into()),
+                };
+                self.set_dpms(enable)
+                    .map_err(|message| ControlDispatch::from(format!("err {message}\n")))?;
+                format!(
+                    "ok dpms {}\n",
+                    if self.core.dpms_off { "off" } else { "on" }
+                )
+            }
             Some("omarchy-workspace") => {
                 let [value] = required_args::<1>(&mut parts, "err usage: omarchy-workspace N\n")?;
                 let workspace = parse_workspace(value)?;
@@ -669,7 +687,7 @@ impl SessionState {
                     "err usage: omarchy-end-interaction\n",
                 )?;
                 self.wm_control_ready()?;
-                self.input.end_pointer_interaction();
+                self.input.pointer_interaction.take();
                 "ok wm-end-interaction\n".to_string()
             }
             Some("omarchy-key-state") => {

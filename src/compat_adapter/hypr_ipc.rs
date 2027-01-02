@@ -30,6 +30,12 @@
 //!   `o.workspaces.move_window_to_monitor("l"|"r"|"u"|"d")` (single
 //!   output has no monitor in any direction -> ok no-op, matching the pinned
 //!   Lua `hl.get_monitor(direction)` early return)
+//! * `hl.dsp.dpms({ action = "enable"|"disable"|"toggle"|"on"|"off",
+//!   [monitor = "current"|"<output name>"] })` (omitted/empty action is
+//!   toggle; monitor omitted, `current` or the live output name only; maps to
+//!   `omarchy-dpms enable|disable|toggle`; unknown fields/actions/monitors fail
+//!   closed. Lua `hl.dispatch(hl.dsp.dpms(...))` is not part of the shim's
+//!   runtime dispatch subset.)
 //! * `hl.dsp.focus({ workspace = "<N>" })`
 //! * `hl.dsp.focus({ workspace = "m+1"|"m-1" })` -> authority
 //!   `omarchy-workspace-relative +1|-1`
@@ -344,6 +350,10 @@ pub enum DispatchAction {
         mods: u32,
         keycode: u32,
     },
+    Dpms {
+        action: &'static str,
+        monitor: Option<String>,
+    },
     UniversalPaste,
     LaunchShellLauncher,
     ExecCommand(String),
@@ -456,6 +466,7 @@ impl DispatchAction {
             DispatchAction::SendShortcut { mods, keycode } => {
                 Some(format!("omarchy-key-shortcut {mods} {keycode}"))
             }
+            DispatchAction::Dpms { action, .. } => Some(format!("omarchy-dpms {action}")),
             DispatchAction::UniversalPaste => {
                 Some("omarchy-adapter-action universal_paste".to_string())
             }
@@ -472,10 +483,6 @@ impl DispatchAction {
             DispatchAction::Exit => Some("quit".to_string()),
         }
     }
-}
-
-fn clamp_reserved(value: i64, max: i64) -> i64 {
-    value.clamp(0, max)
 }
 
 fn synthetic_physical_mm(pixels: u32) -> u64 {
@@ -717,10 +724,10 @@ fn monitor_metrics(snapshot: &Snapshot) -> (i64, i64, i64, i64, u64, u64) {
     let height = i64::from(snapshot.output_height);
     let (ux, uy, uw, uh) = snapshot.usable_area;
     (
-        clamp_reserved(i64::from(ux), width),
-        clamp_reserved(i64::from(uy), height),
-        clamp_reserved(width - (i64::from(ux) + i64::from(uw)), width),
-        clamp_reserved(height - (i64::from(uy) + i64::from(uh)), height),
+        i64::from(ux).clamp(0, i64::from(width)),
+        i64::from(uy).clamp(0, i64::from(height)),
+        (i64::from(width) - (i64::from(ux) + i64::from(uw))).clamp(0, i64::from(width)),
+        (i64::from(height) - (i64::from(uy) + i64::from(uh))).clamp(0, i64::from(height)),
         synthetic_physical_mm(snapshot.output_width).max(1),
         synthetic_physical_mm(snapshot.output_height).max(1),
     )
@@ -770,8 +777,8 @@ pub fn monitors_json(snapshot: &Snapshot) -> String {
     let _ = write!(out, ",\"reserved\":[{left},{top},{right},{bottom}]");
     let _ = write!(
         out,
-        ",\"availableModes\":[\"{}x{}@60.00Hz\"],\"dpmsStatus\":true,\"vrr\":false}}]",
-        snapshot.output_width, snapshot.output_height
+        ",\"availableModes\":[\"{}x{}@60.00Hz\"],\"dpmsStatus\":{},\"vrr\":false}}]",
+        snapshot.output_width, snapshot.output_height, snapshot.dpms_status
     );
     out
 }
@@ -788,14 +795,15 @@ pub fn monitors_plain(snapshot: &Snapshot, _all: bool) -> String {
         .map(|entry| format!("special:{} ({})", entry.name, entry.name))
         .unwrap_or_default();
     format!(
-        "Monitor {} (ID 0):\n\t{}x{}@60.00000 at 0x0\n\tdescription: {MONITOR_DESCRIPTION}\n\tmake: Pikes\n\tmodel: Software Headless\n\tphysical size (mm): {physical_width}x{physical_height}\n\tserial: \n\tactive workspace: {} ({})\n\tspecial workspace: {}\n\treserved: {left} {top} {right} {bottom}\n\tscale: {}.0\n\ttransform: 0\n\tfocused: yes\n\tdpmsStatus: 1\n\tvrr: false\n\tdisabled: no\n\tcurrentFormat: XRGB8888\n\tmirrorOf: none\n\n",
+        "Monitor {} (ID 0):\n\t{}x{}@60.00000 at 0x0\n\tdescription: {MONITOR_DESCRIPTION}\n\tmake: Pikes\n\tmodel: Software Headless\n\tphysical size (mm): {physical_width}x{physical_height}\n\tserial: \n\tactive workspace: {} ({})\n\tspecial workspace: {}\n\treserved: {left} {top} {right} {bottom}\n\tscale: {}.0\n\ttransform: 0\n\tfocused: yes\n\tdpmsStatus: {}\n\tvrr: false\n\tdisabled: no\n\tcurrentFormat: XRGB8888\n\tmirrorOf: none\n\n",
         snapshot.output_name,
         snapshot.output_width,
         snapshot.output_height,
         snapshot.workspace,
         snapshot.workspace,
         special,
-        snapshot.output_scale
+        snapshot.output_scale,
+        u8::from(snapshot.dpms_status)
     )
 }
 
@@ -1001,11 +1009,6 @@ fn ordered_windows(snapshot: &Snapshot, by_id: bool) -> Vec<&WindowEntry> {
     ordered
 }
 
-/// Windows ordered by `(workspace, id, key)` for `j/clients`.
-fn sorted_windows(snapshot: &Snapshot) -> Vec<&WindowEntry> {
-    ordered_windows(snapshot, false)
-}
-
 fn push_window_json(
     out: &mut String,
     snapshot: &Snapshot,
@@ -1055,7 +1058,7 @@ fn push_window_json(
 pub fn clients_json(snapshot: &Snapshot) -> String {
     let mut out = String::from("[");
     let mut history = 0u32;
-    for (index, window) in sorted_windows(snapshot).into_iter().enumerate() {
+    for (index, window) in ordered_windows(snapshot, false).into_iter().enumerate() {
         if index > 0 {
             out.push(',');
         }
@@ -2427,6 +2430,21 @@ pub fn parse_dispatch(
             let window = resolve_window_field(&fields, snapshot)?;
             Ok(DispatchAction::AlterZorder { window, top })
         }
+        ["dpms"] => {
+            require_fields(&fields, &[], &["action", "monitor"])?;
+            let action = match fields.get("action").map(expect_str).transpose()? {
+                None | Some("") | Some("toggle") => "toggle",
+                Some("enable" | "on") => "enable",
+                Some("disable" | "off") => "disable",
+                Some(_) => return Err(ERR_UNSUPPORTED),
+            };
+            let monitor = match fields.get("monitor").map(expect_str).transpose()? {
+                None => None,
+                Some(m) if m == "current" || m == snapshot.output_name => Some(m.to_string()),
+                Some(_) => return Err(ERR_UNSUPPORTED),
+            };
+            Ok(DispatchAction::Dpms { action, monitor })
+        }
         ["cursor", "move"] => {
             require_fields(&fields, &["x", "y"], &["x", "y"])?;
             let (x, y) = (expect_int(&fields["x"])?, expect_int(&fields["y"])?);
@@ -2524,7 +2542,7 @@ mod tests {
         out.push_str("focus_app_hex=\nfocus_title_hex=\n");
         out.push_str("pointer_x=-1\npointer_y=-1\n");
         out.push_str(&format!(
-            "locked={}\nlock_phase={}\n",
+            "locked={}\nlock_phase={}\ndpms_status=1\n",
             u8::from(locked),
             if locked { "locked" } else { "unlocked" }
         ));
@@ -2630,6 +2648,7 @@ mod tests {
             pointer_y: -1,
             locked: false,
             lock_phase: "unlocked".to_string(),
+            dpms_status: true,
             wm_layout: "dwindle".to_string(),
             wm_gaps_in: 0,
             wm_gaps_out: 0,
@@ -2871,6 +2890,12 @@ mod tests {
         assert!(
             parse_state_response(&base.replace("keymap_variant=", "keymap_variant=-")).is_err()
         );
+        // DPMS status is required and strictly 0/1.
+        assert!(parse_state_response(&base.replace("dpms_status=1\n", "")).is_err());
+        assert!(parse_state_response(&base.replace("dpms_status=1", "dpms_status=2")).is_err());
+        let dpms_off = parse_state_response(&base.replace("dpms_status=1", "dpms_status=0"))
+            .expect("dpms off state");
+        assert!(!dpms_off.dpms_status);
         // Pointer coordinates are required, signed, bounded and digits-only.
         assert!(parse_state_response(&base.replace("pointer_x=-1\n", "")).is_err());
         assert!(parse_state_response(&base.replace("pointer_y=-1\n", "")).is_err());

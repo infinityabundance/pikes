@@ -721,10 +721,6 @@ impl ControlCommand {
         }
     }
 
-    pub fn is_mutation(&self) -> bool {
-        matches!(self, Self::Apply { .. } | Self::Rollback { .. })
-    }
-
     /// Deterministic JSON request body (without the `control ` prefix) used by
     /// the CLI and documented for external local adapters.
     pub fn render_request_json(&self) -> String {

@@ -257,19 +257,6 @@ pub enum SerialProvenance {
     Notification,
 }
 
-impl SerialProvenance {
-    pub fn is_user_action(self) -> bool {
-        matches!(self, Self::PointerButtonPress | Self::KeyboardKeyPress)
-    }
-
-    pub fn is_clipboard_action(self) -> bool {
-        matches!(
-            self,
-            Self::PointerButtonPress | Self::KeyboardKeyPress | Self::KeyboardKeyRelease
-        )
-    }
-}
-
 /// One bounded authorization grant bound to the delivering connection/surface
 /// and seat token. Popup grabs consume it strictly once (consuming either
 /// member of a paired key press/release action invalidates both); selection
@@ -431,12 +418,12 @@ pub struct InputState {
     /// Pointer buttons whose press was consumed by a WM binding or border
     /// resize grab; their release is swallowed to keep client button state
     /// paired and clean.
-    consumed_pointer_buttons: BTreeSet<u32>,
+    pub(crate) consumed_pointer_buttons: BTreeSet<u32>,
     /// Active interactive pointer move/resize, if any.
     pub pointer_interaction: Option<PointerInteraction>,
     /// Mapped xdg_toplevel geometry. The `BTreeMap` key order matches the
     /// unmanaged software compositor's bottom-to-top layer order.
-    toplevels: BTreeMap<SurfaceKey, HierarchyInputSurface>,
+    pub(crate) toplevels: BTreeMap<SurfaceKey, HierarchyInputSurface>,
     /// Explicit bottom-to-top toplevel stacking order for pointer hit-testing:
     /// ascending `SurfaceKey` in unmanaged mode, WM stacking order in `--wm`.
     toplevel_order: Vec<SurfaceKey>,
@@ -862,12 +849,15 @@ impl InputState {
         });
         let paired_release = grant.provenance == SerialProvenance::KeyboardKeyRelease
             && paired.is_some_and(|other| other.selection_uses == 0);
-        if !grant.provenance.is_user_action() && !paired_release {
+        let user_action = matches!(
+            grant.provenance,
+            SerialProvenance::PointerButtonPress | SerialProvenance::KeyboardKeyPress
+        );
+        if !user_action && !paired_release {
             return Err(SerialAuthError::NotUserAction);
         }
         if grant.selection_uses != 0
-            || (grant.provenance.is_user_action()
-                && paired.is_some_and(|other| other.selection_uses != 0))
+            || (user_action && paired.is_some_and(|other| other.selection_uses != 0))
         {
             return Err(SerialAuthError::Unknown);
         }
@@ -908,7 +898,13 @@ impl InputState {
             return Err(SerialAuthError::WrongConnection);
         }
         reject_if(grant.seat != seat, SerialAuthError::WrongSeat)?;
-        if !grant.provenance.is_clipboard_action()
+        let clipboard_action = matches!(
+            grant.provenance,
+            SerialProvenance::PointerButtonPress
+                | SerialProvenance::KeyboardKeyPress
+                | SerialProvenance::KeyboardKeyRelease
+        );
+        if !clipboard_action
             && (grant.provenance != SerialProvenance::FocusEnterClipboard
                 || self.keyboard_focus != Some(focused)
                 || grant.surface != focused)
@@ -946,17 +942,6 @@ impl InputState {
         &self.buttons_down
     }
 
-    pub fn pointer_interaction_mut(&mut self) -> Option<&mut PointerInteraction> {
-        self.pointer_interaction.as_mut()
-    }
-    pub fn set_pointer_interaction(&mut self, interaction: PointerInteraction) {
-        self.pointer_interaction = Some(interaction);
-    }
-
-    pub fn end_pointer_interaction(&mut self) -> Option<PointerInteraction> {
-        self.pointer_interaction.take()
-    }
-
     pub fn cancel_pointer_interaction_for(&mut self, surface: SurfaceKey) -> bool {
         if self
             .pointer_interaction
@@ -977,18 +962,6 @@ impl InputState {
         }
         self.consumed_pointer_buttons.insert(button);
         true
-    }
-
-    pub fn take_consumed_pointer_button(&mut self, button: u32) -> bool {
-        self.consumed_pointer_buttons.remove(&button)
-    }
-
-    pub fn toplevel_surfaces(&self) -> Vec<SurfaceKey> {
-        self.toplevels.keys().copied().collect()
-    }
-
-    pub fn toplevel_rect(&self, surface: SurfaceKey) -> Option<InputRect> {
-        self.toplevels.get(&surface).map(|entry| entry.rect)
     }
 
     /// Surface-local pointer coordinates for a focused surface.
@@ -1081,10 +1054,6 @@ impl InputState {
     /// grab restricts focus to its mapped whitelist; otherwise top/overlay
     /// exclusive layer surfaces win (topmost first), then an authority-focused
     /// `on_demand` layer surface, then the regular toplevel focus.
-    fn effective_keyboard_focus(&self) -> Option<SurfaceKey> {
-        self.effective_keyboard_focus_with(self.toplevel_keyboard_focus)
-    }
-
     fn effective_keyboard_focus_with(
         &self,
         toplevel_focus: Option<SurfaceKey>,
@@ -1092,7 +1061,7 @@ impl InputState {
         self.effective_keyboard_focus_with_lock(toplevel_focus, self.lock_active)
     }
 
-    fn effective_keyboard_focus_with_lock(
+    pub(crate) fn effective_keyboard_focus_with_lock(
         &self,
         toplevel_focus: Option<SurfaceKey>,
         lock_active: bool,
@@ -1129,14 +1098,6 @@ impl InputState {
     /// that same window).
     pub fn focused_window_for(&self, window: Option<SurfaceKey>) -> Option<SurfaceKey> {
         self.effective_keyboard_focus_with(window)
-            .filter(|focus| Some(*focus) == window)
-    }
-
-    /// Post-unlock ordinary focus preview used while building the restored
-    /// UnlockScene: layer/popup/grab precedence applies but lock routing is
-    /// ignored (the lock input state is released in the same transition).
-    pub fn focused_window_unlocked_for(&self, window: Option<SurfaceKey>) -> Option<SurfaceKey> {
-        self.effective_keyboard_focus_with_lock(window, false)
             .filter(|focus| Some(*focus) == window)
     }
 
@@ -1191,7 +1152,7 @@ impl InputState {
 
     fn update_keyboard_focus(&mut self, delta: &mut InputDelta) {
         let old = self.keyboard_focus;
-        let new = self.effective_keyboard_focus();
+        let new = self.effective_keyboard_focus_with(self.toplevel_keyboard_focus);
         self.keyboard_focus = new;
         if old != new {
             delta.keyboard_leave = old;
@@ -1303,7 +1264,7 @@ impl InputState {
     /// Topmost mapped interactive surface containing output-space `(x, y)`.
     /// Stacking order: overlay > top > regular toplevels > bottom > background;
     /// within a layer, authority insertion order (last is on top).
-    fn hit_test(&self, x: i32, y: i32) -> Option<SurfaceKey> {
+    pub(crate) fn hit_test(&self, x: i32, y: i32) -> Option<SurfaceKey> {
         if x < 0 || y < 0 || x >= self.output_width as i32 || y >= self.output_height as i32 {
             return None;
         }
@@ -1339,13 +1300,6 @@ impl InputState {
             return Some(surface);
         }
         self.hit_test_layers(x, y, false)
-    }
-
-    /// Read-only hit test at an output-space point using the current
-    /// lock/grab/layer/hierarchy/toplevel state. Used by authorized target-bound
-    /// input to reject occluded or redirecting targets before any state change.
-    pub fn hit_test_at(&self, x: i32, y: i32) -> Option<SurfaceKey> {
-        self.hit_test(x, y)
     }
 
     fn pointer_delta(
@@ -2412,8 +2366,9 @@ mod tests {
         let delta = input.sync_wm_toplevels(&[hsurf(a, left), hsurf(b, right)], Some(b));
         assert_eq!(delta.keyboard_enter, Some(b));
         assert_eq!(input.keyboard_focus, Some(b));
-        assert_eq!(input.toplevel_surfaces(), vec![a, b]);
-        assert_eq!(input.toplevel_rect(b), Some(right));
+        let surfaces: Vec<SurfaceKey> = input.toplevels.keys().copied().collect();
+        assert_eq!(surfaces, vec![a, b]);
+        assert_eq!(input.toplevels.get(&b).map(|entry| entry.rect), Some(right));
 
         // Pointer hit-testing uses tile rects, with surface-local coordinates.
         let delta = input.move_pointer(200, 10).unwrap();
@@ -2437,7 +2392,7 @@ mod tests {
             "tile geometry change moves pointer local"
         );
         assert_eq!(input.keyboard_focus, Some(a));
-        assert_eq!(input.toplevel_surfaces(), vec![a]);
+        assert_eq!(input.toplevels.keys().copied().collect::<Vec<_>>(), vec![a]);
         let delta = input.sync_wm_toplevels(&[hsurf(a, full)], None);
         assert_eq!(delta.keyboard_leave, Some(a));
         assert_eq!(delta.keyboard_enter, None);

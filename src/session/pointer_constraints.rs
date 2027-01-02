@@ -91,7 +91,7 @@ const MAX_POINTER_CONSTRAINTS_PER_CONNECTION: usize = 8;
 
 #[derive(Default)]
 pub(crate) struct PointerConstraintsState {
-    records: Vec<ConstraintRecord>,
+    pub(super) records: Vec<ConstraintRecord>,
     /// Raw absolute input position tracked while a constraint is active.
     raw: Option<(i32, i32)>,
 }
@@ -136,7 +136,7 @@ impl ConstraintResource {
 
 connection_owned!(ConstraintRecord);
 
-struct ConstraintRecord {
+pub(super) struct ConstraintRecord {
     resource: ConstraintResource,
     connection: ConnectionId,
     pointer_id: ObjectId,
@@ -150,7 +150,7 @@ struct ConstraintRecord {
     /// Double-buffered cursor hint applied on commit (stored, never warped).
     hint: Option<(i32, i32)>,
     pending_hint: Option<(i32, i32)>,
-    active: bool,
+    pub(super) active: bool,
     defunct: bool,
 }
 

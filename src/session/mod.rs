@@ -158,6 +158,11 @@ const SECURE_BLANK_SURFACE: SurfaceKey = SurfaceKey {
     connection: ConnectionId(0),
     surface: 0,
 };
+/// Reserved authority-owned surface key for the DPMS blank layer.
+const DPMS_BLANK_SURFACE: SurfaceKey = SurfaceKey {
+    connection: ConnectionId(0),
+    surface: 1,
+};
 const DEFAULT_RETIRE_GRACE_MS: u64 = 3000;
 /// Maximum retired worker processes kept in the non-blocking quarantine list.
 /// A worker is quarantined (and its epoch/resources pinned) from retirement
@@ -1215,6 +1220,7 @@ pub struct SessionState {
     lock_required_generation: u64,
     lock_retain_on_loss: bool,
     secure_blank_layer: Option<Layer>,
+    dpms_blank_layer: Option<Layer>,
     pre_lock_wm_focus: Option<SurfaceKey>,
     lock_rejected_requests: u64,
     lock_rejected_unauthorized: u64,
@@ -1482,16 +1488,13 @@ impl SessionState {
     }
 
     fn record_journal_at(&mut self, epoch: u64, event: JournalEvent) {
-        let generation = self.state_generation;
-        let layout_generation = self.layout_generation;
-        let presentation_seq = self.core.presented_seq;
-        self.journal.record_full(
-            epoch,
-            generation,
-            layout_generation,
-            presentation_seq,
-            event,
+        let (generation, layout, seq) = (
+            self.state_generation,
+            self.layout_generation,
+            self.core.presented_seq,
         );
+        self.journal
+            .record_full(epoch, generation, layout, seq, event);
     }
 
     fn bump_state_generation(&mut self) {
@@ -1583,13 +1586,17 @@ impl SessionState {
         }
     }
 
-    /// Outputs with a committed matching lock surface (protocol evidence only;
-    /// this does not assert that a secure lock frame has been presented).
-    pub(super) fn lock_outputs_committed(&self) -> usize {
-        self.lock_outputs
-            .values()
-            .filter(|output| output.committed)
-            .count()
+    /// Outputs with a committed matching lock surface and outputs whose
+    /// secure lock presentation is verified by authoritative evidence for the
+    /// current worker epoch (never the committed-only count).
+    pub(super) fn lock_output_counts(&self) -> (usize, usize) {
+        let mut committed = 0;
+        let mut verified = 0;
+        for output in self.lock_outputs.values() {
+            committed += usize::from(output.committed);
+            verified += usize::from(self.lock_output_secure_verified(output));
+        }
+        (committed, verified)
     }
 
     /// Authoritative secure-presentation evidence for one output: the lock is
@@ -1607,15 +1614,6 @@ impl SessionState {
             && self.lock_required_generation > 0
             && self.core.scene_acked_generation >= self.lock_required_generation
             && self.lock_surface_records.contains_key(&output.surface_id)
-    }
-
-    /// Outputs whose secure lock presentation is verified by authoritative
-    /// evidence for the current worker epoch (never the committed-only count).
-    pub(super) fn lock_outputs_secure_verified(&self) -> usize {
-        self.lock_outputs
-            .values()
-            .filter(|output| self.lock_output_secure_verified(output))
-            .count()
     }
 
     #[cfg(feature = "lab-hooks")]
@@ -2025,6 +2023,14 @@ impl SessionState {
     /// Apply arena ownership and shadow-order effects for a message at enqueue
     /// (or direct-send completion) time so queued arena references pin their
     /// slots before the socket write succeeds.
+    fn mark_sent_epochs(&mut self, epoch: u64, snapshots: impl Iterator<Item = SnapshotId>) {
+        for snapshot in snapshots {
+            if let Some(entry) = self.snapshots.get_mut(&snapshot) {
+                entry.sent_epochs.insert(epoch);
+            }
+        }
+    }
+
     fn apply_worker_state_effect(&mut self, epoch: u64, effect: &WorkerStateEffect) {
         match effect {
             WorkerStateEffect::None => return,
@@ -2040,9 +2046,7 @@ impl SessionState {
                 surface,
                 offset,
             } => {
-                if let Some(entry) = self.snapshots.get_mut(snapshot) {
-                    entry.sent_epochs.insert(epoch);
-                }
+                self.mark_sent_epochs(epoch, std::iter::once(*snapshot));
                 self.worker.shadow.push(
                     *seq,
                     WorkerOpKind::Present {
@@ -2051,29 +2055,19 @@ impl SessionState {
                     },
                 );
             }
-            WorkerStateEffect::HelloArena { seq, layers } => {
-                for (snapshot, _, _) in layers {
-                    if let Some(entry) = self.snapshots.get_mut(snapshot) {
-                        entry.sent_epochs.insert(epoch);
-                    }
-                }
+            WorkerStateEffect::HelloArena { seq, layers }
+            | WorkerStateEffect::SceneArena { seq, layers } => {
+                self.mark_sent_epochs(epoch, layers.iter().map(|(snapshot, _, _)| *snapshot));
                 let pairs = layers
                     .iter()
                     .map(|(_, surface, offset)| (*surface, *offset))
                     .collect();
-                self.worker.shadow.push(*seq, WorkerOpKind::Hello(pairs));
-            }
-            WorkerStateEffect::SceneArena { seq, layers } => {
-                for (snapshot, _, _) in layers {
-                    if let Some(entry) = self.snapshots.get_mut(snapshot) {
-                        entry.sent_epochs.insert(epoch);
-                    }
-                }
-                let pairs = layers
-                    .iter()
-                    .map(|(_, surface, offset)| (*surface, *offset))
-                    .collect();
-                self.worker.shadow.push(*seq, WorkerOpKind::Scene(pairs));
+                let kind = if matches!(effect, WorkerStateEffect::HelloArena { .. }) {
+                    WorkerOpKind::Hello(pairs)
+                } else {
+                    WorkerOpKind::Scene(pairs)
+                };
+                self.worker.shadow.push(*seq, kind);
             }
             WorkerStateEffect::Remove {
                 seq,
@@ -2091,11 +2085,7 @@ impl SessionState {
                 snapshots,
                 offsets,
             } => {
-                for snapshot in snapshots {
-                    if let Some(entry) = self.snapshots.get_mut(snapshot) {
-                        entry.sent_epochs.insert(epoch);
-                    }
-                }
+                self.mark_sent_epochs(epoch, snapshots.iter().copied());
                 self.worker
                     .shadow
                     .capture_offsets
@@ -2372,12 +2362,34 @@ impl SessionState {
         })
     }
 
+    fn arena_layers(
+        &mut self,
+        layers: &[Layer],
+        layer_metas: &[LayerMeta],
+        what: &str,
+    ) -> Option<(Vec<ArenaLayer>, Vec<(SnapshotId, SurfaceKey, u64)>)> {
+        let mut metas = Vec::with_capacity(layers.len());
+        let mut bookkeeping = Vec::with_capacity(layers.len());
+        for (layer, meta) in layers.iter().zip(layer_metas) {
+            let Some((offset, _alloc_len, len)) =
+                self.snapshots.get(&layer.snapshot).and_then(|e| e.arena())
+            else {
+                self.set_last_error(format!("{what} references non-arena snapshot"));
+                return None;
+            };
+            metas.push(ArenaLayer {
+                meta: *meta,
+                offset: offset as u64,
+                len: len as u64,
+            });
+            bookkeeping.push((layer.snapshot, layer.surface, offset as u64));
+        }
+        Some((metas, bookkeeping))
+    }
+
     fn send_hello(&mut self, epoch: WorkerEpoch, seq: u64, layers: Vec<Layer>) -> bool {
         if epoch != self.core.epoch {
             return true;
-        }
-        if self.config.snapshot_transport == SnapshotTransport::Arena {
-            return self.send_hello_arena(epoch, seq, &layers);
         }
         let mut metas = Vec::with_capacity(layers.len());
         for (index, layer) in layers.iter().enumerate() {
@@ -2390,6 +2402,9 @@ impl SessionState {
         if self.worker.ipc.is_none() {
             self.set_last_error("hello without worker ipc");
             return false;
+        }
+        if self.config.snapshot_transport == SnapshotTransport::Arena {
+            return self.send_hello_arena(epoch, seq, &layers, &metas);
         }
         let snapshot_ids: Vec<SnapshotId> = layers.iter().map(|l| l.snapshot).collect();
         if snapshot_files(&self.snapshots, &snapshot_ids, false).len() != metas.len() {
@@ -2460,22 +2475,9 @@ impl SessionState {
     fn send_scene_arena(&mut self, seq: u64, layers: &[Layer]) -> bool {
         let epoch = self.core.epoch.0;
         let (layer_metas, damage) = self.scene_metas_and_damage(layers);
-        let mut metas = Vec::with_capacity(layers.len());
-        let mut bookkeeping = Vec::with_capacity(layers.len());
-        for (index, layer) in layers.iter().enumerate() {
-            let Some((offset, _alloc_len, len)) =
-                self.snapshots.get(&layer.snapshot).and_then(|e| e.arena())
-            else {
-                self.set_last_error("scene references non-arena snapshot");
-                return false;
-            };
-            metas.push(ArenaLayer {
-                meta: layer_metas[index],
-                offset: offset as u64,
-                len: len as u64,
-            });
-            bookkeeping.push((layer.snapshot, layer.surface, offset as u64));
-        }
+        let Some((metas, bookkeeping)) = self.arena_layers(layers, &layer_metas, "scene") else {
+            return false;
+        };
         let sent_metas: Vec<LayerMeta> = metas.iter().map(|layer| layer.meta).collect();
         let message = Message::SceneArena {
             epoch,
@@ -2492,31 +2494,16 @@ impl SessionState {
         })
     }
 
-    fn send_hello_arena(&mut self, epoch: WorkerEpoch, seq: u64, layers: &[Layer]) -> bool {
-        let mut metas = Vec::with_capacity(layers.len());
-        let mut arena_bookkeeping = Vec::with_capacity(layers.len());
-        for (index, layer) in layers.iter().enumerate() {
-            if !self.snapshots.contains_key(&layer.snapshot) {
-                self.set_last_error("hello references missing snapshot");
-                return false;
-            }
-            let Some((offset, _alloc_len, len)) =
-                self.snapshots.get(&layer.snapshot).and_then(|e| e.arena())
-            else {
-                self.set_last_error("hello references non-arena snapshot");
-                return false;
-            };
-            metas.push(ArenaLayer {
-                meta: layer_meta_of(layer, index as u32),
-                offset: offset as u64,
-                len: len as u64,
-            });
-            arena_bookkeeping.push((layer.snapshot, layer.surface, offset as u64));
-        }
-        if self.worker.ipc.is_none() {
-            self.set_last_error("hello without worker ipc");
+    fn send_hello_arena(
+        &mut self,
+        epoch: WorkerEpoch,
+        seq: u64,
+        layers: &[Layer],
+        layer_metas: &[LayerMeta],
+    ) -> bool {
+        let Some((metas, bookkeeping)) = self.arena_layers(layers, layer_metas, "hello") else {
             return false;
-        }
+        };
         let sent_metas: Vec<LayerMeta> = metas.iter().map(|layer| layer.meta).collect();
         let message = Message::HelloArena {
             epoch: epoch.0,
@@ -2525,7 +2512,7 @@ impl SessionState {
         };
         let effect = WorkerStateEffect::HelloArena {
             seq,
-            layers: arena_bookkeeping,
+            layers: bookkeeping,
         };
         self.send_worker_message(message, effect, "hello arena", |this| {
             this.note_sent_scene(&sent_metas)
@@ -3662,44 +3649,71 @@ impl SessionState {
             )
     }
 
-    fn ensure_secure_blank_layer(&mut self) -> Option<Layer> {
-        if let Some(layer) = self.secure_blank_layer {
-            return Some(layer);
-        }
+    fn internal_solid_layer(&mut self, surface: SurfaceKey) -> Option<Layer> {
         match self.create_internal_solid_snapshot(
             self.config.output_width,
             self.config.output_height,
             SECURE_BLANK_COLOR,
         ) {
-            Ok((snapshot, width, height)) => {
-                let layer = Layer {
-                    surface: SECURE_BLANK_SURFACE,
-                    snapshot,
-                    generation: 1,
-                    width,
-                    height,
-                    x: 0,
-                    y: 0,
-                    tile_width: self.config.output_width,
-                    tile_height: self.config.output_height,
-                    format: PixelFormat::Xrgb8888,
-                    border: BorderStyle::default(),
-                    src_x: 0,
-                    src_y: 0,
-                    src_width: 0,
-                    src_height: 0,
-                    clip: ClipRect::NONE,
-                    dim: 0,
-                    opacity: MAX_WINDOW_OPACITY_MILLI,
-                };
-                self.secure_blank_layer = Some(layer);
-                Some(layer)
-            }
+            Ok((snapshot, width, height)) => Some(Layer {
+                surface,
+                snapshot,
+                generation: 1,
+                width,
+                height,
+                x: 0,
+                y: 0,
+                tile_width: self.config.output_width,
+                tile_height: self.config.output_height,
+                format: PixelFormat::Xrgb8888,
+                border: BorderStyle::default(),
+                src_x: 0,
+                src_y: 0,
+                src_width: 0,
+                src_height: 0,
+                clip: ClipRect::NONE,
+                dim: 0,
+                opacity: MAX_WINDOW_OPACITY_MILLI,
+            }),
             Err(err) => {
-                self.set_last_error(format!("secure blank snapshot failed: {err}"));
+                self.set_last_error(format!("internal solid snapshot failed: {err}"));
                 None
             }
         }
+    }
+
+    fn ensure_secure_blank_layer(&mut self) -> Option<Layer> {
+        if let Some(layer) = self.secure_blank_layer {
+            return Some(layer);
+        }
+        let layer = self.internal_solid_layer(SECURE_BLANK_SURFACE)?;
+        self.secure_blank_layer = Some(layer);
+        Some(layer)
+    }
+
+    pub(super) fn set_dpms(&mut self, enable: bool) -> Result<(), String> {
+        if enable == !self.core.dpms_off {
+            return Ok(());
+        }
+        let effects = if enable {
+            self.core.reduce(Event::DpmsEnable)
+        } else {
+            let layer = match self.dpms_blank_layer {
+                Some(layer) => layer,
+                None => {
+                    let layer = self
+                        .internal_solid_layer(DPMS_BLANK_SURFACE)
+                        .ok_or_else(|| "dpms snapshot failed".to_string())?;
+                    self.dpms_blank_layer = Some(layer);
+                    layer
+                }
+            };
+            self.core.reduce(Event::DpmsDisable { layer })
+        }
+        .map_err(|err| format!("dpms state rejected: {err:?}"))?;
+        self.apply_effects(effects, 0);
+        self.bump_state_generation();
+        Ok(())
     }
 
     fn lock_visible_layers(&self, override_layer: Option<Layer>) -> Vec<Layer> {
@@ -3849,10 +3863,7 @@ impl SessionState {
         }
     }
 
-    pub(super) fn begin_session_lock(&mut self, lock: &ExtSessionLockV1, connection: ConnectionId) {
-        if self.lock_phase != SessionLockPhase::Unlocked {
-            return;
-        }
+    fn install_lock_owner(&mut self, lock: &ExtSessionLockV1, connection: ConnectionId) {
         self.lock_phase = SessionLockPhase::Engaging;
         self.lock_owner_connection = Some(connection);
         self.lock_owner_object = Some(lock.id());
@@ -3865,6 +3876,40 @@ impl SessionState {
         self.lock_content_order.clear();
         self.lock_outputs.clear();
         self.lock_surface_records.clear();
+    }
+
+    fn blank_and_fence_for_lock(&mut self) -> Option<Layer> {
+        let blank = self.ensure_secure_blank_layer();
+        if self.needs_lock_fence() {
+            self.fence_worker_for_lock();
+        }
+        blank
+    }
+
+    fn present_lock_scene(
+        &mut self,
+        blank: Option<Layer>,
+        visible: Vec<Layer>,
+        what: &str,
+        empty_what: &str,
+        event: crate::core::journal::LockEventKind,
+        connection: ConnectionId,
+        count: u32,
+    ) {
+        let effects = self.lock_scene_effects(blank, visible, what, empty_what);
+        self.lock_required_generation = self.core.scene_generation;
+        self.bump_state_generation();
+        self.bump_layout_generation();
+        self.record_lock_journal(event, connection.0, count);
+        self.apply_effects(effects, 0);
+        self.maybe_confirm_lock();
+    }
+
+    pub(super) fn begin_session_lock(&mut self, lock: &ExtSessionLockV1, connection: ConnectionId) {
+        if self.lock_phase != SessionLockPhase::Unlocked {
+            return;
+        }
+        self.install_lock_owner(lock, connection);
         self.pre_lock_wm_focus = self.wm.focused();
         self.cancel_pending_target_for_lock();
         self.cancel_pending_maps_for_lock();
@@ -3872,26 +3917,20 @@ impl SessionState {
         let _ = self.dismiss_all_popups();
         // Immediately suppress ordinary input routing and emit leave events.
         self.set_lock_input_active(true);
-        let blank = self.ensure_secure_blank_layer();
         // Evaluate fence against the pre-lock worker state before sending a lock
         // scene, then retire/kill the old epoch if it could still publish
         // unlocked content.
-        let fence = self.needs_lock_fence();
-        if fence {
-            self.fence_worker_for_lock();
-        }
+        let blank = self.blank_and_fence_for_lock();
         let visible = self.lock_visible_layers(None);
-        let effects = self.lock_scene_effects(blank, visible, "lock scene", "empty lock scene");
-        self.lock_required_generation = self.core.scene_generation;
-        self.bump_state_generation();
-        self.bump_layout_generation();
-        self.record_lock_journal(
+        self.present_lock_scene(
+            blank,
+            visible,
+            "lock scene",
+            "empty lock scene",
             crate::core::journal::LockEventKind::Requested,
-            connection.0,
+            connection,
             0,
         );
-        self.apply_effects(effects, 0);
-        self.maybe_confirm_lock();
     }
 
     pub(super) fn register_lock_surface(
@@ -4206,44 +4245,23 @@ impl SessionState {
         if self.lock_phase != SessionLockPhase::Lost {
             return;
         }
-        self.lock_content_order.clear();
-        self.lock_outputs.clear();
-        self.lock_surface_records.clear();
-        self.lock_lost_owner_connection = None;
-        self.lock_takeover_challenges.clear();
-        self.lock_takeover_authorizations.clear();
-        self.lock_phase = SessionLockPhase::Engaging;
-        self.lock_owner_connection = Some(connection);
-        self.lock_owner_object = Some(lock.id());
-        self.lock_owner = Some(lock.clone());
-        self.lock_required_generation = 0;
-        self.lock_retain_on_loss = false;
+        self.install_lock_owner(lock, connection);
         self.capture_fail_on_lock();
         // Input isolation was already active in Lost; keep it active.
         self.set_lock_input_active(true);
-        let blank = self.ensure_secure_blank_layer();
-        let fence = self.needs_lock_fence();
-        if fence {
-            self.fence_worker_for_lock();
-        }
+        let blank = self.blank_and_fence_for_lock();
         let visible: Vec<Layer> = blank.into_iter().collect();
-        let effects = self.lock_scene_effects(
+        self.lock_takeovers = self.lock_takeovers.saturating_add(1);
+        let count = self.lock_takeovers.min(u32::MAX as u64) as u32;
+        self.present_lock_scene(
             blank,
             visible,
             "takeover lock scene",
             "takeover empty scene",
-        );
-        self.lock_required_generation = self.core.scene_generation;
-        self.lock_takeovers = self.lock_takeovers.saturating_add(1);
-        self.bump_state_generation();
-        self.bump_layout_generation();
-        self.record_lock_journal(
             crate::core::journal::LockEventKind::TakeoverStarted,
-            connection.0,
-            self.lock_takeovers.min(u32::MAX as u64) as u32,
+            connection,
+            count,
         );
-        self.apply_effects(effects, 0);
-        self.maybe_confirm_lock();
     }
 
     pub(super) fn handle_lock_owner_lost(&mut self, connection: ConnectionId, retain: bool) {
@@ -5280,7 +5298,7 @@ impl SessionState {
         if self.adapter.has_pending_lines() {
             consider(now);
         }
-        if let Some(deadline) = self.adapter.repeat_deadline() {
+        if let Some(deadline) = self.adapter.repeat.iter().map(|entry| entry.2).min() {
             consider(deadline);
         }
         if let Some(deadline) = self.adapter_key_next_deadline() {
@@ -5947,6 +5965,7 @@ pub fn run_session(mut config: SessionConfig) -> Result<(), String> {
         lock_takeover_authorizations: Vec::new(),
         lock_unlock_preview: false,
         secure_blank_layer: None,
+        dpms_blank_layer: None,
         pre_lock_wm_focus: None,
         lock_rejected_requests: 0,
         lock_rejected_unauthorized: 0,
@@ -6122,11 +6141,12 @@ pub fn run_session(mut config: SessionConfig) -> Result<(), String> {
                 }
                 pfds.push(PollFd::new(&state.ctl_listener, PollFlags::IN));
                 targets.push(PollTarget::Control);
-                if let Some(listener) = state.adapter.listener_ref() {
+                if let Some(listener) = state.adapter.listener.as_ref() {
                     pfds.push(PollFd::new(listener, PollFlags::IN));
                     targets.push(PollTarget::AdapterAccept);
                 }
-                if let Some(stream) = state.adapter.connection_ref() {
+                let stream = state.adapter.connection.as_ref().map(|conn| &conn.stream);
+                if let Some(stream) = stream {
                     let flags = if state.adapter.wants_write() {
                         PollFlags::IN | PollFlags::OUT
                     } else {
@@ -6562,6 +6582,7 @@ mod tests {
             lock_takeover_authorizations: Vec::new(),
             lock_unlock_preview: false,
             secure_blank_layer: None,
+            dpms_blank_layer: None,
             pre_lock_wm_focus: None,
             lock_rejected_requests: 0,
             lock_rejected_unauthorized: 0,

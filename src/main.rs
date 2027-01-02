@@ -151,15 +151,26 @@ fn report_cli(name: &str, result: Result<(String, u8), String>) -> ExitCode {
     }
 }
 
-#[cfg(feature = "lock-fixture")]
-fn run_lock_client_command(args: &[String]) -> Result<(), String> {
-    lock_fixture::run_lock_client(args)
+macro_rules! feature_cli {
+    ($feature:literal, $error:literal, $name:ident, $call:path) => {
+        #[cfg(feature = $feature)]
+        fn $name(args: &[String]) -> Result<(), String> {
+            $call(args)
+        }
+
+        #[cfg(not(feature = $feature))]
+        fn $name(_args: &[String]) -> Result<(), String> {
+            Err($error.to_string())
+        }
+    };
 }
 
-#[cfg(not(feature = "lock-fixture"))]
-fn run_lock_client_command(_args: &[String]) -> Result<(), String> {
-    Err("this binary was built without the lock-fixture feature".to_string())
-}
+feature_cli!(
+    "lock-fixture",
+    "this binary was built without the lock-fixture feature",
+    run_lock_client_command,
+    lock_fixture::run_lock_client
+);
 
 fn take_value(args: &[String], i: &mut usize, flag: &str) -> Result<String, String> {
     *i += 1;
@@ -672,35 +683,24 @@ fn run_nested_worker(
     )
 }
 
-#[cfg(feature = "nested-court")]
-fn run_nested_court_command(args: &[String]) -> Result<(), String> {
-    pikes::backend::nested_court::run_court_cli(args)
-}
-
-#[cfg(not(feature = "nested-court"))]
-fn run_nested_court_command(_args: &[String]) -> Result<(), String> {
-    Err("nested-court requires the nested-court feature".to_string())
-}
-
-#[cfg(feature = "nested-court")]
-fn run_nested_input_command(args: &[String]) -> Result<(), String> {
-    pikes::backend::nested_input::run_cli(args)
-}
-
-#[cfg(not(feature = "nested-court"))]
-fn run_nested_input_command(_args: &[String]) -> Result<(), String> {
-    Err("nested-input requires the nested-court feature".to_string())
-}
-
-#[cfg(feature = "nested-court")]
-fn run_nested_bench_command(args: &[String]) -> Result<(), String> {
-    pikes::backend::nested_bench::run_bench_cli(args)
-}
-
-#[cfg(not(feature = "nested-court"))]
-fn run_nested_bench_command(_args: &[String]) -> Result<(), String> {
-    Err("nested-bench requires the nested-court feature".to_string())
-}
+feature_cli!(
+    "nested-court",
+    "nested-court requires the nested-court feature",
+    run_nested_court_command,
+    pikes::backend::nested_court::run_court_cli
+);
+feature_cli!(
+    "nested-court",
+    "nested-input requires the nested-court feature",
+    run_nested_input_command,
+    pikes::backend::nested_input::run_cli
+);
+feature_cli!(
+    "nested-court",
+    "nested-bench requires the nested-court feature",
+    run_nested_bench_command,
+    pikes::backend::nested_bench::run_bench_cli
+);
 
 fn run_egl_caps_command(args: &[String]) -> Result<(), String> {
     if let Some(extra) = args.first() {
@@ -777,185 +777,96 @@ fn run_drm_probe_command(args: &[String]) -> Result<(), String> {
     }
 }
 
-fn run_drm_court_run_command(args: &[String]) -> Result<(), String> {
-    #[cfg(feature = "drm-court")]
-    {
-        pikes::backend::drm_court::run_court_cli(args)
-    }
-    #[cfg(not(feature = "drm-court"))]
-    {
-        let _ = args;
-        Err("drm-court-run requires the drm-court feature".to_string())
-    }
-}
-
-fn run_drm_court_worker_command(args: &[String]) -> Result<(), String> {
-    #[cfg(feature = "drm-court")]
-    {
-        pikes::backend::drm_court::run_worker_cli(args)
-    }
-    #[cfg(not(feature = "drm-court"))]
-    {
-        let _ = args;
-        Err("drm-court-worker requires the drm-court feature".to_string())
-    }
-}
-
-fn run_drm_smithay_seam_command(args: &[String]) -> Result<(), String> {
-    #[cfg(feature = "drm-smithay-seam")]
-    {
-        pikes::backend::drm_smithay_seam::run_seam_cli(args)
-    }
-    #[cfg(not(feature = "drm-smithay-seam"))]
-    {
-        let _ = args;
-        Err("drm-smithay-seam requires the drm-smithay-seam feature".to_string())
-    }
-}
-
-fn run_drm_smithay_seam_worker_command(args: &[String]) -> Result<(), String> {
-    #[cfg(feature = "drm-smithay-seam")]
-    {
-        pikes::backend::drm_smithay_seam::run_worker_cli(args)
-    }
-    #[cfg(not(feature = "drm-smithay-seam"))]
-    {
-        let _ = args;
-        Err("drm-smithay-seam-worker requires the drm-smithay-seam feature".to_string())
-    }
-}
-
-fn run_drm_session_court_command(args: &[String]) -> Result<(), String> {
-    #[cfg(feature = "drm-session-court")]
-    {
-        pikes::backend::drm_session_court::run_court_cli(args)
-    }
-    #[cfg(not(feature = "drm-session-court"))]
-    {
-        let _ = args;
-        Err("drm-session-court requires the drm-session-court feature".to_string())
-    }
-}
-
-fn run_drm_session_client_command(args: &[String]) -> Result<(), String> {
-    #[cfg(feature = "drm-session-court")]
-    {
-        pikes::backend::drm_session_client::run_client_cli(args)
-    }
-    #[cfg(not(feature = "drm-session-court"))]
-    {
-        let _ = args;
-        Err("drm-session-client requires the drm-session-court feature".to_string())
-    }
-}
-
-fn run_drm_session_oracle_command(args: &[String]) -> Result<(), String> {
-    #[cfg(feature = "drm-session-court")]
-    {
-        pikes::backend::drm_session_oracle::run_oracle_cli(args)
-    }
-    #[cfg(not(feature = "drm-session-court"))]
-    {
-        let _ = args;
-        Err("drm-session-oracle requires the drm-session-court feature".to_string())
-    }
-}
-
-fn run_seat_court_command(args: &[String]) -> Result<(), String> {
-    #[cfg(feature = "seat-court")]
-    {
-        pikes::backend::seat_court::run_court_cli(args)
-    }
-    #[cfg(not(feature = "seat-court"))]
-    {
-        let _ = args;
-        Err("seat-court requires the seat-court feature".to_string())
-    }
-}
-
-fn run_seat_broker_command(args: &[String]) -> Result<(), String> {
-    #[cfg(feature = "seat-court")]
-    {
-        pikes::backend::seat_broker::run_broker_cli(args)
-    }
-    #[cfg(not(feature = "seat-court"))]
-    {
-        let _ = args;
-        Err("seat-broker requires the seat-court feature".to_string())
-    }
-}
-
-fn run_seat_client_command(args: &[String]) -> Result<(), String> {
-    #[cfg(feature = "seat-court")]
-    {
-        pikes::backend::seat_client::run_client_cli(args)
-    }
-    #[cfg(not(feature = "seat-court"))]
-    {
-        let _ = args;
-        Err("seat-client requires the seat-court feature".to_string())
-    }
-}
-
-fn run_drm_session_keeper_command(args: &[String]) -> Result<(), String> {
-    #[cfg(feature = "drm-session-court")]
-    {
-        pikes::backend::drm_session_keeper::run_keeper_cli(args)
-    }
-    #[cfg(not(feature = "drm-session-court"))]
-    {
-        let _ = args;
-        Err("drm-session-keeper requires the drm-session-court feature".to_string())
-    }
-}
-
-fn run_drm_wb_crash_command(args: &[String]) -> Result<(), String> {
-    #[cfg(feature = "drm-session-court")]
-    {
-        pikes::backend::drm_wb_crash::run_wb_crash_cli(args)
-    }
-    #[cfg(not(feature = "drm-session-court"))]
-    {
-        let _ = args;
-        Err("drm-wb-crash requires the drm-session-court feature".to_string())
-    }
-}
-
-fn run_drm_wb_actor_command(args: &[String]) -> Result<(), String> {
-    #[cfg(feature = "drm-session-court")]
-    {
-        pikes::backend::drm_wb_crash::run_actor_cli(args)
-    }
-    #[cfg(not(feature = "drm-session-court"))]
-    {
-        let _ = args;
-        Err("drm-wb-actor requires the drm-session-court feature".to_string())
-    }
-}
-
-fn run_drm_wb_keeper_command(args: &[String]) -> Result<(), String> {
-    #[cfg(feature = "drm-session-court")]
-    {
-        pikes::backend::drm_wb_crash::run_keeper_cli(args)
-    }
-    #[cfg(not(feature = "drm-session-court"))]
-    {
-        let _ = args;
-        Err("drm-wb-keeper requires the drm-session-court feature".to_string())
-    }
-}
-
-fn run_drm_wb_probe_command(args: &[String]) -> Result<(), String> {
-    #[cfg(feature = "drm-session-court")]
-    {
-        pikes::backend::drm_wb_crash::run_probe_cli(args)
-    }
-    #[cfg(not(feature = "drm-session-court"))]
-    {
-        let _ = args;
-        Err("drm-wb-probe requires the drm-session-court feature".to_string())
-    }
-}
+feature_cli!(
+    "drm-court",
+    "drm-court-run requires the drm-court feature",
+    run_drm_court_run_command,
+    pikes::backend::drm_court::run_court_cli
+);
+feature_cli!(
+    "drm-court",
+    "drm-court-worker requires the drm-court feature",
+    run_drm_court_worker_command,
+    pikes::backend::drm_court::run_worker_cli
+);
+feature_cli!(
+    "drm-smithay-seam",
+    "drm-smithay-seam requires the drm-smithay-seam feature",
+    run_drm_smithay_seam_command,
+    pikes::backend::drm_smithay_seam::run_seam_cli
+);
+feature_cli!(
+    "drm-smithay-seam",
+    "drm-smithay-seam-worker requires the drm-smithay-seam feature",
+    run_drm_smithay_seam_worker_command,
+    pikes::backend::drm_smithay_seam::run_worker_cli
+);
+feature_cli!(
+    "drm-session-court",
+    "drm-session-court requires the drm-session-court feature",
+    run_drm_session_court_command,
+    pikes::backend::drm_session_court::run_court_cli
+);
+feature_cli!(
+    "drm-session-court",
+    "drm-session-client requires the drm-session-court feature",
+    run_drm_session_client_command,
+    pikes::backend::drm_session_client::run_client_cli
+);
+feature_cli!(
+    "drm-session-court",
+    "drm-session-oracle requires the drm-session-court feature",
+    run_drm_session_oracle_command,
+    pikes::backend::drm_session_oracle::run_oracle_cli
+);
+feature_cli!(
+    "seat-court",
+    "seat-court requires the seat-court feature",
+    run_seat_court_command,
+    pikes::backend::seat_court::run_court_cli
+);
+feature_cli!(
+    "seat-court",
+    "seat-broker requires the seat-court feature",
+    run_seat_broker_command,
+    pikes::backend::seat_broker::run_broker_cli
+);
+feature_cli!(
+    "seat-court",
+    "seat-client requires the seat-court feature",
+    run_seat_client_command,
+    pikes::backend::seat_client::run_client_cli
+);
+feature_cli!(
+    "drm-session-court",
+    "drm-session-keeper requires the drm-session-court feature",
+    run_drm_session_keeper_command,
+    pikes::backend::drm_session_keeper::run_keeper_cli
+);
+feature_cli!(
+    "drm-session-court",
+    "drm-wb-crash requires the drm-session-court feature",
+    run_drm_wb_crash_command,
+    pikes::backend::drm_wb_crash::run_wb_crash_cli
+);
+feature_cli!(
+    "drm-session-court",
+    "drm-wb-actor requires the drm-session-court feature",
+    run_drm_wb_actor_command,
+    pikes::backend::drm_wb_crash::run_actor_cli
+);
+feature_cli!(
+    "drm-session-court",
+    "drm-wb-keeper requires the drm-session-court feature",
+    run_drm_wb_keeper_command,
+    pikes::backend::drm_wb_crash::run_keeper_cli
+);
+feature_cli!(
+    "drm-session-court",
+    "drm-wb-probe requires the drm-session-court feature",
+    run_drm_wb_probe_command,
+    pikes::backend::drm_wb_crash::run_probe_cli
+);
 
 fn run_diagnose_command(args: &[String]) -> Result<String, String> {
     if args.len() == 1 && args[0] == "--schema" {

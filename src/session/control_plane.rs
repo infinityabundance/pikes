@@ -684,14 +684,9 @@ impl SessionState {
         b.label("lock_phase", self.lock_phase.label());
         b.bool("locked", self.session_locked());
         b.u64("lock_outputs", self.lock_outputs.len() as u64);
-        b.u64(
-            "lock_outputs_committed",
-            self.lock_outputs_committed() as u64,
-        );
-        b.u64(
-            "lock_outputs_secure_verified",
-            self.lock_outputs_secure_verified() as u64,
-        );
+        let (committed, verified) = self.lock_output_counts();
+        b.u64("lock_outputs_committed", committed as u64);
+        b.u64("lock_outputs_secure_verified", verified as u64);
         b.u64("lock_required_generation", self.lock_required_generation);
         b.label("trusted_locker_policy", self.trusted_locker_policy_label());
         b.u64("trusted_lockers", self.config.trusted_lockers.len() as u64);
@@ -1712,7 +1707,7 @@ impl SessionState {
             self.bump_state_generation();
         } else {
             let mut candidate = simulation.after.clone();
-            candidate.copy_consumed_from(&self.wm);
+            candidate.consumed_keys = self.wm.consumed_keys.clone();
             let target = PendingTarget {
                 wm: candidate,
                 layers: self.layer_stack.clone(),
@@ -1854,7 +1849,7 @@ impl SessionState {
             return reject(self, ControlErrorCode::TransactionSuperseded);
         }
         let mut candidate = record.before_wm.clone();
-        candidate.copy_consumed_from(&self.wm);
+        candidate.consumed_keys = self.wm.consumed_keys.clone();
         if self.control_scene_changed(&candidate)
             && self.core.phase == WorkerPhase::Running
             && self.core.in_flight_len() >= MAX_IN_FLIGHT

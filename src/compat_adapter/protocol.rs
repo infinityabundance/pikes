@@ -650,18 +650,18 @@ struct PendingAliases {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AliasBook {
     nonce: u64,
-    next_token: u64,
-    generation: u64,
-    aliases: BTreeMap<String, String>,
-    action: Option<ActionAlias>,
+    pub next_token: u64,
+    pub generation: u64,
+    pub aliases: BTreeMap<String, String>,
+    pub action: Option<ActionAlias>,
     pending: Option<PendingAliases>,
     uncertain: bool,
     prior_ambiguous: bool,
     last_committed_token: u64,
-    dropped_uncertain: u64,
-    dropped_unknown: u64,
-    duplicate_acks: u64,
-    stale_acks: u64,
+    pub dropped_uncertain: u64,
+    pub dropped_unknown: u64,
+    pub duplicate_acks: u64,
+    pub stale_acks: u64,
 }
 
 impl AliasBook {
@@ -803,38 +803,6 @@ impl AliasBook {
 
     pub fn is_uncertain(&self) -> bool {
         self.uncertain || self.pending.is_some()
-    }
-
-    pub fn generation(&self) -> u64 {
-        self.generation
-    }
-
-    pub fn alias_count(&self) -> usize {
-        self.aliases.len()
-    }
-
-    pub fn action_present(&self) -> bool {
-        self.action.is_some()
-    }
-
-    pub fn next_token(&self) -> u64 {
-        self.next_token
-    }
-
-    pub fn dropped_uncertain(&self) -> u64 {
-        self.dropped_uncertain
-    }
-
-    pub fn dropped_unknown(&self) -> u64 {
-        self.dropped_unknown
-    }
-
-    pub fn duplicate_acks(&self) -> u64 {
-        self.duplicate_acks
-    }
-
-    pub fn stale_acks(&self) -> u64 {
-        self.stale_acks
     }
 }
 

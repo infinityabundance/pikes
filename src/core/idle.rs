@@ -63,18 +63,6 @@ pub struct IdleNotification {
     pub deadline_ms: u64,
 }
 
-impl IdleNotification {
-    /// Authority-assigned notification identity.
-    pub fn id(&self) -> u64 {
-        self.id
-    }
-
-    /// Owning accepted connection.
-    pub fn connection(&self) -> ConnectionId {
-        self.connection
-    }
-}
-
 /// Bounded inhibitor record bound to an authority surface key.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct IdleInhibitor {
@@ -82,23 +70,6 @@ pub struct IdleInhibitor {
     pub connection: ConnectionId,
     pub surface: SurfaceKey,
     pub honored: bool,
-}
-
-impl IdleInhibitor {
-    /// Authority-assigned inhibitor identity.
-    pub fn id(&self) -> u64 {
-        self.id
-    }
-
-    /// Owning accepted connection.
-    pub fn connection(&self) -> ConnectionId {
-        self.connection
-    }
-
-    /// Surface the inhibitor is attached to.
-    pub fn surface(&self) -> SurfaceKey {
-        self.surface
-    }
 }
 
 /// Why a notification creation was refused (fail closed, no state added).
@@ -130,11 +101,6 @@ pub struct IdleState {
 }
 
 impl IdleState {
-    /// Number of live notification records.
-    pub fn notification_count(&self) -> usize {
-        self.notifications.len()
-    }
-
     /// Number of live notification records owned by `connection`.
     pub fn connection_notification_count(&self, connection: ConnectionId) -> usize {
         self.notifications
@@ -603,7 +569,7 @@ mod tests {
         assert!(events.is_empty());
         assert!(state.inhibited);
         assert_eq!(state.inhibitor_count(), 1);
-        assert_eq!(state.inhibitor(inhibitor).unwrap().surface(), skey(C1, 1));
+        assert_eq!(state.inhibitor(inhibitor).unwrap().surface, skey(C1, 1));
         assert!(state.inhibitor(inhibitor).unwrap().honored);
         assert!(state.notification(id).unwrap().suspended);
         assert_eq!(state.next_deadline_ms(), None);

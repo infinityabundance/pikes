@@ -3250,15 +3250,15 @@ impl Adapter {
                         "status" => {
                             self.logger.log(&format!(
                                 "event status aliases={} action={} generation={} uncertain={} next_token={} dropped_uncertain={} dropped_unknown={} stale_acks={} duplicate_acks={}",
-                                self.book.alias_count(),
-                                u8::from(self.book.action_present()),
-                                self.book.generation(),
+                                self.book.aliases.len(),
+                                u8::from(self.book.action.is_some()),
+                                self.book.generation,
                                 u8::from(self.book.is_uncertain()),
-                                self.book.next_token(),
-                                self.book.dropped_uncertain(),
-                                self.book.dropped_unknown(),
-                                self.book.stale_acks(),
-                                self.book.duplicate_acks()
+                                self.book.next_token,
+                                self.book.dropped_uncertain,
+                                self.book.dropped_unknown,
+                                self.book.stale_acks,
+                                self.book.duplicate_acks
                             ));
                         }
                         "quit" => {

@@ -316,13 +316,13 @@ impl SessionExec {
         self.locker_launcher_group() == Some(pgid)
     }
 
+    /// Register the session's compatibility adapter identity once. Same
+    /// signature is idempotent; a conflicting replacement is rejected for the
+    /// session lifetime (adapter replacement keeps the session identity).
     pub(super) fn identity_signature(&self) -> Option<&str> {
         self.identity_signature.as_deref()
     }
 
-    /// Register the session's compatibility adapter identity once. Same
-    /// signature is idempotent; a conflicting replacement is rejected for the
-    /// session lifetime (adapter replacement keeps the session identity).
     pub(super) fn set_identity_signature(&mut self, signature: &str) -> Result<(), &'static str> {
         reject_if(!valid_signature(signature), "invalid")?;
         match self.identity_signature.as_deref() {

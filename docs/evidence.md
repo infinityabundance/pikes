@@ -21615,3 +21615,47 @@ no host devices, no Python). Artifacts are fresh under `lab/artifacts/`.
   `binds_count` 252/232 (DIFF rows), `pixel_comparison=NOT_RUN`.
 - **Non-claims.** No volume deletion; oracle/comparison reference unchanged;
   no physical/pixel/performance parity claim; no new host display or GPUs.
+
+## D302 — Bounded DPMS action, blanking and truthful `dpmsStatus` (`Q79`, `Q49`)
+
+- **Commands run (orchestrator, bounded lab).** `./lab/run fmt`
+  (`fmt-1798871213`, exit 0); focused (`shell-1798871218`, exit 0): `--test
+  dpms` 6/0, `--test hypr_ipc_adapter` 54/0, `--test compat_lua_adapter`
+  100/0, `--lib core` 164/0, `--lib session` 58/0; full `./lab/run test`
+  (`test-1798871239`, exit 0, 1,251 passed / 0 failed / 61 ignored); budget
+  (`budget-1798871314`, `budget_verdict=PASS`); consumer audit
+  (`shell-1798871322`, `verdict=PASS`, `rows=107 citations=188
+  content_matches=107 citation_matches=188 evidence_symbols=50
+  uncovered_dynamic=0 uncovered_companion=0`). No live desktop/oracle/
+  comparison run in this increment.
+- **Budget evidence (`budget-1798871314`).** Authority SLOC 52,343/52,400;
+  renderer SLOC 2,399/2,400; adapter Rust 13,439/13,450; Lua shim 2,244/2,250;
+  deployment 72,694/72,800; authority stripped 4,199,088/4,700,000 B; adapter
+  binary 1,068,488/1,220,000 B; hypr adapter 660,280/695,800 B; deployment
+  stripped 5,927,856/6,650,000 B; ready RSS 5,536/6,656 KiB; idle CPU 0 ns /
+  0 context switches. `session/mod.rs` raw 7,000/7,130.
+- **Behaviour-preservation evidence.** `main.rs` `feature_cli!` generates the
+  same cfg-gated wrappers with identical feature names and error strings;
+  `core/input.rs`/`core/wm.rs`/`core/idle.rs` changes remove accessors and use
+  direct fields with identical logic (existing unit/integration suites pass);
+  `visible_layers_ordered` reproduces the previous ordered-visible selection
+  (BTreeMap key order when `visible_order` is empty, stored order otherwise);
+  `internal_solid_layer` shares the secure-blank solid snapshot construction
+  with a distinct reserved `DPMS_BLANK_SURFACE` key; `present_lock_scene`/
+  `blank_and_fence_for_lock` preserve the prior lock-scene generation and
+  journal ordering. DPMS scene transitions in `SessionCore` route through the
+  existing `send_visible_scene`/`queue_pending_scene`/`send_hello` machinery;
+  `dpms_layer` snapshots are included in `snapshot_referenced` so retention/
+  release stays legal, and `published_layers()` is used only for recovery
+  `Hello`; lock scene precedence holds in `published_layers`,
+  `apply_unlock_scene`, `apply_dpms_disable`/`enable`.
+- **Semantics evidence.** `tests/dpms.rs` exact pixel checks blank/restore/
+  toggle, retained commits, worker SIGKILL recovery while off/on, and
+  lock/unlock ordering; `tests/hypr_ipc_adapter.rs` proves closed grammar,
+  monitor subset/rejections, locked refusal and `dpmsStatus` JSON/plain
+  tracking. Manifest Q79/Q49 Implemented with honest partial dimensions; counts
+  83/14/10/0.
+- **Non-claims.** No physical DPMS hardware, multi-output,
+  `zwlr_output_power_manager_v1`, hypridle integration, Lua `hl.dispatch`
+  wrapper or differential oracle claim; `requirements-v3.tsv`,
+  `lab/budgets.env` and ceilings untouched.

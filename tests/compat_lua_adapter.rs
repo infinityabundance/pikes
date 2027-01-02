@@ -890,7 +890,7 @@ fn alias_generation_tokens_never_reuse_and_fail_closed_on_uncertain_ack() {
         book.lookup(&alias1),
         DispatchLookup::Dropped("uncertain_generation")
     );
-    assert_eq!(book.dropped_uncertain(), 1);
+    assert_eq!(book.dropped_uncertain, 1);
     assert_eq!(
         book.resolve_ok_with_action(
             token1,
@@ -944,8 +944,8 @@ fn alias_generation_tokens_never_reuse_and_fail_closed_on_uncertain_ack() {
         AckOutcome::Duplicate
     );
     assert_eq!(book.resolve_err(token2 + 10), AckOutcome::Stale);
-    assert_eq!(book.stale_acks(), 1);
-    assert_eq!(book.duplicate_acks(), 1);
+    assert_eq!(book.stale_acks, 1);
+    assert_eq!(book.duplicate_acks, 1);
     assert!(book.is_uncertain());
     // Matching ack resolves the uncertainty and installs the new map only.
     assert_eq!(
@@ -8711,6 +8711,7 @@ fn test_snapshot(
         pointer_y: 0,
         locked: false,
         lock_phase: "unlocked".to_string(),
+        dpms_status: true,
         wm_layout: "dwindle".to_string(),
         wm_gaps_in: 0,
         wm_gaps_out: 0,

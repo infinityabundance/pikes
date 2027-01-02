@@ -175,7 +175,7 @@ impl SessionState {
         if !self.connection_has_pointer(root.connection) {
             return Err(ControlErrorCode::NoTarget);
         }
-        let Some(hit) = self.input.hit_test_at(dx, dy) else {
+        let Some(hit) = self.input.hit_test(dx, dy) else {
             return Err(ControlErrorCode::NoTarget);
         };
         if hit.connection != root.connection || self.hierarchy.root_of(hit) != Some(root) {

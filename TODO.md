@@ -4592,6 +4592,36 @@ claim without evidence. Keep classifications honest and the authority razor-thin
   evidence_symbols=50). Non-claims: no authority/renderer change; no
   `hl.monitor`/`hl.device`/cursor config runtime semantics; no oracle
   differential claim.
+  **D302 Q79/Q49 DPMS action, blanking and truthful dpmsStatus:** authority
+  now owns bounded DPMS on/off state with closed `omarchy-dpms
+  enable|disable|toggle` and `hl.dsp.dpms({ action, monitor })` mapping
+  (enable/on, disable/off, toggle/omitted; monitor omitted/`current`/live
+  output name only; unknown values fail closed). While disabled the
+  authority publishes a retained opaque black full-output layer through the
+  existing scene machinery (no renderer change), retains ordinary commits
+  without presenting, recovers to the blank on worker Hello/SIGKILL, keeps
+  lock-scene precedence and restores the latest scene on enable; `j/monitors`,
+  `monitors -j` and plain `monitors` report truthful `dpmsStatus` and the
+  adapter state requires `dpms_status` strictly. Tests: `tests/dpms.rs` 6/0
+  (blank/restore/toggle/retained commits; worker SIGKILL while off and
+  enable restore; lock precedence/locked control/unlock blank),
+  `hypr_ipc_dpms_dispatch_maps_closed_forms_and_rejects_invalid`,
+  `hypr_ipc_dpms_dispatch_follows_existing_locked_refusal`,
+  `hypr_ipc_dpms_monitor_status_tracks_authority_state`. Q49 reclassified
+  Implemented (all cited consumer forms implemented; unreferenced monitor
+  field rejected). Manifest: 83 Implemented / 14 Partial / 10 Missing / 0
+  Verified parity. Fresh verification: fmt PASS (`fmt-1798871213`); focused
+  (`shell-1798871218`): dpms 6/0, hypr 54/0, compat_lua 100/0, core 164/0,
+  session 58/0; full `./lab/run test` 1,251/0/61 (`test-1798871239`); budget
+  PASS (`budget-1798871314`): authority 52,343/52,400, renderer 2,399/2,400,
+  adapter 13,439, deployment 72,694, stripped authority 4,199,088 B,
+  deployment stripped 5,927,856 B, RSS 5,536, idle 0/0; audit PASS
+  (`shell-1798871322`, evidence_symbols=50). Consolidation freed ~240 lines
+  (`feature_cli!` macro in `main.rs`, removed trivial getters/wrappers in
+  core/session/adapter, shared lock-scene helpers). Non-claims: presentation
+  blanking only (no physical DPMS, multi-output,
+  `zwlr_output_power_manager_v1`, hypridle, Lua `hl.dispatch` wrapper or
+  differential oracle claim).
 - [ ] **Full-resolution real applications and capture.** Prove at 1440p, 4K and
   5K with real full-screen GTK, Qt, Chromium, wallpaper layer surfaces and
   multiple tiled/overlapping windows, plus capture, resizing, renderer recovery

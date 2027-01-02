@@ -328,6 +328,7 @@ pub struct Snapshot {
     pub pointer_y: i32,
     pub locked: bool,
     pub lock_phase: String,
+    pub dpms_status: bool,
     pub wm_layout: String,
     pub wm_gaps_in: u32,
     pub wm_gaps_out: u32,
@@ -974,6 +975,7 @@ fn parse_state_response_inner(response: &str) -> Result<Snapshot, StateError> {
     let mut pointer_y: Option<i32> = None;
     let mut locked: Option<bool> = None;
     let mut lock_phase: Option<String> = None;
+    let mut dpms_status: Option<bool> = None;
     let mut wm_layout: Option<String> = None;
     let mut wm_gaps_in: Option<u32> = None;
     let mut wm_gaps_out: Option<u32> = None;
@@ -1122,6 +1124,7 @@ fn parse_state_response_inner(response: &str) -> Result<Snapshot, StateError> {
                 }
                 lock_phase = Some(value.to_string());
             }
+            "dpms_status" => dpms_status = Some(parse_bool01(value, "dpms_status")?),
             "wm_layout" => wm_layout = Some(tok(value, 32, "wm_layout")?),
             "wm_gaps_in" => wm_gaps_in = Some(u32v(value, 100, "wm gaps_in")?),
             "wm_gaps_out" => wm_gaps_out = Some(u32v(value, 100, "wm gaps_out")?),
@@ -1398,6 +1401,7 @@ fn parse_state_response_inner(response: &str) -> Result<Snapshot, StateError> {
     if locked != (lock_phase != "unlocked") {
         return Err(StateError::fixed("locked flag disagrees with lock_phase"));
     }
+    let dpms_status = dpms_status.ok_or(StateError::fixed("missing dpms_status"))?;
     let keymap_layout = keymap_layout.ok_or(StateError::fixed("missing keymap_layout"))?;
     let keymap_variant = keymap_variant.ok_or(StateError::fixed("missing keymap_variant"))?;
     if keymap_layout.is_none() != keymap_variant.is_none() {
@@ -1423,6 +1427,7 @@ fn parse_state_response_inner(response: &str) -> Result<Snapshot, StateError> {
         pointer_y: pointer_y.ok_or(StateError::fixed("missing pointer_y"))?,
         locked,
         lock_phase,
+        dpms_status,
         wm_layout: wm_layout.ok_or(StateError::fixed("missing wm_layout"))?,
         wm_gaps_in: wm_gaps_in.ok_or(StateError::fixed("missing wm_gaps_in"))?,
         wm_gaps_out: wm_gaps_out.ok_or(StateError::fixed("missing wm_gaps_out"))?,

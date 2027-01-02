@@ -516,7 +516,7 @@ impl SessionState {
             // the physical keys-down array carried by wl_keyboard.enter.
             if self.config.wm_enabled
                 && !self.input.lock_active
-                && self.wm.consumed_keys().contains(key)
+                && self.wm.consumed_keys.contains(key)
             {
                 continue;
             }
@@ -915,8 +915,9 @@ impl SessionState {
         }
         let keys: Vec<SurfaceKey> = self
             .input
-            .toplevel_surfaces()
-            .into_iter()
+            .toplevels
+            .keys()
+            .copied()
             .filter(|key| key.connection == connection)
             .collect();
         if keys.is_empty() {
@@ -991,7 +992,7 @@ impl SessionState {
                     .repeat
                     .retain_compact(|entry| entry.0 != keycode);
                 let global_release = self.release_global_shortcut_for_key(keycode);
-                if self.wm.release_consumed(keycode) || global_release {
+                if self.wm.consumed_keys.remove(&keycode) || global_release {
                     return Ok(InputResult::Consumed);
                 }
             }
@@ -1019,7 +1020,7 @@ impl SessionState {
                         .repeat
                         .retain_compact(|entry| entry.0 != keycode);
                     let global_release = self.release_global_shortcut_for_key(keycode);
-                    if self.wm.release_consumed(keycode) || global_release {
+                    if self.wm.consumed_keys.remove(&keycode) || global_release {
                         return Ok(InputResult::Consumed);
                     }
                 }
@@ -1195,7 +1196,7 @@ impl SessionState {
         target: Option<ConnectionId>,
     ) -> Result<(InputResult, u64), String> {
         let mut count = 0u64;
-        if target.is_none() && !pressed && self.input.take_consumed_pointer_button(button) {
+        if target.is_none() && !pressed && self.input.consumed_pointer_buttons.remove(&button) {
             let _ = self
                 .input
                 .release_button(button)

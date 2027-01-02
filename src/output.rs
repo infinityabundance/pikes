@@ -591,10 +591,6 @@ impl SlotTracker {
         u32::try_from(self.valid.iter().filter(|valid| **valid).count()).unwrap_or(0)
     }
 
-    pub fn is_valid(&self, slot: u8) -> bool {
-        usize::from(slot) < OUTPUT_SLOT_COUNT && self.valid[usize::from(slot)]
-    }
-
     /// Record this frame's damage into both slots' histories. Missing, empty
     /// or out-of-frame damage conservatively becomes full-frame damage.
     pub fn record_damage(

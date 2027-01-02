@@ -79,7 +79,9 @@ impl SessionState {
             return false;
         };
         let focus_ok = if preview {
-            self.input.focused_window_unlocked_for(Some(focus)) == Some(focus)
+            self.input
+                .effective_keyboard_focus_with_lock(Some(focus), false)
+                == Some(focus)
         } else {
             self.input.focused_window_for(Some(focus)) == Some(focus)
         };
@@ -209,6 +211,7 @@ impl SessionState {
     ) {
         if self.core.scene_generation != before_generation
             || self.core.scene_coalesced > before_coalesced
+            || (bump && self.core.dpms_off)
         {
             if bump {
                 self.bump_state_generation();
@@ -447,7 +450,7 @@ impl SessionState {
         mut candidate: Wm,
         superseded_pending: bool,
     ) -> Result<(), StateError> {
-        candidate.copy_consumed_from(&self.wm);
+        candidate.consumed_keys = self.wm.consumed_keys.clone();
         let target = self.pending_scene_target_with_wm(candidate);
         self.apply_scene_target(target, superseded_pending, "wm transaction", true)
     }
@@ -620,7 +623,7 @@ impl SessionState {
             .as_ref()
             .map(|pending| pending.wm.clone())
             .unwrap_or_else(|| self.wm.clone());
-        candidate.copy_consumed_from(&self.wm);
+        candidate.consumed_keys = self.wm.consumed_keys.clone();
         candidate.remove_window_in(key, output, area);
         let mut target = self.pending_scene_target_with_wm(candidate);
         if target.removals.len() < MAX_LAYERS {
@@ -852,7 +855,7 @@ impl SessionState {
             Ok(InputResult::Applied | InputResult::NoFocus) => {}
             _ => return false,
         }
-        self.input.set_pointer_interaction(PointerInteraction {
+        self.input.pointer_interaction = Some(PointerInteraction {
             surface: key,
             tiled,
             resize,
@@ -959,7 +962,7 @@ impl SessionState {
         if state.button != button {
             return false;
         }
-        self.input.end_pointer_interaction();
+        self.input.pointer_interaction.take();
         if state.tiled && !state.resize && state.threshold_reached && self.wm_input_ready() {
             let (px, py) = self.input.pointer_position();
             if let Some((target, _, _)) = self.pointer_hit_window(px, py, false) {
@@ -990,7 +993,7 @@ impl SessionState {
             || !self.wm.is_visible(state.surface)
             || !mode_ok
         {
-            self.input.end_pointer_interaction();
+            self.input.pointer_interaction.take();
             return;
         }
         if !state.threshold_reached {
@@ -1008,7 +1011,7 @@ impl SessionState {
             if state.tiled && state.resize {
                 Self::latch_tiled_resize_axis(&mut state.edges, dx, dy);
             }
-            if let Some(current) = self.input.pointer_interaction_mut() {
+            if let Some(current) = self.input.pointer_interaction.as_mut() {
                 *current = state;
             }
         }
@@ -1038,7 +1041,7 @@ impl SessionState {
                 if dx != 0 || dy != 0 {
                     state.start_pointer_x = px;
                     state.start_pointer_y = py;
-                    if let Some(current) = self.input.pointer_interaction_mut() {
+                    if let Some(current) = self.input.pointer_interaction.as_mut() {
                         *current = state;
                     }
                 }
@@ -1712,7 +1715,7 @@ impl SessionState {
             .as_ref()
             .map(|pending_target| pending_target.wm.clone())
             .unwrap_or_else(|| self.wm.clone());
-        candidate.copy_consumed_from(&self.wm);
+        candidate.consumed_keys = self.wm.consumed_keys.clone();
         let mut changed = if pending.props_only {
             candidate.apply_window_rule_props_eval(pending.key, &reply.policy, current_dims)
         } else {

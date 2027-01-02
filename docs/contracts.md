@@ -16298,3 +16298,74 @@ IPC request coverage baseline (D224)
   `external_adapter_eval_lua_window_rule_handles_stateful_globals_and_truthful_results`),
   `tests/hypr_ipc_adapter.rs`
   `hyprctl_eval_window_rule_forwards_bounded_general_eval_socket_request`.
+
+## 148. Bounded DPMS state, visible output blanking and `hl.dsp.dpms` (D302)
+
+- **Authority state and closed control.** The session authority owns one
+  bounded per-session DPMS on/off flag (`SessionCore::dpms_off`, default on)
+  and one retained full-output internal blank layer. The closed control
+  command is `omarchy-dpms enable|disable|toggle` (exact one argument; missing
+  or extra arguments return `err usage: omarchy-dpms enable|disable|toggle`,
+  unknown actions return `err invalid dpms action`). Success replies
+  `ok dpms on` or `ok dpms off`. Repeating the current action is an idempotent
+  no-op. The command is a display-power control, not a WM command: it needs no
+  `--wm` session and is accepted while locked, always bumping the authority
+  state generation. It never exposes locked content.
+- **Visible blanking scope and lock precedence.** Disabling DPMS publishes one
+  full-output opaque black layer (`SECURE_BLANK_COLOR`) built through the same
+  internal solid snapshot/layer machinery as the secure lock blank, and raises
+  `scene_generation`. The single internal blank snapshot is cached in
+  `SessionState` and reused for later disable cycles (no unbounded allocation,
+  snapshot-budget change or per-toggle full-frame copy). Ordinary commits,
+  WM/layer mutations and removals while blanked are still validated and
+  retained in the ordinary scene/visible order; frame callbacks complete under
+  the normal hidden-commit semantics and no client pixels are revealed on the
+  output. Re-enabling clears blanking, raises `scene_generation` and
+  republishes the exact current ordinary visible scene (including current
+  workspaces/specials and any commits accepted while blanked). Lock precedence
+  is strict: while locked the secure lock scene (secure blank plus lock
+  surfaces) remains what is published even if DPMS is disabled or enabled;
+  unlocking while DPMS is off publishes the black DPMS blank instead of the
+  ordinary scene; enabling after unlock restores the ordinary scene. Worker
+  replacement while off sends the DPMS blank in `Hello` and recovers to black;
+  enabling after recovery restores the retained ordinary scene over the
+  original client connections. Input, pointer, focus and lock routing semantics
+  are unchanged: this implementation blanks output presentation only, not
+  physical monitor power.
+- **Truthful state snapshot.** Authority `status` and `omarchy-state` responses
+  include `dpms_status=1|0` (1 on, 0 off), immediately next to lock state. The
+  external adapter snapshot parser requires the field and strictly accepts only
+  `0`/`1`; missing or malformed values are rejected rather than defaulted. The
+  adapter reports `"dpmsStatus":true|false` in `j/monitors`/`monitors -j` JSON
+  and `dpmsStatus: 1|0` in plain `monitors`, truthfully following the authority
+  state.
+- **Adapter dispatch grammar.** `hl.dsp.dpms({...})` accepts only the closed
+  table fields `action` and optional `monitor`. `action` is a string:
+  omitted/empty/`toggle` -> toggle, `enable`/`on` -> enable, `disable`/`off` ->
+  disable; any other value or non-string is rejected fail-closed. `monitor` is
+  a string matching omitted, `current`, or the exact snapshot output name
+  (`HEADLESS-1`); unknown, empty or non-string selectors are rejected. Extra,
+  duplicate or malformed fields/syntax are rejected without sending an
+  authority command. Accepted forms map to the single authority command
+  `omarchy-dpms enable|disable|toggle` through the existing `ctl.sock` request
+  path and response/error propagation. The adapter retains its existing
+  fail-closed locked-dispatch refusal (`err locked`) for `hl.dsp.dpms`, matching
+  other non-launcher dispatches; the authority command itself remains allowed
+  while locked for lock-safe blanking. Lua
+  `hl.dispatch(hl.dsp.dpms(...))` is not part of the shim's closed dispatch
+  subset and is rejected honestly; the `hyprctl dispatch` form used by the
+  pinned brightness and clamshell scripts is covered.
+- **Non-claims.** No physical monitor power/DPMS hardware control, no
+  multi-output monitor selector or per-monitor state, no
+  `zwlr_output_power_manager_v1` protocol, no hypridle/sleep-lock integration,
+  no Lua `hl.dispatch(hl.dsp.dpms(...))` wrapper, and no differential oracle
+  claim against the pinned Hyprland binary. Verification:
+  `tests/dpms.rs`
+  (`omarchy_dpms_blank_restore_toggle_and_retained_commits`,
+  `dpms_worker_sigkill_while_off_recovers_blank_and_enable_restores_latest`,
+  `dpms_lock_scene_precedence_locked_control_and_unlock_blank`),
+  `tests/hypr_ipc_adapter.rs`
+  (`hypr_ipc_dpms_dispatch_maps_closed_forms_and_rejects_invalid`,
+  `hypr_ipc_dpms_dispatch_follows_existing_locked_refusal`,
+  `hypr_ipc_dpms_monitor_status_tracks_authority_state`), and the
+  `src/compat_adapter/hypr_ipc.rs` state-parser unit tests.
