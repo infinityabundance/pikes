@@ -5666,9 +5666,10 @@ fn unmodified_omarchy_shell_consumes_external_hyprland_ipc_adapter() {
     .expect("shell state stability after fullscreen-off");
     let baseline_before_refusal = settled_state.clone();
     for expression in [
-        // D240 accepts a simple no-option exec_cmd consumer form; option
-        // objects remain refused by the closed typed dispatch parser.
-        "hl.dsp.exec_cmd(\"touch /tmp/pikes-hypr-ipc-court-pwned\", { float = true })".to_string(),
+        // D313 accepts the closed placement option subset; effect keys
+        // outside that subset remain refused by the typed dispatch parser.
+        "hl.dsp.exec_cmd(\"touch /tmp/pikes-hypr-ipc-court-pwned\", { opacity = \"1 1\" })"
+            .to_string(),
         "hl.dsp.focus({ workspace = \"special:scratchpad\" })".to_string(),
         "hl.dsp.focus({ window = \"address:0xdeadbeef\" })".to_string(),
         "hl.dsp.focus({\nworkspace = \"2\"\n})".to_string(),

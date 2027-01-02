@@ -185,6 +185,70 @@ pub struct WindowPolicy {
     pub idle_inhibit: IdleInhibitMode,
     pub keep_aspect_ratio: bool,
     pub no_screen_share: bool,
+    /// Generic per-launch target workspace overlay (pinned exec rule workspace).
+    pub workspace: Option<WorkspacePlacement>,
+}
+
+/// Closed launch-placement workspace target. `Slot` carries a zero-based
+/// normal workspace index (`0..WORKSPACE_COUNT`); `silent` mirrors the pinned
+/// Hyprland `silent`/`no_initial_focus` no-switch semantics.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WorkspacePlacement {
+    Slot {
+        index: usize,
+        silent: bool,
+    },
+    Special {
+        name: SpecialWorkspaceName,
+        silent: bool,
+    },
+}
+
+impl WorkspacePlacement {
+    /// Force the no-switch/no-activate form while a session lock is active.
+    pub fn silent(self) -> Self {
+        match self {
+            Self::Slot { index, .. } => Self::Slot {
+                index,
+                silent: true,
+            },
+            Self::Special { name, .. } => Self::Special { name, silent: true },
+        }
+    }
+}
+
+/// Generic authority-owned launch placement from one spawned process (pinned
+/// Hyprland exec rule subset). Fields only override the adapter-provided
+/// window policy when explicitly present.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LaunchPlacement {
+    pub floating: Option<bool>,
+    pub no_initial_focus: Option<bool>,
+    pub size: Option<(u32, u32)>,
+    pub workspace: Option<WorkspacePlacement>,
+}
+
+impl LaunchPlacement {
+    /// Apply this placement after the adapter policy in pinned rule order; an
+    /// explicit unfloat clears pin so a launch-placed tiled window stays tiled.
+    pub fn overlay(&self, mut base: WindowPolicy) -> WindowPolicy {
+        if let Some(floating) = self.floating {
+            base.floating = floating;
+            if !floating {
+                base.pinned = false;
+            }
+        }
+        if let Some(no_initial_focus) = self.no_initial_focus {
+            base.no_initial_focus = no_initial_focus;
+        }
+        if let Some(size) = self.size {
+            base.size = Some(size);
+        }
+        if let Some(workspace) = self.workspace {
+            base.workspace = Some(workspace);
+        }
+        base
+    }
 }
 
 /// Deterministic content-box aspect fit matching the pinned DragController
@@ -1012,31 +1076,6 @@ struct WindowMeta {
     no_screen_share: bool,
     /// Canonical content-box dimensions for keep_aspect_ratio.
     aspect_base: Option<(u32, u32)>,
-}
-
-impl WindowMeta {
-    fn plain(workspace: usize) -> Self {
-        Self {
-            workspace,
-            floating: false,
-            pinned: false,
-            fullscreen: FullscreenMode::None,
-            tags: Vec::new(),
-            float_size: None,
-            float_move: None,
-            float_center: false,
-            border_size: None,
-            opacity_active_milli: DEFAULT_WINDOW_OPACITY_MILLI,
-            opacity_inactive_milli: DEFAULT_WINDOW_OPACITY_MILLI,
-            opaque: false,
-            no_follow_mouse: false,
-            no_dim: false,
-            idle_inhibit: IdleInhibitMode::None,
-            keep_aspect_ratio: false,
-            no_screen_share: false,
-            aspect_base: None,
-        }
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -3104,37 +3143,41 @@ impl Wm {
     /// Track a newly mapped toplevel on the current workspace using the same
     /// output and usable-area geometry as scene/input/configure construction.
     pub fn map_window_in(&mut self, surface: SurfaceKey, output: TileRect, area: TileRect) -> bool {
-        if self.windows.contains_key(&surface) || self.is_full() {
-            return false;
-        }
-        let workspace = self.effective_workspace();
-        let previous_focus = self.focused_in(workspace);
-        let work = self.workspace_work_area(workspace, area);
-        let scroll_width = self.config.scrolling_column_width;
-        let join = self.active_group_for_map(workspace, previous_focus);
-        let Some(ws) = self.workspaces.get_mut(workspace) else {
-            return false;
+        self.map_window_with_policy_in(surface, output, area, &WindowPolicy::default())
+    }
+
+    /// Resolve the map target workspace from the policy placement. A normal
+    /// slot stays hidden when silent, `no_initial_focus`, or while a special
+    /// overlay is active (pinned Window.cpp `workspaceSilent`); a special
+    /// target is created lazily and activated only when not silent.
+    fn resolve_launch_workspace(&mut self, policy: &WindowPolicy) -> usize {
+        let Some(target) = policy.workspace else {
+            return self.effective_workspace();
         };
-        if let Some((group, active)) = join {
-            ws.replace_tiled(active, surface);
-            ws.groups[group].members.push(surface);
-            ws.groups[group].active = surface;
-        } else {
-            ws.insert_tiled(surface, previous_focus, work, scroll_width);
+        match target {
+            WorkspacePlacement::Slot { index, silent } => {
+                if index >= WORKSPACE_COUNT {
+                    return self.effective_workspace();
+                }
+                if !silent
+                    && !policy.no_initial_focus
+                    && self.active_special.is_none()
+                    && index != self.current
+                {
+                    self.enter_workspace(index);
+                }
+                index
+            }
+            WorkspacePlacement::Special { name, silent } => {
+                let Some(slot) = self.ensure_special_workspace(name) else {
+                    return self.effective_workspace();
+                };
+                if !silent {
+                    self.active_special = Some(slot - WORKSPACE_COUNT);
+                }
+                slot
+            }
         }
-        ws.order.push(surface);
-        ws.focused = Some(surface);
-        self.windows.insert(surface, WindowMeta::plain(workspace));
-        self.note_layout_intent();
-        let takeover = if self.take_over_fullscreen_for_map(surface, workspace, output, area) {
-            Some(true)
-        } else {
-            self.take_over_focus_in(surface, workspace, output, area)
-        };
-        if takeover.is_none() {
-            self.enforce_focus_visibility(output, area);
-        }
-        true
     }
 
     /// Track a newly mapped toplevel with a validated pre-map placement policy.
@@ -3151,7 +3194,7 @@ impl Wm {
         if self.windows.contains_key(&surface) || self.is_full() {
             return false;
         }
-        let workspace = self.effective_workspace();
+        let workspace = self.resolve_launch_workspace(policy);
         let previous_focus = self.focused_in(workspace);
         let work = self.workspace_work_area(workspace, area);
         let scroll_width = self.config.scrolling_column_width;
@@ -8586,5 +8629,175 @@ mod tests {
         let before = floating.clone();
         assert_eq!(drop(&mut floating, 2, 3, 100), CommandOutcome::Unchanged);
         assert!(floating.layout_equal(&before));
+    }
+
+    #[test]
+    fn launch_placement_slot_special_overlay_focus_and_qconsole_geometry() {
+        let output = TileRect::new(0, 0, 640, 480);
+        let base = WindowPolicy {
+            floating: true,
+            pinned: true,
+            no_initial_focus: true,
+            size: Some((100, 100)),
+            border_size: Some(1),
+            ..WindowPolicy::default()
+        };
+        let placement = LaunchPlacement {
+            floating: Some(false),
+            no_initial_focus: Some(false),
+            size: Some((1280, 800)),
+            workspace: Some(WorkspacePlacement::Slot {
+                index: 3,
+                silent: true,
+            }),
+        };
+        let effective = placement.overlay(base.clone());
+        assert!(!effective.floating && !effective.pinned);
+        assert!(!effective.no_initial_focus);
+        assert_eq!(effective.size, Some((1280, 800)));
+        assert_eq!(
+            effective.workspace,
+            Some(WorkspacePlacement::Slot {
+                index: 3,
+                silent: true
+            })
+        );
+        assert_eq!(effective.border_size, Some(1));
+        assert!(base.floating && base.pinned);
+
+        let mut wm = Wm::new();
+        assert!(wm.map_window_in(key(1), output, output));
+        let silent_slot = LaunchPlacement {
+            workspace: Some(WorkspacePlacement::Slot {
+                index: 4,
+                silent: true,
+            }),
+            ..LaunchPlacement::default()
+        };
+        assert!(wm.map_window_with_policy_in(
+            key(2),
+            output,
+            output,
+            &silent_slot.overlay(WindowPolicy::default())
+        ));
+        assert_eq!(wm.current, 0);
+        assert_eq!(wm.workspace_of(key(2)), Some(4));
+        assert!(!wm.is_visible(key(2)));
+        assert_eq!(wm.focused(), Some(key(1)));
+
+        let focused_slot = LaunchPlacement {
+            workspace: Some(WorkspacePlacement::Slot {
+                index: 2,
+                silent: false,
+            }),
+            ..LaunchPlacement::default()
+        };
+        assert!(wm.map_window_with_policy_in(
+            key(3),
+            output,
+            output,
+            &focused_slot.overlay(WindowPolicy::default())
+        ));
+        assert_eq!(wm.current, 2);
+        assert_eq!(wm.workspace_of(key(3)), Some(2));
+        assert!(wm.is_visible(key(3)));
+        assert_eq!(wm.focused(), Some(key(3)));
+
+        let nofocus_slot = LaunchPlacement {
+            no_initial_focus: Some(true),
+            workspace: Some(WorkspacePlacement::Slot {
+                index: 5,
+                silent: false,
+            }),
+            ..LaunchPlacement::default()
+        };
+        assert!(wm.map_window_with_policy_in(
+            key(4),
+            output,
+            output,
+            &nofocus_slot.overlay(WindowPolicy::default())
+        ));
+        assert_eq!(wm.current, 2);
+        assert_eq!(wm.workspace_of(key(4)), Some(5));
+        assert!(!wm.is_visible(key(4)));
+
+        let mut qconsole = Wm::new();
+        let float_special = LaunchPlacement {
+            floating: Some(true),
+            no_initial_focus: Some(true),
+            size: Some((200, 120)),
+            workspace: Some(WorkspacePlacement::Special {
+                name: special("qconsole"),
+                silent: false,
+            }),
+        };
+        assert!(qconsole.map_window_with_policy_in(
+            key(1),
+            output,
+            output,
+            &float_special.overlay(WindowPolicy::default())
+        ));
+        assert_eq!(qconsole.active_special(), Some("qconsole"));
+        assert_eq!(qconsole.effective_workspace(), WORKSPACE_COUNT);
+        assert_eq!(qconsole.workspace_of(key(1)), Some(WORKSPACE_COUNT));
+        assert!(qconsole.is_floating(key(1)));
+        assert_eq!(
+            qconsole
+                .rect_for(key(1), output, output)
+                .map(|rect| (rect.width, rect.height)),
+            Some((200, 120))
+        );
+        assert!(qconsole.is_visible(key(1)));
+
+        let mut hidden = Wm::new();
+        assert!(hidden.map_window_in(key(1), output, output));
+        let hidden_special = LaunchPlacement {
+            workspace: Some(WorkspacePlacement::Special {
+                name: special("qconsole"),
+                silent: true,
+            }),
+            ..LaunchPlacement::default()
+        };
+        assert!(hidden.map_window_with_policy_in(
+            key(2),
+            output,
+            output,
+            &hidden_special.overlay(WindowPolicy::default())
+        ));
+        assert_eq!(hidden.active_special(), None);
+        assert_eq!(hidden.current, 0);
+        assert_eq!(hidden.workspace_of(key(2)), Some(WORKSPACE_COUNT));
+        assert!(!hidden.is_visible(key(2)));
+        assert_eq!(hidden.focused(), Some(key(1)));
+        assert_eq!(
+            hidden.rect_for(key(2), output, output),
+            Some(TileRect::new(80, 0, 480, 240))
+        );
+
+        // A normal target stays silent while a special overlay is active.
+        assert!(hidden
+            .apply_command_in(
+                WmCommand::ToggleSpecial(special("scratchpad")),
+                output,
+                output
+            )
+            .changed());
+        assert_eq!(hidden.active_special(), Some("scratchpad"));
+        let normal = LaunchPlacement {
+            workspace: Some(WorkspacePlacement::Slot {
+                index: 3,
+                silent: false,
+            }),
+            ..LaunchPlacement::default()
+        };
+        assert!(hidden.map_window_with_policy_in(
+            key(3),
+            output,
+            output,
+            &normal.overlay(WindowPolicy::default())
+        ));
+        assert_eq!(hidden.current, 0);
+        assert_eq!(hidden.active_special(), Some("scratchpad"));
+        assert_eq!(hidden.workspace_of(key(3)), Some(3));
     }
 }

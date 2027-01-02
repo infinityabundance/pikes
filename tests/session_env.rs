@@ -76,6 +76,16 @@ struct TestSession {
 
 impl TestSession {
     fn launch(root: &Path, label: &str, envs: &[(&str, String)], bus: Option<&str>) -> Self {
+        Self::launch_sized(root, label, envs, bus, None)
+    }
+
+    fn launch_sized(
+        root: &Path,
+        label: &str,
+        envs: &[(&str, String)],
+        bus: Option<&str>,
+        output_size: Option<(u32, u32)>,
+    ) -> Self {
         let runtime_dir = root.join(format!("{label}-runtime"));
         DirBuilder::new()
             .mode(0o700)
@@ -94,6 +104,9 @@ impl TestSession {
             .arg("3000");
         if let Some(bus) = bus {
             cmd.arg("--session-bus-address").arg(bus);
+        }
+        if let Some((width, height)) = output_size {
+            cmd.arg("--output-size").arg(format!("{width}x{height}"));
         }
         for (name, value) in envs {
             cmd.env(name, value);
@@ -641,6 +654,61 @@ fn clients(adapter: &AdapterProc) -> (Vec<String>, Vec<u32>) {
         );
     }
     (classes, pids)
+}
+
+fn client_entry(adapter: &AdapterProc, class: &str) -> Option<JsonValue> {
+    let raw = adapter.request("j/clients");
+    let value = parse_json(raw.trim_end(), 64 * 1024).expect("parse j/clients");
+    value
+        .as_array()
+        .expect("j/clients array")
+        .iter()
+        .find(|entry| entry.field("class").and_then(JsonValue::as_str) == Some(class))
+        .cloned()
+}
+
+fn wait_client_entry<F: Fn(&JsonValue) -> bool>(
+    adapter: &AdapterProc,
+    class: &str,
+    predicate: F,
+    what: &str,
+) -> JsonValue {
+    let deadline = Instant::now() + T;
+    loop {
+        if let Some(entry) = client_entry(adapter, class) {
+            if predicate(&entry) {
+                return entry;
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timeout waiting for client {class} {what}; clients={}",
+            adapter.request("j/clients")
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn wait_active_class(adapter: &AdapterProc, class: &str, what: &str) {
+    let deadline = Instant::now() + T;
+    loop {
+        let raw = adapter.request("j/activewindow");
+        let value = parse_json(raw.trim_end(), 64 * 1024).expect("parse j/activewindow");
+        if value.field("class").and_then(JsonValue::as_str) == Some(class) {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timeout waiting for active class {class} {what}: {raw}"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn kill_pid(pid: u32) {
+    if let Some(pid) = rustix::process::Pid::from_raw(pid as i32) {
+        let _ = rustix::process::kill_process(pid, rustix::process::Signal::KILL);
+    }
 }
 
 fn wait_clients(adapter: &AdapterProc, expected: &[&str], what: &str) -> (Vec<String>, Vec<u32>) {
@@ -1827,6 +1895,154 @@ struct LaunchRig {
     _lua: LuaAdapterProc,
     expected_pids: Vec<u32>,
     keep_pid: u32,
+}
+
+#[test]
+fn adapter_exec_cmd_placement_maps_float_size_special_and_focus() {
+    let root = TempRoot::new("ep");
+    let gtk_bin = compile_gtk_fixture(&root.path().join("fixtures"));
+    let mut sess = TestSession::launch_sized(root.path(), "ep", &[], None, Some((1400, 900)));
+    seed_session_env(&sess, root.path(), "ep");
+    let signature = format!("pikes-ep-{}", std::process::id());
+    let adapter = AdapterProc::spawn(&sess, root.path(), &signature);
+
+    let _base_pid = launch_gtk(
+        &sess,
+        root.path(),
+        &gtk_bin,
+        "pikes.placed.base",
+        "Placed Base",
+    );
+    let _ = wait_client_entry(
+        &adapter,
+        "pikes.placed.base",
+        |entry| entry.field("visible").and_then(JsonValue::as_bool) == Some(true),
+        "base window visible",
+    );
+    wait_active_class(&adapter, "pikes.placed.base", "base focused");
+
+    // (a) Consumer-style setsid bash wrapper with float + no_initial_focus +
+    // size table; the spawned descendant carries the launch token in environ.
+    let float_log = root.path().join("placed-float.log");
+    let float_command = format!(
+        "setsid bash -c 'exec {} --log {} --app-id pikes.placed.float --title PlacedFloat --resizable'",
+        gtk_bin.display(),
+        float_log.display()
+    );
+    let response = adapter.dispatch(&format!(
+        "hl.dsp.exec_cmd(\"{float_command}\", {{ float = true, no_initial_focus = true, size = {{ 1280, 800 }} }})"
+    ));
+    assert_eq!(response, "ok", "float placement dispatch: {response:?}");
+    let float_entry = wait_client_entry(
+        &adapter,
+        "pikes.placed.float",
+        |entry| {
+            let floating = entry
+                .field("floating")
+                .and_then(JsonValue::as_bool)
+                .unwrap_or(false);
+            let size = entry
+                .field("size")
+                .and_then(JsonValue::as_array)
+                .map(|parts| {
+                    (
+                        parts.first().and_then(JsonValue::as_u64),
+                        parts.get(1).and_then(JsonValue::as_u64),
+                    )
+                });
+            floating && size == Some((Some(1280), Some(800)))
+        },
+        "floating 1280x800 client",
+    );
+    let float_pid = float_entry
+        .field("pid")
+        .and_then(JsonValue::as_u64)
+        .expect("float client pid") as u32;
+    wait_active_class(&adapter, "pikes.placed.base", "focus stays on base");
+
+    // (b) Special workspace silent placement stays hidden and does not change
+    // the active normal workspace; toggling qconsole reveals the window.
+    let special_log = root.path().join("placed-special.log");
+    let special_command = format!(
+        "exec {} --log {} --app-id pikes.placed.special --title PlacedSpecial",
+        gtk_bin.display(),
+        special_log.display()
+    );
+    let response = adapter.dispatch(&format!(
+        "hl.dsp.exec_cmd(\"{special_command}\", {{ workspace = \"special:qconsole silent\" }})"
+    ));
+    assert_eq!(response, "ok", "special placement dispatch: {response:?}");
+    let special_entry = wait_client_entry(
+        &adapter,
+        "pikes.placed.special",
+        |entry| {
+            let workspace = entry.field("workspace");
+            let hidden = entry.field("visible").and_then(JsonValue::as_bool) == Some(false);
+            hidden
+                && workspace
+                    .and_then(|ws| ws.field("type"))
+                    .and_then(JsonValue::as_str)
+                    == Some("special")
+                && workspace
+                    .and_then(|ws| ws.field("name"))
+                    .and_then(JsonValue::as_str)
+                    == Some("special:qconsole")
+        },
+        "hidden qconsole client",
+    );
+    let special_pid = special_entry
+        .field("pid")
+        .and_then(JsonValue::as_u64)
+        .expect("special client pid") as u32;
+    let status = sess.status();
+    assert_eq!(status["workspace"], "1", "active workspace unchanged");
+    assert_eq!(status["wm_special_active"], "-", "qconsole not activated");
+    assert_eq!(
+        adapter.dispatch("hl.dsp.workspace.toggle_special(\"qconsole\")"),
+        "ok"
+    );
+    let status = sess.wait_status(
+        |s| s.get("wm_special_active").map(String::as_str) == Some("qconsole"),
+        "qconsole revealed",
+    );
+    assert_eq!(status["workspace"], "1");
+    let _ = wait_client_entry(
+        &adapter,
+        "pikes.placed.special",
+        |entry| entry.field("visible").and_then(JsonValue::as_bool) == Some(true),
+        "qconsole client visible after activation",
+    );
+
+    // (c) Unsupported option keys/types fail closed and spawn nothing.
+    let marker = root.path().join("placement-never.txt");
+    for options in [
+        "{ opacity = \"1 1\" }",
+        "{ float = \"yes\" }",
+        "{ floating = true, float = false }",
+        "{ workspace = \"special:bad name\" }",
+        "{ size = { 0, 100 } }",
+        "{ unknown = true }",
+        "{ float = true, }",
+    ] {
+        let expression = format!(
+            "hl.dsp.exec_cmd(\"printf placed > {}\", {options})",
+            marker.display()
+        );
+        let response = adapter.dispatch(&expression);
+        assert!(
+            response != "ok" && !response.starts_with("ok"),
+            "options {options} must be refused: {response:?}"
+        );
+    }
+    std::thread::sleep(Duration::from_millis(80));
+    assert!(
+        !marker.exists(),
+        "refused exec_cmd options must not spawn a process"
+    );
+
+    kill_pid(float_pid);
+    kill_pid(special_pid);
+    sess.quit();
 }
 
 #[test]

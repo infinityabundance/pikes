@@ -246,7 +246,11 @@ impl SessionState {
             Some("session-exec") => {
                 let tokens: Vec<&str> = parts.collect();
                 let response = match exec::parse_exec_args(&tokens) {
-                    Ok((command, startup, locker_launcher)) => {
+                    Ok(args) => {
+                        let command = args.command;
+                        let startup = args.startup;
+                        let locker_launcher = args.locker_launcher;
+                        let placement = args.placement;
                         let locked =
                             self.core.lock_active || self.lock_phase != SessionLockPhase::Unlocked;
                         // A Lost lock has no live owner; the session shell
@@ -266,7 +270,12 @@ impl SessionState {
                             if !locked {
                                 self.session_exec.locked_grants = 0;
                             }
-                            match self.session_exec.exec(&command, startup, locker_launcher) {
+                            match self.session_exec.exec(
+                                &command,
+                                startup,
+                                locker_launcher,
+                                placement.as_ref(),
+                            ) {
                                 ExecStatus::Spawned(pid) => format!("ok exec pid={pid}\n"),
                                 ExecStatus::Skipped(index) => {
                                     format!(
@@ -274,6 +283,9 @@ impl SessionState {
                                     )
                                 }
                                 ExecStatus::Full => "err exec full\n".to_string(),
+                                ExecStatus::PlacementFull => {
+                                    "err exec placement_full\n".to_string()
+                                }
                                 ExecStatus::RoleBusy => "err exec role_busy\n".to_string(),
                                 ExecStatus::SpawnFailed => "err exec spawn_failed\n".to_string(),
                             }

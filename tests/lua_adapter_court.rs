@@ -2830,8 +2830,8 @@ fn external_real_lua_event_callbacks_live_queries_and_closed_dispatch() {
     );
     wait_log_contains(
         &adapter_log,
-        "event action_rejected reason=exec_cmd_options",
-        "pinned qconsole runtime exec_cmd options rejected",
+        "bytes=20 source=runtime",
+        "pinned qconsole runtime exec_cmd placement accepted",
     );
     wait_log_contains(
         &adapter_log,
@@ -3266,7 +3266,7 @@ hl.on("window.destroy", function() error("d200-secret-boom") end)
          pinned_install=records=232 native=86 aliases=95 globals=51 skipped=20\n\
          pinned_events=unique_events=16 registrations=23 deferred=0\n\
          pinned_callbacks=window.open,window.active,workspace.created,workspace.special_active,window.destroy ok no_errors=yes\n\
-         runtime_ignored=workspace_rule runtime_rejected=exec_cmd_options\n\
+         runtime_ignored=workspace_rule runtime_rejected=none qconsole_runtime_exec=placement\n\
          custom_reload=gen2 records=0 config_reloaded_fired=yes old_callbacks_cancelled=yes\n\
          live_queries=active_window,get_window,get_windows_filter_tag_class,get_workspace,get_workspace_windows,get_workspaces,get_active_monitor,get_monitors,get_monitor,get_active_workspace,get_config\n\
          closed_dispatch=tag,float,resize_abs,move_xy,center,special_follow,fullscreen_tag,fullscreen_unfull\n\

@@ -405,6 +405,9 @@ local function classify_dispatch(dispatcher)
   local args = dispatcher._args or {}
   local arg = args[1]
   if kind == "exec_cmd" then
+    if args[2] ~= nil then
+      return "unsupported", "exec_cmd_options"
+    end
     if type(arg) == "string" then
       return "exec", arg
     end
@@ -860,8 +863,78 @@ local function dispatch_focus(arg)
     runtime_reject("dispatch_kind")
   end
 end
+local function exec_cmd_size(value)
+  if type(value) == "table" then
+    if not only_fields(value, { [1] = true, [2] = true }) then return nil end
+    local w, h = int_field(value[1], 1, 16384), int_field(value[2], 1, 16384)
+    if w and h then return w .. "x" .. h end
+    return nil
+  end
+  if type(value) ~= "string" then return nil end
+  local w, h = value:match("^(%d+) (%d+)$")
+  if not w or not h or (w:sub(1, 1) == "0" and #w > 1)
+      or (h:sub(1, 1) == "0" and #h > 1) then
+    return nil
+  end
+  local nw, nh = int_field(tonumber(w), 1, 16384), int_field(tonumber(h), 1, 16384)
+  if not nw or not nh then return nil end
+  return nw .. "x" .. nh
+end
+local function exec_cmd_workspace(value)
+  if type(value) ~= "string" then return nil end
+  local base, silent = value, "0"
+  if #value > 7 and value:sub(-7) == " silent" then
+    base, silent = value:sub(1, -8), "1"
+  end
+  if base:sub(1, 8) == "special:" then
+    local name = special_name(base:sub(9))
+    if not name then return nil end
+    return "ws=special:" .. to_hex(name) .. ":" .. silent
+  end
+  if base:match("^%d+$") and not (#base > 1 and base:sub(1, 1) == "0") then
+    local slot = tonumber(base)
+    if workspace_slot(slot) then
+      return "ws=slot:" .. tostring(slot) .. ":" .. silent
+    end
+  end
+  return nil
+end
+local function exec_cmd_options(options)
+  if options == nil then return nil, true end
+  if type(options) ~= "table" then return nil, false end
+  local allowed = { float = true, floating = true, no_initial_focus = true,
+    size = true, workspace = true }
+  if not only_fields(options, allowed) then return nil, false end
+  if options.float ~= nil and options.floating ~= nil then return nil, false end
+  local items = {}
+  local float = options.float
+  if float == nil then float = options.floating end
+  if float ~= nil then
+    if type(float) ~= "boolean" then return nil, false end
+    items[#items + 1] = "float=" .. (float and "1" or "0")
+  end
+  if options.no_initial_focus ~= nil then
+    if type(options.no_initial_focus) ~= "boolean" then return nil, false end
+    items[#items + 1] = "nofocus=" .. (options.no_initial_focus and "1" or "0")
+  end
+  if options.size ~= nil then
+    local size = exec_cmd_size(options.size)
+    if not size then return nil, false end
+    items[#items + 1] = "size=" .. size
+  end
+  if options.workspace ~= nil then
+    local workspace = exec_cmd_workspace(options.workspace)
+    if not workspace then return nil, false end
+    items[#items + 1] = workspace
+  end
+  if #items == 0 then return nil, true end
+  local spec = table.concat(items, ",")
+  if #spec > 192 then return nil, false end
+  return spec, true
+end
 local function emit_exec_command(command, options)
-  if options ~= nil and (type(options) ~= "table" or next(options) ~= nil) then
+  local placement, ok = exec_cmd_options(options)
+  if not ok then
     runtime_reject("exec_cmd_options")
     return
   end
@@ -871,7 +944,11 @@ local function emit_exec_command(command, options)
     return
   end
   bump("runtime_exec_cmd")
-  emit_action("exec_cmd", to_hex(command))
+  if placement then
+    emit_action("exec_cmd", to_hex(command), placement)
+  else
+    emit_action("exec_cmd", to_hex(command))
+  end
 end
 
 function hl.dispatch(obj)

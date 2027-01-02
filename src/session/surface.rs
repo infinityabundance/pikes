@@ -2941,7 +2941,8 @@ impl SessionState {
             {
                 let output = self.wm_output_rect();
                 let area = self.usable_area_for(&self.layer_stack);
-                if !candidate_wm.map_window_in(root_key, output, area) {
+                let policy = self.wm_launch_policy(root_key.connection, true);
+                if !candidate_wm.map_window_with_policy_in(root_key, output, area, &policy) {
                     self.release_commit_layers(&commits);
                     self.note_commit_rejected(&StateError::LayerLimit);
                     self.set_last_error("commit rejected: LayerLimit");
@@ -3043,8 +3044,9 @@ impl SessionState {
             if matches!(root_node.role, NodeRole::Toplevel) && !self.wm.contains(root_key) {
                 let output = self.wm_output_rect();
                 let area = self.usable_area_for(&self.layer_stack);
+                let policy = self.wm_launch_policy(root_key.connection, false);
                 let mut wm_candidate = self.wm.clone();
-                if !wm_candidate.map_window_in(root_key, output, area) {
+                if !wm_candidate.map_window_with_policy_in(root_key, output, area, &policy) {
                     self.release_commit_layers(&commits);
                     self.note_commit_rejected(&StateError::LayerLimit);
                     self.set_last_error("commit rejected: LayerLimit");

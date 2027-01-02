@@ -112,9 +112,16 @@
 //! * `o.universal_paste` (closed script-dispatch symbol -> authority
 //!   `omarchy-adapter-action universal_paste` queued to the installed Lua
 //!   callback alias; no arbitrary symbol/name accepted)
-//! * `hl.dsp.exec_cmd("<command>")` (no option object; bounded printable
-//!   trimmed command <=1024 bytes -> authority `session-exec <hex>`; the
-//!   exact stock shell launcher keeps its locker-launcher role) and
+//! * `hl.dsp.exec_cmd("<command>")` (bounded printable trimmed command
+//!   <=1024 bytes -> authority `session-exec <hex>`) and
+//!   `hl.dsp.exec_cmd("<command>", { ... })` with the closed Hyprland 0.57.2
+//!   exec-rule option subset `float`/`floating`, `no_initial_focus`, `size`
+//!   (table `{ W, H }` or string `"W H"`, 1..=16384) and `workspace`
+//!   (`"N"`/`"special:<name>"` with optional exact `" silent"`), emitted as
+//!   the canonical placement spec (`session-exec <hex> placement <spec>`);
+//!   an empty table means no placement and every other effect key, wrong
+//!   type, duplicate or out-of-range value fails closed. The exact stock
+//!   shell launcher keeps its locker-launcher role) and
 //!   `hl.dsp.exit()` -> authority `quit`; legacy `workspace <slot>|r+1|r-1|m+1|m-1`,
 //!   `focuswindow address:<hex>` and `exec <command>` map to the same typed
 //!   actions. Non-launcher dispatch is refused while locked.
@@ -152,7 +159,8 @@
 //! `fullscreen` mode, unknown/extra/duplicate fields, malformed/overflowing
 //! integers, escapes, control characters, multiline non-function
 //! expressions, other
-//! `hl.dsp.layout` actions, other `hl.dsp.global` spellings, `hl.dsp.exec_cmd` option objects,
+//! `hl.dsp.layout` actions, other `hl.dsp.global` spellings, `hl.dsp.exec_cmd` option
+//! keys outside the closed placement subset above,
 //! `window.tag` missing sign/invalid/oversized name,
 //! `hl.config`, `hl.window_rule`, arbitrary `eval` expressions (the pinned
 //! minimize focus-without-warp template is translated by the external
@@ -200,6 +208,8 @@ use std::fmt::Write as _;
 
 pub const MONITOR_DESCRIPTION: &str = "Pikes Software Headless";
 
+#[path = "placement.rs"]
+mod placement;
 #[path = "rule_match.rs"]
 mod rule_match;
 #[path = "state.rs"]
@@ -371,7 +381,10 @@ pub enum DispatchAction {
     },
     UniversalPaste,
     LaunchShellLauncher,
-    ExecCommand(String),
+    ExecCommand {
+        command: String,
+        placement: Option<String>,
+    },
     Exit,
 }
 
@@ -488,12 +501,17 @@ impl DispatchAction {
             DispatchAction::LaunchShellLauncher => Some(format!(
                 "session-exec {LAUNCH_SHELL_LAUNCHER_HEX} role locker-launcher"
             )),
-            DispatchAction::ExecCommand(command) => {
+            DispatchAction::ExecCommand { command, placement } => {
                 let mut hex = String::with_capacity(command.len() * 2);
                 for byte in command.bytes() {
                     let _ = write!(hex, "{byte:02x}");
                 }
-                Some(format!("session-exec {hex}"))
+                let mut line = format!("session-exec {hex}");
+                if let Some(spec) = placement {
+                    line.push_str(" placement ");
+                    line.push_str(spec);
+                }
+                Some(line)
             }
             DispatchAction::Exit => Some("quit".to_string()),
         }
@@ -1396,6 +1414,8 @@ enum FieldValue {
     Bool(bool),
     Int(i32),
     WindowCall(String),
+    /// Closed `{ positive-int, positive-int }` pair (exec_cmd `size`).
+    Pair(u32, u32),
 }
 
 struct ExprParser<'a> {
@@ -1502,6 +1522,18 @@ impl<'a> ExprParser<'a> {
             self.expect(")")?;
             return Ok(FieldValue::WindowCall(selector));
         }
+        if self.peek() == Some(b'{') {
+            self.pos += 1;
+            self.skip_spaces();
+            let width = self.parse_exec_dim_token()?;
+            self.skip_spaces();
+            self.expect(",")?;
+            self.skip_spaces();
+            let height = self.parse_exec_dim_token()?;
+            self.skip_spaces();
+            self.expect("}")?;
+            return Ok(FieldValue::Pair(width, height));
+        }
         if self.starts_with("true") || self.starts_with("false") {
             return Ok(FieldValue::Bool(self.parse_keyword_bool()?));
         }
@@ -1518,6 +1550,18 @@ impl<'a> ExprParser<'a> {
             return Ok(FieldValue::Int(parse_int_token(raw)?));
         }
         Err(ERR_UNSUPPORTED)
+    }
+
+    fn parse_exec_dim_token(&mut self) -> Result<u32, &'static str> {
+        let start = self.pos;
+        while self.peek().is_some_and(|byte| byte.is_ascii_digit()) {
+            self.pos += 1;
+        }
+        if self.pos == start {
+            return Err(ERR_UNSUPPORTED);
+        }
+        let raw = std::str::from_utf8(&self.bytes[start..self.pos]).map_err(|_| ERR_UNSUPPORTED)?;
+        parse_exec_dim(raw)
     }
 
     fn parse_fields(&mut self) -> Result<BTreeMap<String, FieldValue>, &'static str> {
@@ -1725,6 +1769,20 @@ fn parse_dim_token(raw: &str) -> Result<u32, &'static str> {
     Ok(value as u32)
 }
 
+fn parse_exec_dim(raw: &str) -> Result<u32, &'static str> {
+    if raw.is_empty()
+        || (raw.len() > 1 && raw.starts_with('0'))
+        || !raw.bytes().all(|byte| byte.is_ascii_digit())
+    {
+        return Err(ERR_UNSUPPORTED);
+    }
+    let value: u32 = raw.parse().map_err(|_| ERR_UNSUPPORTED)?;
+    (1..=MAX_DIM)
+        .contains(&value)
+        .then_some(value)
+        .ok_or(ERR_UNSUPPORTED)
+}
+
 fn parse_optional_window_token(
     token: Option<&str>,
     snapshot: &Snapshot,
@@ -1784,12 +1842,66 @@ fn single_string_action(
     accept(&value).then_some(value).ok_or(ERR_UNSUPPORTED)
 }
 
+/// Convert the parsed closed exec_cmd option table into the canonical
+/// placement spec. Unknown keys, wrong value types, duplicate semantic fields
+/// (`float` + `floating`) and out-of-range values all fail closed.
+fn exec_options_spec(
+    fields: &BTreeMap<String, FieldValue>,
+) -> Result<Option<String>, &'static str> {
+    if fields.is_empty() {
+        return Ok(None);
+    }
+    let (mut float, mut no_focus, mut size, mut workspace) = (None, None, None, None);
+    for (key, value) in fields {
+        match key.as_str() {
+            "float" | "floating" => {
+                if float.is_some() {
+                    return Err(ERR_UNSUPPORTED);
+                }
+                float = Some(expect_bool(value)?);
+            }
+            "no_initial_focus" => no_focus = Some(expect_bool(value)?),
+            "size" => {
+                size = Some(match value {
+                    FieldValue::Str(text) => {
+                        let (width, height) = text.split_once(' ').ok_or(ERR_UNSUPPORTED)?;
+                        (parse_exec_dim(width)?, parse_exec_dim(height)?)
+                    }
+                    FieldValue::Pair(width, height) => (*width, *height),
+                    _ => return Err(ERR_UNSUPPORTED),
+                });
+            }
+            "workspace" => {
+                workspace =
+                    Some(placement::workspace_item(expect_str(value)?).ok_or(ERR_UNSUPPORTED)?);
+            }
+            _ => return Err(ERR_UNSUPPORTED),
+        }
+    }
+    let mut items = Vec::new();
+    if let Some(float) = float {
+        items.push(format!("float={}", u8::from(float)));
+    }
+    if let Some(no_focus) = no_focus {
+        items.push(format!("nofocus={}", u8::from(no_focus)));
+    }
+    if let Some((width, height)) = size {
+        items.push(format!("size={width}x{height}"));
+    }
+    if let Some(workspace) = workspace {
+        items.push(workspace);
+    }
+    let spec = items.join(",");
+    placement::validate_spec(&spec).map_err(|_| ERR_UNSUPPORTED)?;
+    Ok(Some(spec))
+}
+
 fn parse_window_field(value: &FieldValue, snapshot: &Snapshot) -> Result<u64, &'static str> {
     match value {
         FieldValue::Str(selector) | FieldValue::WindowCall(selector) => {
             parse_window_ref(selector, snapshot)
         }
-        FieldValue::Bool(_) | FieldValue::Int(_) => Err(ERR_UNSUPPORTED),
+        FieldValue::Bool(_) | FieldValue::Int(_) | FieldValue::Pair(..) => Err(ERR_UNSUPPORTED),
     }
 }
 
@@ -1803,7 +1915,10 @@ fn resolve_window_field(
     }
 }
 
-fn checked_exec_command(command: &str) -> Result<DispatchAction, &'static str> {
+fn checked_exec_command(
+    command: &str,
+    placement: Option<String>,
+) -> Result<DispatchAction, &'static str> {
     if command.is_empty()
         || command.len() > 1024
         || command.chars().any(char::is_control)
@@ -1811,7 +1926,13 @@ fn checked_exec_command(command: &str) -> Result<DispatchAction, &'static str> {
     {
         return Err(ERR_UNSUPPORTED);
     }
-    Ok(DispatchAction::ExecCommand(command.to_string()))
+    if let Some(spec) = placement.as_deref() {
+        placement::validate_spec(spec).map_err(|_| ERR_UNSUPPORTED)?;
+    }
+    Ok(DispatchAction::ExecCommand {
+        command: command.to_string(),
+        placement,
+    })
 }
 
 fn parse_mods_mask(text: &str) -> Result<u32, &'static str> {
@@ -1900,8 +2021,16 @@ pub fn parse_dispatch(
         let mut parser = ExprParser::new(rest.as_bytes());
         parser.skip_spaces();
         let command = parser.parse_string()?;
+        parser.skip_spaces();
+        let placement = if parser.peek() == Some(b',') {
+            parser.pos += 1;
+            let fields = parser.parse_fields()?;
+            exec_options_spec(&fields)?
+        } else {
+            None
+        };
         finish_call(&mut parser)?;
-        return checked_exec_command(&command);
+        return checked_exec_command(&command, placement);
     }
     if let Some(rest) = trimmed.strip_prefix("workspace ") {
         let rest = rest.trim_matches(' ');
@@ -1961,7 +2090,7 @@ pub fn parse_dispatch(
         });
     }
     if let Some(rest) = trimmed.strip_prefix("exec ") {
-        return checked_exec_command(rest.trim_matches(' '));
+        return checked_exec_command(rest.trim_matches(' '), None);
     }
     if let Some(rest) = trimmed.strip_prefix("fullscreenstate ") {
         let mut tokens = rest.split(' ');
@@ -5364,6 +5493,105 @@ mod tests {
         assert_eq!(
             action.authority_line().as_deref(),
             Some("omarchy-focus-window 28")
+        );
+    }
+
+    #[test]
+    fn exec_cmd_closed_placement_options_parse_canonical_wire() {
+        let snapshot = parse_ok(&state_text("s1", 1, None, false, (0, 0, 320, 240), &[]));
+        let cases = [
+            (
+                "hl.dsp.exec_cmd(\"true\")",
+                format!("session-exec {}", hex_encode("true")),
+            ),
+            (
+                "hl.dsp.exec_cmd(\"true\", {})",
+                format!("session-exec {}", hex_encode("true")),
+            ),
+            (
+                "hl.dsp.exec_cmd(\"true\", { float = true })",
+                format!("session-exec {} placement float=1", hex_encode("true")),
+            ),
+            (
+                "hl.dsp.exec_cmd(\"true\", { floating = false, no_initial_focus = true, size = { 1280, 800 }, workspace = \"special:qconsole silent\" })",
+                format!(
+                    "session-exec {} placement float=0,nofocus=1,size=1280x800,ws=special:71636f6e736f6c65:1",
+                    hex_encode("true")
+                ),
+            ),
+            (
+                "hl.dsp.exec_cmd(\"true\", { workspace = \"2\", size = \"1920 1080\" })",
+                format!(
+                    "session-exec {} placement size=1920x1080,ws=slot:2:0",
+                    hex_encode("true")
+                ),
+            ),
+            (
+                "hl.dsp.exec_cmd(\"true\", { workspace = \"10 silent\" })",
+                format!(
+                    "session-exec {} placement ws=slot:10:1",
+                    hex_encode("true")
+                ),
+            ),
+        ];
+        for (expression, expected) in cases {
+            let action = parse_dispatch(expression, &snapshot).expect(expression);
+            assert_eq!(
+                action.authority_line().as_deref(),
+                Some(expected.as_str()),
+                "{expression}"
+            );
+        }
+        assert_eq!(
+            parse_dispatch("hl.dsp.exec_cmd(\"omarchy-launch-shell\")", &snapshot),
+            Ok(DispatchAction::LaunchShellLauncher)
+        );
+        let launcher = parse_dispatch(
+            "hl.dsp.exec_cmd(\"omarchy-agent --pick\", { workspace = \"special:qconsole silent\" })",
+            &snapshot,
+        )
+        .expect("qconsole agent dispatch");
+        assert_eq!(
+            launcher.authority_line().as_deref(),
+            Some(
+                format!(
+                    "session-exec {} placement ws=special:71636f6e736f6c65:1",
+                    hex_encode("omarchy-agent --pick")
+                )
+                .as_str()
+            )
+        );
+        for bad in [
+            "hl.dsp.exec_cmd(\"true\", { opacity = \"1 1\" })",
+            "hl.dsp.exec_cmd(\"true\", { tag = \"+x\" })",
+            "hl.dsp.exec_cmd(\"true\", { float = \"true\" })",
+            "hl.dsp.exec_cmd(\"true\", { float = true, floating = false })",
+            "hl.dsp.exec_cmd(\"true\", { float = true, float = false })",
+            "hl.dsp.exec_cmd(\"true\", { no_initial_focus = 1 })",
+            "hl.dsp.exec_cmd(\"true\", { size = { 0, 100 } })",
+            "hl.dsp.exec_cmd(\"true\", { size = { 16385, 100 } })",
+            "hl.dsp.exec_cmd(\"true\", { size = { 100 } })",
+            "hl.dsp.exec_cmd(\"true\", { size = \"1920 1080 extra\" })",
+            "hl.dsp.exec_cmd(\"true\", { size = \"1920  1080\" })",
+            "hl.dsp.exec_cmd(\"true\", { workspace = \"0\" })",
+            "hl.dsp.exec_cmd(\"true\", { workspace = \"11\" })",
+            "hl.dsp.exec_cmd(\"true\", { workspace = \"special:\" })",
+            "hl.dsp.exec_cmd(\"true\", { workspace = \"special:bad name\" })",
+            "hl.dsp.exec_cmd(\"true\", { workspace = \"special:qconsole noisy\" })",
+            "hl.dsp.exec_cmd(\"true\", { workspace = 2 })",
+            "hl.dsp.exec_cmd(\"true\", { float = true, })",
+            "hl.dsp.exec_cmd(\"true\", { float = true } extra)",
+            "hl.dsp.exec_cmd(\"true\", { float = true }, { float = false })",
+        ] {
+            assert_eq!(
+                parse_dispatch(bad, &snapshot),
+                Err(ERR_UNSUPPORTED),
+                "{bad:?}"
+            );
+        }
+        assert_eq!(
+            parse_dispatch("hl.dsp.exec_cmd(\"true\", { float = true)", &snapshot),
+            Err(ERR_UNSUPPORTED)
         );
     }
 }

@@ -16764,3 +16764,43 @@ IPC request coverage baseline (D224)
   is not matched (that form is not in the consumer inventory); no differential
   live run against the pinned Hyprland binary was performed; no Lua shim,
   authority or renderer change is made.
+
+## 155. Closed `exec_cmd` placement options and generic launch placement (D313)
+
+- **Syntax.** `hl.dsp.exec_cmd("<command>")` and
+  `hl.dsp.exec_cmd("<command>", { ... })` (hyprctl dispatch expression or
+  runtime `hl.dispatch`), and runtime `hl.exec_cmd("<command>", { ... })`,
+  with the closed option subset: `float`/`floating` boolean,
+  `no_initial_focus` boolean, `size = { W, H }` or `size = "W H"`
+  (`1..=16384`), and `workspace = "N"` (`1..=10`), `"special:<name>"`
+  (`[A-Za-z0-9_-]{1,32}`) or either followed by exact `" silent"`. Empty
+  option tables mean no placement. Duplicate semantic fields, wrong types,
+  trailing commas, unknown keys, out-of-range values and malformed workspace
+  strings fail closed without spawning or mutating state. Binding-level Lua
+  `hl.dsp.exec_cmd(cmd, options)` is explicitly unsupported (skipped).
+- **Wire.** The adapter maps options to one canonical spec
+  (`float=0|1`, `nofocus=0|1`, `size=WxH`, `ws=slot:<1..=10>:<0|1>` or
+  `ws=special:<lowercase-hex-name>:<0|1>`, <=192 bytes, unique keys) sent as
+  `session-exec <hex> [startup N] [role locker-launcher] placement <spec>`
+  (authority accepts modifiers in any order, each once). Runtime Lua actions
+  use `action exec_cmd <hex> [<spec>]`. Each boundary validates independently.
+- **Authority ownership.** The authority owns one bounded generic launch
+  placement table (max 16 entries, 60 s expiry): a placed spawn receives a
+  random `PIKES_LAUNCH_TOKEN` (128-bit from `/dev/urandom`), and the first new
+  toplevel of that process (or a descendant carrying the token in a bounded
+  64 KiB `/proc/<pid>/environ` read) consumes the placement once (pinned
+  token-first, spawned-pid fallback). Placement overlays only its explicit
+  properties over the adapter pre-map policy (and over the default policy on
+  timeout/stale fallback): float/unfloat (unfloat clears pin),
+  `no_initial_focus`, initial size, and initial workspace target. A normal
+  slot stays hidden when silent, `no_initial_focus` is set or a special
+  overlay is active; a special target is created lazily and activated only
+  when not silent; while the session is locked every workspace target is
+  forced silent so lock state and visible workspace never change. Layers,
+  subsurfaces and popups never consume placements and no launch env token is
+  set for unplaced spawns. Existing window-rule effects outside this closed
+  subset remain rejected as exec options and are tracked separately.
+- **Evidence.** Unit, real `pikes-compat-hypr` + compiled GTK3 integration
+  (`tests/session_env.rs::adapter_exec_cmd_placement_maps_float_size_special_and_focus`),
+  pinned real-Lua court (7/0) and full default suite (1,311/0/61) evidence in
+  `docs/evidence.md` D313; consumer inventory Q61 Implemented.

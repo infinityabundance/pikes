@@ -892,7 +892,17 @@ fn hypr_ipc_serves_state_dispatch_events_and_refusals() {
         format!("hl.dsp.window.center({{ window = \"address:{addr_a}\", extra = 1 }})"),
         "hl.dsp.layout(\"dwindle\")".to_string(),
         "hl.dsp.global(\"fullscreen\")".to_string(),
-        "hl.dsp.exec_cmd(\"command\", { float = true })".to_string(),
+        "hl.dsp.exec_cmd(\"command\", { opacity = \"1 1\" })".to_string(),
+        "hl.dsp.exec_cmd(\"command\", { float = \"yes\" })".to_string(),
+        "hl.dsp.exec_cmd(\"command\", { floating = true, float = false })".to_string(),
+        "hl.dsp.exec_cmd(\"command\", { size = { 0, 100 } })".to_string(),
+        "hl.dsp.exec_cmd(\"command\", { size = \"1920 0\" })".to_string(),
+        "hl.dsp.exec_cmd(\"command\", { workspace = \"special:bad name\" })".to_string(),
+        "hl.dsp.exec_cmd(\"command\", { workspace = \"11\" })".to_string(),
+        "hl.dsp.exec_cmd(\"command\", { workspace = \"2 extra\" })".to_string(),
+        "hl.dsp.exec_cmd(\"command\", { float = true, })".to_string(),
+        "hl.dsp.exec_cmd(\"command\", { unknown = true })".to_string(),
+        "hl.dsp.exec_cmd(\"command\", { no_initial_focus = 1 })".to_string(),
         "hl.dsp.exec_cmd(\"unterminated)".to_string(),
         "o.workspaces.focus(2, \"DVI-1\")".to_string(),
     ];
@@ -2608,7 +2618,10 @@ fn hyprctl_shim_serves_closed_subset_and_forwards_adapter_requests() {
     let stderr = assert_shim_rejected(
         &link,
         &work,
-        &["dispatch", "hl.dsp.exec_cmd(\"command\", { float = true })"],
+        &[
+            "dispatch",
+            "hl.dsp.exec_cmd(\"command\", { opacity = \"1 1\" })",
+        ],
         Some(&xdg),
         Some(&signature),
         "shim rejected dispatch",
@@ -6505,7 +6518,7 @@ fn hypr_ipc_exact_stock_shell_launcher_dispatch_marks_locker_launcher_role() {
     assert!(sess.session_env("PATH", &path).starts_with("ok env"));
     let signature = format!("hypr-d226-{}", std::process::id());
     let mut adapter = AdapterProc::spawn(&sess, &xdg, &signature);
-    let rejected = adapter.dispatch("hl.dsp.exec_cmd(\"command\", { float = true })");
+    let rejected = adapter.dispatch("hl.dsp.exec_cmd(\"command\", { opacity = \"1 1\" })");
     assert!(
         rejected != "ok" && !rejected.starts_with("ok"),
         "unsupported exec_cmd options must stay refused: {rejected:?}"

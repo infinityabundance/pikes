@@ -211,6 +211,7 @@ int main(int argc, char **argv) {
     const char *app_id = "pikes-gtk-fixture";
     const char *title = "Pikes GTK Fixture";
     int fullscreen = 0;
+    int resizable = 0;
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--log") == 0 && i + 1 < argc) {
             log_path = argv[++i];
@@ -220,6 +221,8 @@ int main(int argc, char **argv) {
             title = argv[++i];
         } else if (strcmp(argv[i], "--fullscreen") == 0) {
             fullscreen = 1;
+        } else if (strcmp(argv[i], "--resizable") == 0) {
+            resizable = 1;
         }
     }
     if (!log_path) {
@@ -247,9 +250,11 @@ int main(int argc, char **argv) {
         gtk_window_set_resizable(GTK_WINDOW(window), TRUE);
         gtk_window_set_default_size(GTK_WINDOW(window), 300, 220);
     } else {
-        gtk_window_set_resizable(GTK_WINDOW(window), FALSE);
+        gtk_window_set_resizable(GTK_WINDOW(window), resizable ? TRUE : FALSE);
         gtk_window_set_default_size(GTK_WINDOW(window), 300, 220);
-        gtk_widget_set_size_request(window, 300, 220);
+        if (!resizable) {
+            gtk_widget_set_size_request(window, 300, 220);
+        }
     }
     g_signal_connect(window, "destroy", G_CALLBACK(gtk_main_quit), NULL);
     g_signal_connect(window, "map-event", G_CALLBACK(window_map_event), NULL);

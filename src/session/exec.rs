@@ -11,15 +11,20 @@
 
 use crate::RetainCompact;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::io::Read;
 use std::os::fd::OwnedFd;
 use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rustix::process::{kill_process_group, pidfd_open, Pid, PidfdFlags, Signal};
 
 use crate::core::reject_if;
+use crate::core::wm::{
+    LaunchPlacement, SpecialWorkspaceName, WorkspacePlacement, MAX_SPECIAL_NAME_BYTES,
+    WORKSPACE_COUNT,
+};
 
 pub(super) const MAX_SESSION_CHILDREN: usize = 128;
 pub(super) const MAX_COMMAND_BYTES: usize = 1024;
@@ -31,6 +36,12 @@ const MAX_STARTUP_INDEX: u32 = 4096;
 const MAX_RECENT_GROUPS: usize = 128;
 pub(super) const REAP_POLL_INTERVAL: Duration = Duration::from_millis(50);
 pub(super) const MAX_SIGNATURE_BYTES: usize = 64;
+const MAX_PLACEMENT_SPEC_BYTES: usize = 192;
+const MAX_PLACEMENT_SIZE: u32 = 16384;
+const MAX_PENDING_LAUNCHES: usize = 16;
+const LAUNCH_PLACEMENT_TTL: Duration = Duration::from_secs(60);
+const MAX_PROC_ENVIRON_BYTES: usize = 64 * 1024;
+const LAUNCH_TOKEN_ENV: &str = "PIKES_LAUNCH_TOKEN";
 
 fn decode_hex(hex: &str, max_bytes: usize) -> Result<Vec<u8>, &'static str> {
     crate::hex::decode_bounded(hex, max_bytes).ok_or("invalid")
@@ -71,19 +82,111 @@ pub(super) fn valid_bus_address(address: &str) -> bool {
     !address.is_empty() && valid_env_value(address)
 }
 
-/// Parse `session-exec <hex-command> [startup <index>] [role locker-launcher]`.
-/// The authority independently revalidates the printable, non-control 1..=1024
-/// byte command envelope; the adapter is outside the trusted boundary.
-pub(super) fn parse_exec_args(
-    tokens: &[&str],
-) -> Result<(String, Option<u32>, bool), &'static str> {
-    let (hex, startup_raw, locker_launcher) = match tokens {
-        [hex] => (*hex, None, false),
-        [hex, "startup", raw] => (*hex, Some(*raw), false),
-        [hex, "role", "locker-launcher"] => (*hex, None, true),
-        [hex, "startup", raw, "role", "locker-launcher"] => (*hex, Some(*raw), true),
-        _ => return Err("usage"),
+/// Parsed generic `session-exec` request. The authority independently validates
+/// the printable 1..=1024 byte command envelope and the closed placement spec;
+/// the adapter is outside the trusted boundary.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct ExecArgs {
+    pub command: String,
+    pub startup: Option<u32>,
+    pub locker_launcher: bool,
+    pub placement: Option<LaunchPlacement>,
+}
+
+fn parse_placement_number(raw: &str, max: u32) -> Result<u32, &'static str> {
+    if raw.is_empty()
+        || (raw.len() > 1 && raw.starts_with('0'))
+        || !raw.bytes().all(|byte| byte.is_ascii_digit())
+    {
+        return Err("invalid");
+    }
+    let value: u32 = raw.parse().map_err(|_| "invalid")?;
+    (1..=max).contains(&value).then_some(value).ok_or("invalid")
+}
+
+fn parse_placement_flag(raw: &str) -> Result<bool, &'static str> {
+    match raw {
+        "0" => Ok(false),
+        "1" => Ok(true),
+        _ => Err("invalid"),
+    }
+}
+
+fn parse_placement_workspace(value: &str) -> Result<WorkspacePlacement, &'static str> {
+    let mut parts = value.split(':');
+    let (Some(kind), Some(raw), Some(flag), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return Err("invalid");
     };
+    let silent = parse_placement_flag(flag)?;
+    match kind {
+        "slot" => {
+            let slot = parse_placement_number(raw, WORKSPACE_COUNT as u32)?;
+            Ok(WorkspacePlacement::Slot {
+                index: slot as usize - 1,
+                silent,
+            })
+        }
+        "special" => {
+            if raw.is_empty()
+                || !raw.len().is_multiple_of(2)
+                || raw.len() > MAX_SPECIAL_NAME_BYTES * 2
+                || !raw
+                    .bytes()
+                    .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+            {
+                return Err("invalid");
+            }
+            let bytes = crate::hex::decode_bounded(raw, MAX_SPECIAL_NAME_BYTES).ok_or("invalid")?;
+            let name = String::from_utf8(bytes).map_err(|_| "invalid")?;
+            let name = SpecialWorkspaceName::parse(&name).ok_or("invalid")?;
+            Ok(WorkspacePlacement::Special { name, silent })
+        }
+        _ => Err("invalid"),
+    }
+}
+
+fn parse_placement_spec(spec: &str) -> Result<LaunchPlacement, &'static str> {
+    if spec.is_empty() || spec.len() > MAX_PLACEMENT_SPEC_BYTES {
+        return Err("invalid");
+    }
+    let mut placement = LaunchPlacement::default();
+    let mut seen = [false; 4];
+    for item in spec.split(',') {
+        let (key, value) = item.split_once('=').ok_or("invalid")?;
+        let slot = match key {
+            "float" => 0,
+            "nofocus" => 1,
+            "size" => 2,
+            "ws" => 3,
+            _ => return Err("invalid"),
+        };
+        if seen[slot] {
+            return Err("invalid");
+        }
+        seen[slot] = true;
+        match key {
+            "float" => placement.floating = Some(parse_placement_flag(value)?),
+            "nofocus" => placement.no_initial_focus = Some(parse_placement_flag(value)?),
+            "size" => {
+                let (width, height) = value.split_once('x').ok_or("invalid")?;
+                placement.size = Some((
+                    parse_placement_number(width, MAX_PLACEMENT_SIZE)?,
+                    parse_placement_number(height, MAX_PLACEMENT_SIZE)?,
+                ));
+            }
+            _ => placement.workspace = Some(parse_placement_workspace(value)?),
+        }
+    }
+    Ok(placement)
+}
+
+/// Parse `session-exec <hex-command> [startup <index>] [role locker-launcher]
+/// [placement <spec>]` with each modifier at most once in any order. Remaining
+/// or malformed tokens are usage errors; invalid values are `invalid`.
+pub(super) fn parse_exec_args(tokens: &[&str]) -> Result<ExecArgs, &'static str> {
+    let (hex, rest) = tokens.split_first().ok_or("usage")?;
     if hex.is_empty() || hex.len() > MAX_COMMAND_BYTES * 2 {
         return Err("invalid");
     }
@@ -95,18 +198,51 @@ pub(super) fn parse_exec_args(
     {
         return Err("invalid");
     }
-    let startup = match startup_raw {
-        None => None,
-        Some(raw) => {
-            if raw.is_empty() || raw.len() > 10 || !raw.bytes().all(|byte| byte.is_ascii_digit()) {
-                return Err("invalid");
+    let (mut startup, mut locker_launcher, mut placement) = (None, false, None);
+    let mut index = 0;
+    while index < rest.len() {
+        match rest[index] {
+            "startup" => {
+                let raw = *rest.get(index + 1).ok_or("usage")?;
+                if startup.is_some() {
+                    return Err("usage");
+                }
+                if raw.is_empty()
+                    || raw.len() > 10
+                    || !raw.bytes().all(|byte| byte.is_ascii_digit())
+                {
+                    return Err("invalid");
+                }
+                let value: u32 = raw.parse().map_err(|_| "invalid")?;
+                reject_if(value == 0 || value > MAX_STARTUP_INDEX, "invalid")?;
+                startup = Some(value);
+                index += 2;
             }
-            let index: u32 = raw.parse().map_err(|_| "invalid")?;
-            reject_if(index == 0 || index > MAX_STARTUP_INDEX, "invalid")?;
-            Some(index)
+            "role" => {
+                let role = *rest.get(index + 1).ok_or("usage")?;
+                if role != "locker-launcher" || locker_launcher {
+                    return Err("usage");
+                }
+                locker_launcher = true;
+                index += 2;
+            }
+            "placement" => {
+                let raw = *rest.get(index + 1).ok_or("usage")?;
+                if placement.is_some() {
+                    return Err("usage");
+                }
+                placement = Some(parse_placement_spec(raw)?);
+                index += 2;
+            }
+            _ => return Err("usage"),
         }
-    };
-    Ok((command.to_string(), startup, locker_launcher))
+    }
+    Ok(ExecArgs {
+        command: command.to_string(),
+        startup,
+        locker_launcher,
+        placement,
+    })
 }
 
 /// Parse `session-identity signature <sig>`.
@@ -144,8 +280,81 @@ pub(super) enum ExecStatus {
     Spawned(u32),
     Skipped(u32),
     Full,
+    PlacementFull,
     RoleBusy,
     SpawnFailed,
+}
+
+/// One bounded pending launch placement. `token` is an unpredictable 16-byte
+/// nonce exported as `PIKES_LAUNCH_TOKEN` on the spawned child; it is consumed
+/// once by the first mapped toplevel of that process (or a descendant carrying
+/// the token in its environment), matching the pinned exec-rule lifetime.
+struct PendingLaunch {
+    token: u128,
+    pid: u32,
+    placement: LaunchPlacement,
+    expires: Instant,
+}
+
+/// Result of reading `/proc/<pid>/environ` for the launch token. `Present(None)`
+/// means the environment carries a token that is not a valid 32-hex value, so
+/// no pid fallback is allowed (pinned token-first rule).
+enum ProcLaunchToken {
+    Unavailable,
+    Absent,
+    Present(Option<u128>),
+}
+
+fn parse_launch_token_hex(raw: &str) -> Option<u128> {
+    if raw.len() != 32
+        || !raw
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+    {
+        return None;
+    }
+    u128::from_str_radix(raw, 16).ok()
+}
+
+/// Generate one unpredictable launch token from `/dev/urandom`; any open or
+/// read failure returns `None` so the caller fails closed without spawning.
+fn generate_launch_token() -> Option<u128> {
+    let mut bytes = [0u8; 16];
+    let mut file = std::fs::File::open("/dev/urandom").ok()?;
+    file.read_exact(&mut bytes).ok()?;
+    Some(u128::from_be_bytes(bytes))
+}
+
+/// Bounded read of `/proc/<pid>/environ` (<=64 KiB) for the launch token.
+/// The file is opened read-only and never retained; an over-cap or unreadable
+/// file is treated as unavailable, never as an unbounded allocation.
+fn read_proc_launch_token(pid: u32) -> ProcLaunchToken {
+    let Ok(file) = std::fs::File::open(format!("/proc/{pid}/environ")) else {
+        return ProcLaunchToken::Unavailable;
+    };
+    let mut data = Vec::with_capacity(MAX_PROC_ENVIRON_BYTES + 1);
+    if file
+        .take(MAX_PROC_ENVIRON_BYTES as u64 + 1)
+        .read_to_end(&mut data)
+        .is_err()
+        || data.len() > MAX_PROC_ENVIRON_BYTES
+    {
+        return ProcLaunchToken::Unavailable;
+    }
+    let mut found = None;
+    for entry in data.split(|byte| *byte == 0) {
+        let Some(rest) = entry.strip_prefix(b"PIKES_LAUNCH_TOKEN=") else {
+            continue;
+        };
+        let value = std::str::from_utf8(rest)
+            .ok()
+            .and_then(parse_launch_token_hex);
+        found = Some(value);
+    }
+    match found {
+        Some(value) => ProcLaunchToken::Present(value),
+        None => ProcLaunchToken::Absent,
+    }
 }
 
 /// Process-group leader identity captured at spawn. A stale numeric PGID is
@@ -222,6 +431,9 @@ pub(super) struct SessionExec {
     base_env: BTreeMap<String, String>,
     config_env: BTreeMap<String, String>,
     pub(super) startup_done: BTreeSet<u32>,
+    /// Bounded generic launch placements awaiting the first toplevel map of
+    /// their spawned process (60 s expiry, one-shot consumption).
+    pending_launches: Vec<PendingLaunch>,
     /// One-shot grants created only when the authority itself dispatches an
     /// alias whose binding allows locked operation. Consumed by exactly one
     /// `session-exec` while locked; cleared on unlock/disconnect.
@@ -277,6 +489,7 @@ impl SessionExec {
             base_env: BTreeMap::new(),
             config_env: BTreeMap::new(),
             startup_done: BTreeSet::new(),
+            pending_launches: Vec::new(),
             locked_grants: 0,
             spawned_total: 0,
             rejected_total: 0,
@@ -381,7 +594,7 @@ impl SessionExec {
 
     /// Build a session child command with overlays first and protected session
     /// identity applied last, so neither base nor config env can override it.
-    fn build_command(&self, command: &str) -> Command {
+    fn build_command(&self, command: &str, launch_token: Option<u128>) -> Command {
         let mut cmd = Command::new("sh");
         cmd.arg("-c")
             .arg(command)
@@ -411,7 +624,47 @@ impl SessionExec {
                 cmd.env_remove("DBUS_SESSION_BUS_ADDRESS");
             }
         }
+        match launch_token {
+            Some(token) => {
+                cmd.env(LAUNCH_TOKEN_ENV, format!("{token:032x}"));
+            }
+            None => {
+                cmd.env_remove(LAUNCH_TOKEN_ENV);
+            }
+        }
         cmd
+    }
+
+    fn prune_pending_launches(&mut self, now: Instant) {
+        self.pending_launches
+            .retain_compact(|entry| entry.expires > now);
+    }
+
+    /// Consume the one-shot launch placement for one newly mapped toplevel
+    /// process. Token match via `/proc/<pid>/environ` takes precedence over the
+    /// spawned-pid fallback (pinned Hyprland exec rule match order); expired,
+    /// unknown or already consumed placements return `None`.
+    pub(super) fn take_launch_placement(&mut self, client_pid: u32) -> Option<LaunchPlacement> {
+        self.prune_pending_launches(Instant::now());
+        if self.pending_launches.is_empty() {
+            return None;
+        }
+        let index = if client_pid > 1 {
+            match read_proc_launch_token(client_pid) {
+                ProcLaunchToken::Present(Some(token)) => self
+                    .pending_launches
+                    .iter()
+                    .position(|entry| entry.token == token),
+                ProcLaunchToken::Present(None) => return None,
+                ProcLaunchToken::Unavailable | ProcLaunchToken::Absent => self
+                    .pending_launches
+                    .iter()
+                    .position(|entry| entry.pid == client_pid),
+            }
+        } else {
+            None
+        };
+        index.map(|index| self.pending_launches.remove(index).placement)
     }
 
     pub(super) fn exec(
@@ -419,8 +672,10 @@ impl SessionExec {
         command: &str,
         startup: Option<u32>,
         locker_launcher: bool,
+        placement: Option<&LaunchPlacement>,
     ) -> ExecStatus {
         self.reap();
+        self.prune_pending_launches(Instant::now());
         if let Some(index) = startup {
             if self.startup_done.contains(&index) {
                 self.startup_skipped = self.startup_skipped.saturating_add(1);
@@ -435,7 +690,20 @@ impl SessionExec {
             self.rejected_total = self.rejected_total.saturating_add(1);
             return ExecStatus::RoleBusy;
         }
-        let mut cmd = self.build_command(command);
+        let launch_token = if placement.is_some() {
+            if self.pending_launches.len() >= MAX_PENDING_LAUNCHES {
+                self.rejected_total = self.rejected_total.saturating_add(1);
+                return ExecStatus::PlacementFull;
+            }
+            let Some(token) = generate_launch_token() else {
+                self.failed_total = self.failed_total.saturating_add(1);
+                return ExecStatus::SpawnFailed;
+            };
+            Some(token)
+        } else {
+            None
+        };
+        let mut cmd = self.build_command(command, launch_token);
         match cmd.spawn() {
             Ok(child) => {
                 let pid = child.id();
@@ -449,6 +717,14 @@ impl SessionExec {
                     locker_launcher,
                     pidfd,
                 });
+                if let (Some(token), Some(placement)) = (launch_token, placement) {
+                    self.pending_launches.push(PendingLaunch {
+                        token,
+                        pid,
+                        placement: placement.clone(),
+                        expires: Instant::now() + LAUNCH_PLACEMENT_TTL,
+                    });
+                }
                 if let Some(index) = startup {
                     self.startup_done.insert(index);
                 }
@@ -585,24 +861,58 @@ mod tests {
             .map(|(_, value)| value.map(|v| v.to_string_lossy().into_owned()))
     }
 
+    fn args(command: &str, startup: Option<u32>, locker_launcher: bool) -> ExecArgs {
+        ExecArgs {
+            command: command.to_string(),
+            startup,
+            locker_launcher,
+            placement: None,
+        }
+    }
+
     #[test]
     fn command_and_env_lines_validate_closed_and_bounded() {
         let cmd = hex("echo hi");
-        assert_eq!(
-            parse_exec_args(&[&cmd]),
-            Ok(("echo hi".to_string(), None, false))
-        );
+        assert_eq!(parse_exec_args(&[&cmd]), Ok(args("echo hi", None, false)));
         assert_eq!(
             parse_exec_args(&[&cmd, "startup", "3"]),
-            Ok(("echo hi".to_string(), Some(3), false))
+            Ok(args("echo hi", Some(3), false))
         );
         assert_eq!(
             parse_exec_args(&[&cmd, "role", "locker-launcher"]),
-            Ok(("echo hi".to_string(), None, true))
+            Ok(args("echo hi", None, true))
         );
         assert_eq!(
             parse_exec_args(&[&cmd, "startup", "3", "role", "locker-launcher"]),
-            Ok(("echo hi".to_string(), Some(3), true))
+            Ok(args("echo hi", Some(3), true))
+        );
+        // Modifiers are order-independent and a placement spec is parsed
+        // into the closed generic launch placement.
+        let placement_spec = "float=1,nofocus=1,size=1280x800,ws=special:71636f6e736f6c6531:0";
+        let parsed = parse_exec_args(&[
+            &cmd,
+            "placement",
+            placement_spec,
+            "role",
+            "locker-launcher",
+            "startup",
+            "9",
+        ])
+        .expect("ordered exec args");
+        assert_eq!(parsed.command, "echo hi");
+        assert_eq!(parsed.startup, Some(9));
+        assert!(parsed.locker_launcher);
+        let placement = parsed.placement.expect("placement parsed");
+        assert_eq!(placement.floating, Some(true));
+        assert_eq!(placement.no_initial_focus, Some(true));
+        assert_eq!(placement.size, Some((1280, 800)));
+        let special = SpecialWorkspaceName::parse("qconsole1").unwrap();
+        assert_eq!(
+            placement.workspace,
+            Some(WorkspacePlacement::Special {
+                name: special,
+                silent: false
+            })
         );
         for bad in [
             vec![],
@@ -612,12 +922,61 @@ mod tests {
             vec![&hex("cmd"), "startup"],
             vec![&hex("cmd"), "startup", "0"],
             vec![&hex("cmd"), "startup", "4097"],
+            vec![&hex("cmd"), "startup", "1", "startup", "2"],
             vec![&hex("cmd"), "extra"],
             vec![&hex("cmd"), "role", "other"],
             vec![&hex("cmd"), "role", "locker-launcher", "extra"],
+            vec![
+                &hex("cmd"),
+                "role",
+                "locker-launcher",
+                "role",
+                "locker-launcher",
+            ],
+            vec![&hex("cmd"), "placement"],
+            vec![&hex("cmd"), "placement", ""],
+            vec![
+                &hex("cmd"),
+                "placement",
+                "float=1",
+                "placement",
+                "nofocus=1",
+            ],
+            vec![&hex("cmd"), "placement", "opacity=1"],
+            vec![&hex("cmd"), "placement", "float=1,float=0"],
+            vec![&hex("cmd"), "placement", "size=0x10"],
+            vec![&hex("cmd"), "placement", "size=16385x10"],
+            vec![&hex("cmd"), "placement", "ws=slot:0:0"],
+            vec![&hex("cmd"), "placement", "ws=slot:11:0"],
+            vec![&hex("cmd"), "placement", "ws=slot:01:0"],
+            vec![&hex("cmd"), "placement", "ws=slot:1:2"],
+            vec![&hex("cmd"), "placement", "ws=special:zz:0"],
+            vec![&hex("cmd"), "placement", "ws=special:61ff:0"],
+            vec![&hex("cmd"), "placement", "ws=special:2f:0"],
+            vec![&hex("cmd"), "placement", "ws=special::0"],
         ] {
             assert!(parse_exec_args(&bad).is_err(), "{bad:?}");
         }
+        let long_spec = format!("float=1,{}", "x".repeat(193));
+        assert!(parse_exec_args(&[&hex("cmd"), "placement", &long_spec]).is_err());
+        assert_eq!(
+            parse_exec_args(&[
+                &hex("cmd"),
+                "placement",
+                "float=0,nofocus=1,size=1x16384,ws=slot:10:1"
+            ])
+            .expect("valid placement")
+            .placement,
+            Some(LaunchPlacement {
+                floating: Some(false),
+                no_initial_focus: Some(true),
+                size: Some((1, 16384)),
+                workspace: Some(WorkspacePlacement::Slot {
+                    index: 9,
+                    silent: true
+                }),
+            })
+        );
         assert_eq!(
             parse_env_args(&["GOOD_NAME", &hex("value")]),
             Ok(("GOOD_NAME".to_string(), "value".to_string(), false))
@@ -684,7 +1043,7 @@ mod tests {
 
         let mut exec = new_exec();
         assert!(matches!(
-            exec.exec("true", None, false),
+            exec.exec("true", None, false, None),
             ExecStatus::Spawned(_)
         ));
         assert!(
@@ -715,20 +1074,20 @@ mod tests {
     #[test]
     fn locker_launcher_role_is_bounded_and_clears_when_dead() {
         let mut exec = new_exec();
-        let ExecStatus::Spawned(pgid) = exec.exec("sleep 5", None, true) else {
+        let ExecStatus::Spawned(pgid) = exec.exec("sleep 5", None, true, None) else {
             panic!("marked child spawn");
         };
         assert_eq!(exec.locker_launcher_group(), Some(pgid));
         assert!(exec.has_live_locker_group(pgid));
         assert!(matches!(
-            exec.exec("sleep 5", None, true),
+            exec.exec("sleep 5", None, true, None),
             ExecStatus::RoleBusy
         ));
         exec.shutdown();
         assert_eq!(exec.locker_launcher_group(), None);
         assert!(!exec.has_live_locker_group(pgid));
         assert!(matches!(
-            exec.exec("true", None, true),
+            exec.exec("true", None, true, None),
             ExecStatus::Spawned(_)
         ));
         let deadline = std::time::Instant::now() + Duration::from_secs(2);
@@ -780,7 +1139,7 @@ mod tests {
             config.insert(name.to_string(), value.to_string());
         }
         assert!(exec.apply_config_env(&config));
-        let cmd = exec.build_command("true");
+        let cmd = exec.build_command("true", None);
         let expected_display = runtime.join("wayland-0");
         assert!(expected_display.is_absolute());
         assert_eq!(
@@ -814,16 +1173,22 @@ mod tests {
             Some(Some("Adwaita".to_string()))
         );
         exec.set_identity_signature("pikes-test-sig").expect("sig");
-        let cmd = exec.build_command("true");
+        let cmd = exec.build_command("true", None);
         assert_eq!(
             env_override(&cmd, "HYPRLAND_INSTANCE_SIGNATURE"),
             Some(Some("pikes-test-sig".to_string()))
+        );
+        assert_eq!(env_override(&cmd, LAUNCH_TOKEN_ENV), Some(None));
+        let cmd = exec.build_command("true", Some(0x1234));
+        assert_eq!(
+            env_override(&cmd, LAUNCH_TOKEN_ENV),
+            Some(Some(format!("{:032x}", 0x1234u128)))
         );
         let mut no_bus = SessionExec::new(runtime, "wayland-0", None);
         no_bus
             .set_env_var("DBUS_SESSION_BUS_ADDRESS", "evil", false)
             .unwrap();
-        let cmd = no_bus.build_command("true");
+        let cmd = no_bus.build_command("true", None);
         assert_eq!(env_override(&cmd, "DBUS_SESSION_BUS_ADDRESS"), Some(None));
     }
 
@@ -870,6 +1235,115 @@ mod tests {
         assert!(!valid_bus_address("unix:path=/tmp/bus\u{7f}"));
         assert!(!valid_bus_address(&"a".repeat(MAX_ENV_VALUE_BYTES + 1)));
         assert!(valid_bus_address(&"a".repeat(MAX_ENV_VALUE_BYTES)));
+    }
+
+    fn sample_placement() -> LaunchPlacement {
+        LaunchPlacement {
+            floating: Some(true),
+            no_initial_focus: Some(true),
+            size: Some((1280, 800)),
+            workspace: Some(WorkspacePlacement::Special {
+                name: SpecialWorkspaceName::parse("qconsole").unwrap(),
+                silent: true,
+            }),
+        }
+    }
+
+    #[test]
+    fn launch_placement_token_env_pid_fallback_and_one_shot() {
+        let mut exec = new_exec();
+        let placement = sample_placement();
+        let ExecStatus::Spawned(pid) =
+            exec.exec("exec env -u PIKES_LAUNCH_TOKEN sleep 5", None, false, None)
+        else {
+            panic!("spawn pid fallback child");
+        };
+        exec.pending_launches.push(PendingLaunch {
+            token: 0x1234_5678,
+            pid,
+            placement: placement.clone(),
+            expires: Instant::now() + LAUNCH_PLACEMENT_TTL,
+        });
+        assert_eq!(exec.take_launch_placement(pid), Some(placement));
+        assert_eq!(exec.take_launch_placement(pid), None);
+        assert!(exec.pending_launches.is_empty());
+        exec.shutdown();
+    }
+
+    #[test]
+    fn launch_placement_descendant_environ_token_matches_and_is_consumed() {
+        let mut exec = new_exec();
+        let placement = sample_placement();
+        let marker = std::env::temp_dir().join(format!(
+            "pikes-launch-descendant-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let command = format!("sleep 20 & echo $! > {}; wait", marker.to_string_lossy());
+        let ExecStatus::Spawned(child_pid) = exec.exec(&command, None, false, Some(&placement))
+        else {
+            panic!("spawn descendant child");
+        };
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let descendant = loop {
+            if let Some(pid) = std::fs::read_to_string(&marker)
+                .ok()
+                .and_then(|text| text.trim().parse::<u32>().ok())
+            {
+                break pid;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "descendant pid marker not written"
+            );
+            std::thread::yield_now();
+        };
+        assert_ne!(descendant, child_pid);
+        let token = exec.pending_launches[0].token;
+        assert_eq!(
+            env_override(&exec.build_command("true", Some(token)), LAUNCH_TOKEN_ENV),
+            Some(Some(format!("{token:032x}")))
+        );
+        assert_eq!(exec.take_launch_placement(descendant), Some(placement));
+        assert_eq!(exec.take_launch_placement(child_pid), None);
+        assert!(exec.pending_launches.is_empty());
+        exec.shutdown();
+        let _ = std::fs::remove_file(marker);
+    }
+
+    #[test]
+    fn launch_placement_expiry_and_capacity_are_bounded() {
+        let mut exec = new_exec();
+        let placement = sample_placement();
+        exec.pending_launches.push(PendingLaunch {
+            token: 0xabc,
+            pid: 4242,
+            placement: placement.clone(),
+            expires: Instant::now() - Duration::from_secs(1),
+        });
+        assert_eq!(exec.take_launch_placement(999999), None);
+        assert!(exec.pending_launches.is_empty());
+        for index in 0..MAX_PENDING_LAUNCHES {
+            exec.pending_launches.push(PendingLaunch {
+                token: u128::from(index as u64 + 1),
+                pid: 5000 + index as u32,
+                placement: placement.clone(),
+                expires: Instant::now() + LAUNCH_PLACEMENT_TTL,
+            });
+        }
+        assert!(matches!(
+            exec.exec("sleep 5", None, false, Some(&placement)),
+            ExecStatus::PlacementFull
+        ));
+        assert_eq!(exec.children.len(), 0);
+        assert!(matches!(
+            exec.exec("true", None, false, None),
+            ExecStatus::Spawned(_)
+        ));
+        exec.shutdown();
     }
 
     #[test]

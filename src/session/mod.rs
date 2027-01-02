@@ -140,7 +140,8 @@ use crate::core::theme::{
     parse_omarchy_colors, rgb_to_xrgb_bytes, xrgb_bytes_to_hex, MAX_THEME_BYTES,
 };
 use crate::core::wm::{
-    FullscreenMode, TileRect, Wm, WmCommand, MAX_WINDOW_OPACITY_MILLI, WORKSPACE_COUNT,
+    FullscreenMode, LaunchPlacement, TileRect, Wm, WmCommand, MAX_WINDOW_OPACITY_MILLI,
+    WORKSPACE_COUNT,
 };
 use crate::core::{arena_budget_for_output, SnapshotClass, MAX_AGGREGATE_OUTPUT_SNAPSHOT_BYTES};
 use crate::core::{
@@ -631,6 +632,7 @@ struct PendingMap {
     generation: u64,
     deadline: Instant,
     hierarchy: bool,
+    launch: Option<LaunchPlacement>,
 }
 
 /// One bounded post-map rule re-evaluation staged after a tag change or as a

@@ -21975,3 +21975,63 @@ no host devices, no Python). Artifacts are fresh under `lab/artifacts/`.
 - **Non-claims.** No event-socket capture, no pixel/visual/performance claim,
   no source change in D312 beyond deployment scripts; no budget ceiling or
   requirements-v3 edit; no volume deleted.
+
+## D313 — Pinned `exec_cmd` placement options via generic launch placement (Q61)
+
+- **Pinned provenance.** Hyprland 0.57.2 (`11cbc6c5…`) `LuaBindingsDispatchers.cpp`
+  181-205/267-283, `LuaBindingsInternal.cpp` 542-618, `Executor.cpp` 86-197,
+  `WindowRule.cpp` 466-480, `Rule.cpp` 146-153, `WindowRuleApplicator.cpp`
+  541-583 and `Window.cpp` 1278-1310/1370-1420/1478-1490. Pinned Omarchy
+  consumers: `bin/omarchy-agent-look-app:149`, `bin/omarchy-default-agent:183`,
+  `bin/omarchy-agent-look-plugin:145`, `headless:126` and
+  `default/hypr/qconsole.lua:28`.
+- **Implemented surface.** Closed placement options `float`/`floating`,
+  `no_initial_focus`, `size` (`{ W, H }` or `"W H"`, 1..=16384) and
+  `workspace` (`"N"`, `"special:<name>"`, optional `" silent"`) through
+  `hl.dsp.exec_cmd` (hyprctl dispatch expression), runtime `hl.exec_cmd` and
+  runtime `hl.dispatch(hl.dsp.exec_cmd(...))`. Canonical spec
+  `placement <spec>` (`float=`, `nofocus=`, `size=`, `ws=slot:...` /
+  `ws=special:<hex>:...`) validated independently in adapter, shim and
+  authority. Generic authority `LaunchPlacement`/`WorkspacePlacement`,
+  `PIKES_LAUNCH_TOKEN` (16 random bytes) with bounded `/proc/<pid>/environ`
+  token match and spawned-pid fallback, one-shot consumption, 16-record/60 s
+  bounds, staging/direct/hierarchy/locked map hookups and locked silent
+  workspace forcing.
+- **Tests.** Inline: `core::wm::tests::launch_placement_slot_special_overlay_focus_and_qconsole_geometry`,
+  `session::exec::tests::launch_placement_token_env_pid_fallback_and_one_shot`,
+  `launch_placement_descendant_environ_token_matches_and_is_consumed`,
+  `launch_placement_expiry_and_capacity_are_bounded`,
+  `compat_adapter::hypr_ipc::tests::exec_cmd_closed_placement_options_parse_canonical_wire`,
+  `compat_adapter::placement::tests::workspace_item_and_spec_validation_are_bounded`.
+  Integration: `tests/session_env.rs::adapter_exec_cmd_placement_maps_float_size_special_and_focus`
+  (compiled real GTK3 fixture launched through real `pikes-compat-hypr`:
+  float 1280x800 + no_initial_focus leaves focus on base; special:qconsole
+  silent hidden/inactive then revealed by toggle; refusals spawn nothing),
+  updated `tests/compat_lua_adapter.rs` runtime/shim option tests and
+  `tests/hypr_ipc_adapter.rs` positive/negative dispatch tests; updated
+  `tests/lua_adapter_court.rs` qconsole runtime expectation and
+  `tests/omarchy_court.rs` refusal expression.
+- **Verification (bounded lab).** `./lab/run fmt` PASS (`fmt-1798883399`);
+  focused exec/lib tests, `pikes-compat-hypr` 53/0, `pikes-compat-lua` 5/0,
+  placement integration 1/0; `sh lab/lua_audit.sh` PASS with unchanged pinned
+  bind classes/skips; `./lab/run lua-adapter-court` 7 passed / 0 failed / 3
+  filtered (`lua-adapter-court-1798883276`, pinned unmodified config,
+  `qconsole_runtime_exec=placement`, earlier broken needle corrected); full
+  `./lab/run test` (`test-1798883298`) 1,311 passed / 0 failed / 61 ignored
+  across 88 targets; `./lab/run budget` (`budget-1798883095`)
+  `budget_verdict=PASS`: authority 52,740/53,300, renderer 2,399/2,400,
+  adapter Rust 13,690/13,800, Lua shim 2,321/2,345, deployment
+  73,342/74,050, client presentation 3,174/3,300, authority stripped
+  4,271,760/4,700,000 B, Lua adapter stripped 1,078,312/1,220,000 B, Hypr
+  adapter stripped 674,080/695,800 B, deployment stripped
+  6,024,152/6,650,000 B, ready RSS 5,408/6,656 KiB, idle 0 ns / 0 ctx, deps
+  64/70, lock packages 125/130; consumer audit (`shell-1798883208`) PASS:
+  rows=107 citations=188 content_matches=107 citation_matches=188
+  evidence_symbols=55 uncovered 0/0. Inventory Q61 Implemented (86
+  Implemented / 15 Partial / 6 Missing / 0 Verified parity).
+- **Non-claims.** Closed placement subset only (other exec option effects,
+  binding-level Lua `hl.dsp.exec_cmd` options, `HL_EXEC_RULE_TOKEN` export,
+  live deployment/comparison/oracle and visual/performance claims are not
+  made); `omarchy_court`/`working-day-court` and clippy were not rerun here
+  (clippy has 63 pre-existing unrelated lints; zero diagnostics in changed
+  files).

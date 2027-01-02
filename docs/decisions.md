@@ -23943,3 +23943,90 @@ Omarchy edit, no diagnose schema change (`field_count=76`), no minification.
   no visual/pixel/performance parity claim, no Xwayland implementation, no
   authority/renderer/adapter source change in D312 itself (script-only plus
   deployment refresh).
+
+## D313 — Pinned `exec_cmd` placement options via generic launch placement (Q61)
+
+- **Decision.** Implement the pinned Hyprland 0.57.2 `hl.dsp.exec_cmd(command,
+  options)` and runtime `hl.exec_cmd(command, options)` option-object semantics
+  for the closed stock-consumed placement subset, backed by one generic
+  authority primitive (`LaunchPlacement`) rather than Hyprland-specific state
+  in the authority.
+- **Pinned semantics.** Pinned `LuaBindingsDispatchers.cpp` `hlExecCmd`/
+  `dsp_execCmd` (181-205, 267-283) attaches a window-rule table built by
+  `LuaBindingsInternal.cpp::buildRuleFromTable` (542-618; `floating` aliases
+  `float`, unknown keys error, empty table = no rule). `Executor.cpp` (86-197)
+  spawns with an exec token environment variable; `WindowRule.cpp` (466-480)
+  matches the client process environment token first and falls back to the
+  spawned pid; `Rule.cpp` (146-153) expires exec rules after one minute and
+  `WindowRuleApplicator.cpp` (541-583) consumes the rule on the first applying
+  window. `Window.cpp` (1278-1310, 1370-1420, 1478-1490) gives `silent` its
+  no-activate/no-switch meaning, `no_initial_focus` its initial-focus
+  suppression and `size` its configured initial geometry.
+- **Closed option surface (consumer-driven).** Only the option effects exercised
+  by pinned stock Omarchy consumers are accepted: `float` (with `floating`
+  alias; duplicate semantic field rejected), `no_initial_focus`, `size` as
+  `{ W, H }` or `"W H"` (1..=16384), and `workspace` as `"N"` (1..=10),
+  `"special:<name>"` (`[A-Za-z0-9_-]{1,32}`) with optional exact `" silent"`.
+  Every other effect key, wrong type, duplicate, malformed table, trailing
+  comma or out-of-range value fails closed with no spawn and no silent no-op.
+- **Adapter boundary.** `src/compat_adapter/placement.rs` defines the canonical
+  placement spec (`float=0|1`, `nofocus=0|1`, `size=WxH`,
+  `ws=slot:<1..=10>:<0|1>` / `ws=special:<hex-name>:<0|1>`, <=192 bytes,
+  unique keys) and its independent validator. `hypr_ipc.rs` parses the closed
+  Lua-style option table by reusing `ExprParser::parse_fields` with one closed
+  nested pair value, emits `session-exec <hex> placement <spec>` and keeps the
+  exact shell launcher role and legacy `exec` unchanged. `protocol.rs` bounds
+  the runtime action `action exec_cmd <hex> [<spec>]`; the Lua shim serializes
+  runtime `hl.exec_cmd` options into the same spec and explicitly rejects
+  binding-level option objects (skipped, not silently ignored). The adapter
+  never coordinates state or interprets pixels.
+- **Authority primitive.** `core/wm.rs` adds `WorkspacePlacement` and
+  `LaunchPlacement::overlay` (generic per-launch placement applying only
+  explicit fields after adapter policy). `SessionExec` assigns a 128-bit
+  unpredictable `PIKES_LAUNCH_TOKEN` (from `/dev/urandom`) to a placed spawn,
+  records at most 16 pending placements with a 60 s expiry, and consumes one
+  once per first toplevel map by token read from a bounded (64 KiB)
+  `/proc/<client-pid>/environ` or spawned-pid fallback. `map_window_in` now
+  delegates to the policy path (removing duplicated mapping code); pending-map
+  staging, direct mapping, hierarchy and locked paths consume/overlay the
+  placement once; locked maps force workspace placement silent so lock state is
+  never changed; special workspaces are lazily created and activated only when
+  not silent. No Hyprland env var name, Lua syntax or rule language enters the
+  authority.
+- **Consolidation and measured budget revision.** Genuine consolidation first:
+  shared option-table parsing, unified pending-map staging, centralized
+  launch-policy helper, bounded `Read::take` environ read and shared numeric
+  validation reduced net deployment production SLOC by 65 lines versus the
+  first implementation pass and removed duplicated authority map/staging code.
+  The feature is substantive and distributed at its correct boundaries; no
+  code was compressed, excluded, minified or moved out of a measured boundary.
+  Deliberate measured revision: `SOURCE_TOTAL_SLOC_BUDGET` 52,400 -> 53,300
+  (measured 52,740), `ADAPTER_RUST_SLOC_BUDGET` 13,450 -> 13,800 (measured
+  13,690), `ADAPTER_LUA_SHIM_LINES_BUDGET` 2,250 -> 2,345 (measured 2,321) and
+  `DEPLOYMENT_SLOC_BUDGET` 72,800 -> 74,050 (measured 73,342). Binary/RSS/idle
+  ceilings were unchanged and pass.
+- **Acceptance.** Unit: launch placement overlay/workspace/focus/qconsole
+  geometry, placement parsing/validation, token env + pid + descendant environ
+  one-shot/expiry/capacity, closed expression parse canonical wire, runtime
+  action parse, shim option serializer/rejections. Real end-to-end
+  `tests/session_env.rs::adapter_exec_cmd_placement_maps_float_size_special_and_focus`
+  launches a compiled GTK3 client through a real `pikes-compat-hypr` dispatch
+  with the exact stock consumer forms: float 1280x800 with `no_initial_focus`
+  leaves focus on an existing window; `workspace = "special:qconsole silent"`
+  maps hidden on `special:qconsole` without activating it and toggling qconsole
+  reveals it; unsupported options fail closed and spawn nothing. Fresh gates:
+  fmt PASS (`fmt-1798883399`); full `./lab/run test` 1,311 passed / 0 failed /
+  61 ignored (`test-1798883298`); real-Lua court 7 passed / 0 failed
+  (`lua-adapter-court-1798883276`, pinned unmodified config, qconsole runtime
+  exec spawns); budget PASS (`budget-1798883095`); consumer audit PASS
+  (`shell-1798883208`, rows=107 citations=188). Inventory Q61 moves Partial ->
+  Implemented: 86 Implemented / 15 Partial / 6 Missing / 0 Verified parity.
+- **Non-claims.** Other window-rule effects as exec options (opacity, tag,
+  border_size, center, move, pin, fullscreen, maximize, idle_inhibit, etc.)
+  remain explicitly rejected and tracked; Lua binding-level
+  `hl.dsp.exec_cmd(cmd, options)` is explicitly unsupported (skipped) until a
+  real consumer needs it; `HL_EXEC_RULE_TOKEN` is not exported (Pikes uses a
+  generic internal token; apps do not read it); no live comparison/deployment
+  refresh, no differential oracle run, no visual/performance claim in this
+  increment; heavy `omarchy_court`/`working-day-court` were updated and compiled
+  but not run here.

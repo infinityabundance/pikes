@@ -4770,6 +4770,44 @@ claim without evidence. Keep classifications honest and the authority razor-thin
   keyword mutation/cursor visibility/error overlay, no `seterror`
   colour/message form, pinned too-few-arguments message not matched, no live
   differential run.
+  **D313 Q61 `hl.dsp.exec_cmd`/`hl.exec_cmd` placement options:** pinned
+  Hyprland 0.57.2 attaches a window-rule table to a spawned process via an
+  exec token environment variable (`LuaBindingsDispatchers.cpp`
+  `hlExecCmd`/`dsp_execCmd`, `LuaBindingsInternal.cpp::buildRuleFromTable`,
+  `Executor.cpp`, `WindowRule.cpp` exec token/pid match, `Rule.cpp` 1-minute
+  expiry, `WindowRuleApplicator.cpp` one-shot unregister, `Window.cpp`
+  workspace/silent/no_initial_focus/size). Pikes implements the closed
+  stock-consumed option subset (`float`/`floating`, `no_initial_focus`, `size`
+  table or string 1..=16384, `workspace` slot/special plus exact `" silent"`)
+  through one generic authority `LaunchPlacement`/`WorkspacePlacement`
+  primitive: random `PIKES_LAUNCH_TOKEN` exported only for placed spawns,
+  bounded 16-record/60 s one-shot table, token-first `/proc/<pid>/environ`
+  bounded match with spawned-pid fallback, overlay after adapter pre-map
+  policy (and on timeout/stale fallback), silent/no_initial_focus/special
+  target semantics at first toplevel map (locked maps force workspace
+  silent), shared canonical spec validation in adapter/shim/authority, and
+  explicit fail-closed rejection for every other option key/type. Real
+  end-to-end test
+  `tests/session_env.rs::adapter_exec_cmd_placement_maps_float_size_special_and_focus`
+  proves float 1280x800 + no_initial_focus keeps existing focus, special:
+  qconsole silent maps hidden without activating and toggling reveals it, and
+  refusals spawn nothing; pinned real-Lua court 7/0 now spawns qconsole runtime
+  `hl.exec_cmd("omarchy-agent --pick", { workspace = CONSOLE .. " silent" })`
+  with placement; Q61 moves Partial → Implemented (86 Implemented / 15 Partial
+  / 6 Missing / 0 Verified parity). Consolidation (shared option parser,
+  unified pending-map staging, centralized launch-policy helper, bounded
+  environ read) preceded a deliberate measured budget revision: authority
+  52,740/53,300, adapter 13,690/13,800, Lua shim 2,321/2,345, deployment
+  73,342/74,050; binary/RSS/idle ceilings unchanged and PASS. Full default
+  suite 1,311/0/61 (`test-1798883298`), budget PASS
+  (`budget-1798883095`), audit PASS (`shell-1798883208`, rows=107
+  citations=188 evidence_symbols=55). Remaining: other window-rule effects as
+  exec options (opacity/tag/border_size/center/move/pin/fullscreen/maximize/
+  idle_inhibit/no_* etc.) remain explicitly rejected until a pinned consumer
+  requires them; binding-level Lua `hl.dsp.exec_cmd(cmd, options)` is
+  explicitly skipped/unsupported; `HL_EXEC_RULE_TOKEN` is not exported
+  (generic Pikes token only); live deployment/comparison/oracle refresh and
+  heavy `omarchy_court`/`working-day-court` were not run in this increment.
 - [ ] **Full-resolution real applications and capture.** Prove at 1440p, 4K and
   5K with real full-screen GTK, Qt, Chromium, wallpaper layer surfaces and
   multiple tiled/overlapping windows, plus capture, resizing, renderer recovery

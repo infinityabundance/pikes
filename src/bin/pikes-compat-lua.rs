@@ -2236,7 +2236,7 @@ impl Adapter {
                     keycode,
                     down,
                 }) => self.forward_key_state(token, mods, keycode, down),
-                Ok(RuntimeAction::ExecCmd { command }) => {
+                Ok(RuntimeAction::ExecCmd { command, placement }) => {
                     let startup = if runtime
                         .pending_call
                         .as_ref()
@@ -2248,7 +2248,7 @@ impl Adapter {
                     } else {
                         None
                     };
-                    self.forward_exec_cmd(command, startup)
+                    self.forward_exec_cmd(command, startup, placement)
                 }
                 Ok(action) => self.forward_window_action(action),
                 Err(_) => {
@@ -2649,6 +2649,7 @@ impl Adapter {
         &self,
         command: &str,
         startup: Option<u32>,
+        placement: Option<&str>,
     ) -> Result<String, &'static str> {
         let mut request = format!("session-exec {}", state::hex_bytes(command.as_bytes()));
         if let Some(index) = startup {
@@ -2658,6 +2659,10 @@ impl Adapter {
         // with the authority's bounded locker-launcher provenance role.
         if command.trim() == "omarchy-launch-shell" {
             request.push_str(" role locker-launcher");
+        }
+        if let Some(spec) = placement {
+            request.push_str(" placement ");
+            request.push_str(spec);
         }
         ctl::ctl_request_bounded(&self.opts.runtime_dir, &request, ACTION_CTL_TIMEOUT)
             .map(|response| response.trim().to_string())
@@ -2677,7 +2682,12 @@ impl Adapter {
         }
     }
 
-    fn forward_exec_cmd(&mut self, command: String, startup: Option<u32>) -> ActionClass {
+    fn forward_exec_cmd(
+        &mut self,
+        command: String,
+        startup: Option<u32>,
+        placement: Option<String>,
+    ) -> ActionClass {
         if self.last_snapshot.is_none() {
             self.logger
                 .log("event exec_cmd result=rejected reason=no_state");
@@ -2694,7 +2704,7 @@ impl Adapter {
         } else {
             "runtime"
         };
-        let response = self.session_exec_request(&command, startup);
+        let response = self.session_exec_request(&command, startup, placement.as_deref());
         log_exec_outcome(
             &mut self.logger,
             "event exec_cmd ",
@@ -2744,7 +2754,7 @@ impl Adapter {
             return;
         }
         let bytes = exec.len();
-        let response = self.session_exec_request(&exec, None);
+        let response = self.session_exec_request(&exec, None, None);
         let prefix = format!("event dispatch alias={} ", log_escape(alias));
         log_exec_outcome(
             &mut self.logger,

@@ -11,12 +11,20 @@ use crate::core::input::{
     POINTER_EDGE_LEFT, POINTER_EDGE_RIGHT, POINTER_EDGE_TOP,
 };
 use crate::core::wm::{
-    fit_aspect_ratio, CommandOutcome, WindowPolicy, MAX_FLOAT_COORD, MAX_FLOAT_DIMENSION,
-    MAX_RESIZE_PIXELS,
+    fit_aspect_ratio, CommandOutcome, LaunchPlacement, WindowPolicy, WorkspacePlacement,
+    MAX_FLOAT_COORD, MAX_FLOAT_DIMENSION, MAX_RESIZE_PIXELS,
 };
 use crate::RetainCompact;
 
 const MAX_PENDING_EVALS: usize = 4;
+
+/// Layer, callbacks and presentation feedback returned unchanged when a
+/// pending-map stage is refused before admission.
+type StagedMapParts = (
+    Layer,
+    Vec<wl_callback::WlCallback>,
+    Vec<presentation::FeedbackRecord>,
+);
 
 fn expand_tile_rect(rect: TileRect, by: i32) -> TileRect {
     if rect.is_empty() || by <= 0 {
@@ -51,6 +59,31 @@ impl SessionState {
             self.wm_output_rect(),
             self.usable_area_for(&self.layer_stack),
         )
+    }
+
+    /// Consume the one-shot launch placement of the client on `connection`,
+    /// keyed by the authority-observed client pid (token env match inside the
+    /// authority, pid fallback in `SessionExec`).
+    fn wm_take_launch_placement(&mut self, connection: ConnectionId) -> Option<LaunchPlacement> {
+        let pid = self.clients.pid_for(connection);
+        self.session_exec.take_launch_placement(pid)
+    }
+
+    /// Consume the launch placement for `connection` as a ready pre-map policy.
+    /// While locked, workspace targets are forced silent so lock state and the
+    /// visible workspace never change; float/size/no_initial_focus still apply.
+    pub(super) fn wm_launch_policy(
+        &mut self,
+        connection: ConnectionId,
+        locked: bool,
+    ) -> WindowPolicy {
+        let Some(mut placement) = self.wm_take_launch_placement(connection) else {
+            return WindowPolicy::default();
+        };
+        if locked {
+            placement.workspace = placement.workspace.map(WorkspacePlacement::silent);
+        }
+        placement.overlay(WindowPolicy::default())
     }
 
     fn wm_unlocked(&self) -> bool {
@@ -1315,8 +1348,13 @@ impl SessionState {
         let was_new = !self.wm.contains(key);
         let (output, area) = self.wm_geometry();
         let mut candidate = was_new.then(|| self.wm.clone());
+        let policy = if was_new {
+            self.wm_launch_policy(key.connection, true)
+        } else {
+            WindowPolicy::default()
+        };
         if let Some(candidate) = candidate.as_mut() {
-            if !candidate.map_window_in(key, output, area) {
+            if !candidate.map_window_with_policy_in(key, output, area, &policy) {
                 self.note_commit_rejected(&StateError::LayerLimit);
                 self.set_last_error("commit rejected: LayerLimit");
                 self.complete_callbacks_now(callbacks);
@@ -1387,28 +1425,81 @@ impl SessionState {
             return;
         }
         if was_new && self.wm_unlocked() && self.adapter.rules_active() {
-            if self.pending_maps.len() >= MAX_PENDING_MAPS {
-                self.adapter
-                    .note_policy_fallback(adapter_ipc::PolicyFallback::Full);
-            } else if let Some((token, generation)) = self.wm_queue_policy_request(key) {
-                self.pending_maps.push(PendingMap {
-                    key,
-                    connection,
-                    layer,
-                    callbacks,
-                    feedback: std::mem::take(pending),
-                    token,
-                    generation,
-                    deadline: Instant::now()
-                        + Duration::from_millis(adapter_ipc::POLICY_DEADLINE_MS),
-                    hierarchy: false,
-                });
-                bump(&mut self.adapter.policy_requests, 1);
-                self.bump_state_generation();
-                return;
+            match self.wm_stage_pending_map(
+                key,
+                connection,
+                layer,
+                callbacks,
+                std::mem::take(pending),
+                false,
+            ) {
+                Ok(()) => return,
+                Err(parts) => {
+                    let (layer, callbacks, feedback) = *parts;
+                    *pending = feedback;
+                    self.wm_apply_direct_map(key, connection, layer, callbacks, pending);
+                    return;
+                }
             }
         }
-        self.wm_apply_commit_with_policy(key, connection, layer, callbacks, None, pending);
+        self.wm_apply_direct_map(key, connection, layer, callbacks, pending);
+    }
+
+    /// Stage one first-commit map pending the adapter policy reply; on failure
+    /// the layer/callbacks/feedback are returned unchanged and no placement is
+    /// consumed. The launch placement is taken only after capacity and queue
+    /// admission succeed.
+    fn wm_stage_pending_map(
+        &mut self,
+        key: SurfaceKey,
+        connection: ConnectionId,
+        layer: Layer,
+        callbacks: Vec<wl_callback::WlCallback>,
+        feedback: Vec<presentation::FeedbackRecord>,
+        hierarchy: bool,
+    ) -> Result<(), Box<StagedMapParts>> {
+        if self.pending_maps.len() >= MAX_PENDING_MAPS {
+            self.adapter
+                .note_policy_fallback(adapter_ipc::PolicyFallback::Full);
+            return Err(Box::new((layer, callbacks, feedback)));
+        }
+        let Some((token, generation)) = self.wm_queue_policy_request(key) else {
+            return Err(Box::new((layer, callbacks, feedback)));
+        };
+        let launch = self.wm_take_launch_placement(connection);
+        self.pending_maps.push(PendingMap {
+            key,
+            connection,
+            layer,
+            callbacks,
+            feedback,
+            token,
+            generation,
+            deadline: Instant::now() + Duration::from_millis(adapter_ipc::POLICY_DEADLINE_MS),
+            hierarchy,
+            launch,
+        });
+        bump(&mut self.adapter.policy_requests, 1);
+        self.bump_state_generation();
+        Ok(())
+    }
+
+    /// Apply one non-staged toplevel commit, consuming a pending launch
+    /// placement exactly once for a new toplevel window.
+    fn wm_apply_direct_map(
+        &mut self,
+        key: SurfaceKey,
+        connection: ConnectionId,
+        layer: Layer,
+        callbacks: Vec<wl_callback::WlCallback>,
+        pending: &mut Vec<presentation::FeedbackRecord>,
+    ) {
+        let policy = if self.wm.contains(key) {
+            WindowPolicy::default()
+        } else {
+            self.wm_launch_policy(connection, false)
+        };
+        self.wm_apply_commit_with_policy(key, connection, layer, callbacks, Some(&policy), pending);
     }
 
     /// Stage one single-toplevel hierarchy first-commit map under the same
@@ -1440,27 +1531,21 @@ impl SessionState {
         if !(self.wm_unlocked() && self.adapter.rules_active()) {
             return Err(callbacks);
         }
-        if self.pending_maps.len() >= MAX_PENDING_MAPS {
-            self.adapter
-                .note_policy_fallback(adapter_ipc::PolicyFallback::Full);
-            return Err(callbacks);
-        }
-        let Some((token, generation)) = self.wm_queue_policy_request(key) else {
-            return Err(callbacks);
-        };
-        self.pending_maps.push(PendingMap {
+        match self.wm_stage_pending_map(
             key,
             connection,
             layer,
             callbacks,
-            feedback: std::mem::take(pending),
-            token,
-            generation,
-            deadline: Instant::now() + Duration::from_millis(adapter_ipc::POLICY_DEADLINE_MS),
-            hierarchy: true,
-        });
-        bump(&mut self.adapter.policy_requests, 1);
-        self.bump_state_generation();
+            std::mem::take(pending),
+            true,
+        ) {
+            Ok(()) => {}
+            Err(parts) => {
+                let (_layer, callbacks, feedback) = *parts;
+                *pending = feedback;
+                return Err(callbacks);
+            }
+        }
         if geometry_changed {
             self.bump_layout_generation();
         }
@@ -1503,9 +1588,14 @@ impl SessionState {
         else {
             return;
         };
-        let (token, generation, deadline) = {
+        let (token, generation, deadline, launch) = {
             let pending = &self.pending_maps[index];
-            (pending.token, pending.generation, pending.deadline)
+            (
+                pending.token,
+                pending.generation,
+                pending.deadline,
+                pending.launch.clone(),
+            )
         };
         let old = std::mem::replace(
             &mut self.pending_maps[index],
@@ -1519,6 +1609,7 @@ impl SessionState {
                 generation,
                 deadline,
                 hierarchy,
+                launch,
             },
         );
         self.complete_callbacks_now(old.callbacks);
@@ -1531,12 +1622,17 @@ impl SessionState {
     fn wm_finish_pending_map(&mut self, pending: PendingMap, policy: Option<&WindowPolicy>) {
         let hierarchy = pending.hierarchy;
         let mut feedback = pending.feedback;
+        let base = policy.cloned().unwrap_or_default();
+        let effective = match pending.launch {
+            Some(launch) => launch.overlay(base),
+            None => base,
+        };
         self.wm_apply_commit_with_policy(
             pending.key,
             pending.connection,
             pending.layer,
             pending.callbacks,
-            policy,
+            Some(&effective),
             &mut feedback,
         );
         self.presentation_discard_all(std::mem::take(&mut feedback));
@@ -1562,12 +1658,10 @@ impl SessionState {
         let was_new = !self.wm.contains(key);
         let (output, area) = self.wm_geometry();
         let mut candidate = was_new.then(|| self.wm.clone());
+        let default_policy = WindowPolicy::default();
+        let policy = policy.unwrap_or(&default_policy);
         if let Some(candidate) = candidate.as_mut() {
-            let mapped = match policy {
-                Some(policy) => candidate.map_window_with_policy_in(key, output, area, policy),
-                None => candidate.map_window_in(key, output, area),
-            };
-            if !mapped {
+            if !candidate.map_window_with_policy_in(key, output, area, policy) {
                 self.note_commit_rejected(&StateError::LayerLimit);
                 self.set_last_error("commit rejected: LayerLimit");
                 self.complete_callbacks_now(callbacks);
@@ -1575,17 +1669,15 @@ impl SessionState {
                 return;
             }
             self.wm_apply_pending_mode(key, candidate, output, area);
-            if let Some(policy) = policy {
-                if policy.fullscreen != FullscreenMode::None {
-                    let _ = candidate.apply_command_in(
-                        WmCommand::SetFullscreenMode {
-                            window: Some(key),
-                            mode: policy.fullscreen,
-                        },
-                        output,
-                        area,
-                    );
-                }
+            if policy.fullscreen != FullscreenMode::None {
+                let _ = candidate.apply_command_in(
+                    WmCommand::SetFullscreenMode {
+                        window: Some(key),
+                        mode: policy.fullscreen,
+                    },
+                    output,
+                    area,
+                );
             }
         }
         let wm_ref = candidate.as_ref().unwrap_or(&self.wm);

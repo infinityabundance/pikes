@@ -566,6 +566,7 @@ fn parse_policy_reply_line(line: &str) -> Option<PolicyReply> {
             idle_inhibit,
             keep_aspect_ratio,
             no_screen_share,
+            workspace: None,
         },
         unsupported,
         deferred,

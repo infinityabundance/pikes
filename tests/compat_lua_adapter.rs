@@ -8739,6 +8739,18 @@ fn runtime_exec_cmd_and_env_lines_parse_closed_and_bounded() {
         parse_runtime_action("action exec_cmd 6563686f206869"),
         Ok(RuntimeAction::ExecCmd {
             command: "echo hi".to_string(),
+            placement: None,
+        })
+    );
+    assert_eq!(
+        parse_runtime_action(
+            "action exec_cmd 6563686f206869 float=1,nofocus=1,size=1280x800,ws=special:71636f6e736f6c65:1"
+        ),
+        Ok(RuntimeAction::ExecCmd {
+            command: "echo hi".to_string(),
+            placement: Some(
+                "float=1,nofocus=1,size=1280x800,ws=special:71636f6e736f6c65:1".to_string()
+            ),
         })
     );
     for bad in [
@@ -8749,6 +8761,10 @@ fn runtime_exec_cmd_and_env_lines_parse_closed_and_bounded() {
         "action exec_cmd 6563686f206869 extra",
         &format!("action exec_cmd {}", "61".repeat(1025)),
         "action exec_cmd ff",
+        "action exec_cmd 6563686f206869 opacity=1",
+        "action exec_cmd 6563686f206869 float=1 float=0",
+        "action exec_cmd 6563686f206869 ws=slot:0:0",
+        "action exec_cmd 6563686f206869 ws=special:zz:0",
     ] {
         assert!(parse_runtime_action(bad).is_err(), "{bad:?}");
     }
@@ -9740,15 +9756,16 @@ hl.on("hyprland.start", function()
   hl.exec_cmd(string.rep("x", 1025))
   hl.exec_cmd("bad\ncmd")
   hl.exec_cmd("echo hi", { workspace = "2" })
+  hl.exec_cmd("echo hi", { opacity = "1 1" })
   hl.dispatch(hl.dsp.exec_cmd(string.rep("y", 1025)))
 end)
 "#;
     let adapter = EvalAdapter::spawn(&sess, "d215invalid", invalid_config);
     adapter.wait_log_contains(
-        "event callback_actions id=1 accepted=0 rejected=4 uncertain=0 status=ok",
+        "event callback_actions id=1 accepted=1 rejected=4 uncertain=0 status=ok",
         "bounded invalid exec rejections",
     );
-    assert_eq!(adapter.log_count("event exec_cmd result=spawned"), 0);
+    assert_eq!(adapter.log_count("event exec_cmd result=spawned"), 1);
     assert!(adapter
         .log_text()
         .contains("event action_rejected reason=exec_cmd_invalid"));
@@ -10747,6 +10764,17 @@ hl.on("window.open", function(w)
   assert(w and w.id == 1)
   hl.exec_cmd("bad\ncmd")
   hl.exec_cmd("echo hi", { workspace = "special:qconsole" })
+  hl.exec_cmd("echo hi", { floating = true, no_initial_focus = true, size = { 1280, 800 } })
+  hl.exec_cmd("echo hi", { size = "1920 1080", workspace = "2 silent" })
+  hl.exec_cmd("echo hi", { float = false })
+  hl.exec_cmd("echo hi", {})
+  hl.exec_cmd("echo no", { opacity = "1 1" })
+  hl.exec_cmd("echo no", { floating = true, float = false })
+  hl.exec_cmd("echo no", { size = { 0, 10 } })
+  hl.exec_cmd("echo no", { size = "1920" })
+  hl.exec_cmd("echo no", { workspace = "special:bad name" })
+  hl.exec_cmd("echo no", { float = 1 })
+  hl.exec_cmd("echo no", "options")
   hl.dispatch(hl.dsp.exec_cmd("echo dispatch"))
   hl.exec_cmd("\1")
   hl.on("layer.opened", function() end)
@@ -10763,6 +10791,10 @@ end)
     for expected in [
         "env\tRUNTIME_VAR\t6f6e",
         "action exec_cmd 6563686f206869",
+        "action exec_cmd 6563686f206869 ws=special:71636f6e736f6c65:0",
+        "action exec_cmd 6563686f206869 float=1,nofocus=1,size=1280x800",
+        "action exec_cmd 6563686f206869 size=1920x1080,ws=slot:2:1",
+        "action exec_cmd 6563686f206869 float=0",
         "action exec_cmd 6563686f206469737061746368",
         "action_rejected reason=exec_cmd_invalid",
         "action_rejected reason=exec_cmd_options",
@@ -10784,6 +10816,14 @@ end)
     }
     assert!(!stdout.contains("done 1 error"));
     assert!(!stdout.contains("done 9 error"));
+    assert!(
+        lines
+            .iter()
+            .filter(|line| **line == "action_rejected reason=exec_cmd_options")
+            .count()
+            >= 7,
+        "every malformed option table must reject explicitly: {stdout:?}"
+    );
 }
 
 #[cfg(feature = "lab-hooks")]

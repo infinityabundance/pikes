@@ -4,6 +4,9 @@
 // default-suite protocol tests, never linked into `pikes` or the authority.
 #![allow(dead_code)]
 
+#[path = "placement.rs"]
+mod placement;
+
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
@@ -581,6 +584,7 @@ pub enum RuntimeAction {
     },
     ExecCmd {
         command: String,
+        placement: Option<String>,
     },
 }
 
@@ -2033,14 +2037,30 @@ fn require_runtime_fields(fields: &[&str], expected: usize) -> Result<(), String
 /// `action key_state <token> <mods-mask> <keycode> <down|up>` or a closed
 /// `action window <op> ...` / `action focus_*` window operation.
 pub fn parse_runtime_action(line: &str) -> Result<RuntimeAction, String> {
-    if let Some(hex) = line.strip_prefix("action exec_cmd ") {
-        if line.len() > 16 + MAX_COMMAND_BYTES * 2 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+    if let Some(rest) = line.strip_prefix("action exec_cmd ") {
+        if line.len() > 16 + MAX_COMMAND_BYTES * 2 + 1 + placement::MAX_PLACEMENT_SPEC_BYTES {
+            return Err("malformed runtime action".to_string());
+        }
+        let mut parts = rest.split(' ');
+        let hex = parts
+            .next()
+            .ok_or_else(|| "malformed runtime action".to_string())?;
+        let spec = parts.next();
+        if parts.next().is_some() || hex.is_empty() || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err("malformed runtime action".to_string());
         }
         let command = decode_hex_field(hex, MAX_COMMAND_BYTES, false)
             .map_err(|_| "invalid action command".to_string())?;
         let command = validate_command(&command)?;
-        return Ok(RuntimeAction::ExecCmd { command });
+        let placement = match spec {
+            Some(spec) => {
+                placement::validate_spec(spec)
+                    .map_err(|_| "invalid action placement".to_string())?;
+                Some(spec.to_string())
+            }
+            None => None,
+        };
+        return Ok(RuntimeAction::ExecCmd { command, placement });
     }
     if line.len() > MAX_RUNTIME_ACTION_BYTES || line.chars().any(char::is_control) {
         return Err("malformed runtime action".to_string());
