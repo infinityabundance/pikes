@@ -410,6 +410,12 @@ better execution. Razor-thin is the implementation, not the experience.
   keyboard interop.
 - [ ] Xwayland: real Xwayland lifecycle/XWM/X11 clipboard/input/window state/
   scaling/environment; never reimplement X11 protocol.
+  **D309 differential evidence:** the launch-env probe through each
+  compositor's `hl.dsp.exec_cmd` path found the pinned Hyprland reference
+  launches applications with legacy `DISPLAY` present (Xwayland) while Pikes
+  launches with `legacy_display=absent`; real Xwayland lifecycle plus correct
+  `DISPLAY` propagation (never fabricated without Xwayland) remains required
+  for X11 applications and parity.
 - [ ] DnD offers/actions/drag serial ownership/cancel/lock; clipboard image,
   sweep/persist, watcher restart, permission/lock, differential gate.
 - [ ] Multi-output: virtual multi-output geometry/scale/transform/mirror/hotplug,
@@ -5367,6 +5373,30 @@ claim without evidence. Keep classifications honest and the authority razor-thin
   `xdg_system_bell_v1` v1 and D292 added `wp_alpha_modifier_v1` v1 (32
   interfaces by construction; D291/D292 not yet live-measured in the
   comparison).
+  **D309 launch-env contract + fresh live differential (2027-01-02):** shared
+  workload and standalone desktop now launch a bounded probe through each
+  compositor's real `hl.dsp.exec_cmd`/`hyprctl dispatch` path (before/after
+  accepted config reload in the workload); 11 new comparison rows cover
+  Wayland display/socket/connect, XDG runtime, Hyprland sockets, legacy
+  DISPLAY absence, D-Bus `busctl`, PipeWire/Pulse `pactl` and PipeWire/Pulse
+  sockets. Live desktop rebuilt from HEAD `369081f` D308 binaries
+  (`pikes=66acbaa4…`, `lua=439edf15…`, `hypr=f92de0c5…`; image
+  `54884d70e126`) and recreated over persisted volumes (`result=RAN`, persisted
+  vantablack theme, `font_seed=skipped`, 5/5 layers, 46 shortcuts, 232
+  bindings, 11 bus services, PipeWire/Pulse ready, screencopy ok); probe via
+  Pikes exec: `launch_env_probe=ran`, wayland/socket/connect ok, xdg_runtime
+  present, hypr_sockets present, legacy_display absent, dbus_connect ok,
+  pulse_connect ok, pipewire_sockets present. Fresh comparison run after
+  rebuilding candidate `5d1e8a922c12`/reference `f8b41e6c3153`/harness
+  `d75954404a71`: `rows=30 match=24 diff=6 unknown=0`, `result=RAN` both. All
+  launch-env contracts MATCH except the honest `launch_env_legacy_display`
+  DIFF (reference present via Xwayland; candidate absent) plus its two reload
+  summaries; remaining DIFFs protocol_count 71/37 (live candidate 37 now
+  includes D303/D305/D306 globals), protocol hash and binds 252/232. Single
+  TCG timing 382/167 ms not a certification; `pixel_comparison=NOT_RUN`,
+  `visual_parity_claim=NO`, `performance_claim=NO`. No physical/Xwayland/
+  adapter-replacement-live claim; raw report in the preserved comparison
+  volume.
 - [ ] **Fair timing comparison in the same emulator.** Time menu open, workspace
   switch and wallpaper change on Hyprland and Pikes under identical emulated
   hardware, reporting medians and tail observations honestly (emulator/TCG

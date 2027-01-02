@@ -135,10 +135,121 @@ probe_env() {
     while [ "$i" -lt 40 ] && [ ! -s "$EVIDENCE/$1" ]; do sleep 0.1; i=$((i + 1)); done
     if [ -f "$EVIDENCE/$1" ]; then tr -d '\n' < "$EVIDENCE/$1"; else printf 'missing'; fi
 }
+
+# Bounded launch-environment probe executed through each compositor's real
+# exec_cmd interface. It emits normalized rows atomically and never writes to
+# stdout/stderr; short timeouts keep a stalled service from hanging the run.
+cat > /tmp/pikes-launch-env-probe.sh <<'EOF'
+#!/bin/sh
+out="${1:-}"
+[ -n "$out" ] || exit 0
+tmp="$out.tmp"
+exec >/dev/null 2>&1
+runtime="${XDG_RUNTIME_DIR:-}"
+display="${WAYLAND_DISPLAY:-}"
+if [ -n "$display" ]; then wayland_display=set; else wayland_display=missing; fi
+case "$display" in
+    /*) wayland_socket_path="$display" ;;
+    ?*) wayland_socket_path="$runtime/$display" ;;
+    *) wayland_socket_path="" ;;
+esac
+if [ -n "$wayland_socket_path" ] && [ -S "$wayland_socket_path" ]; then
+    wayland_socket=yes
+else
+    wayland_socket=no
+fi
+if timeout 5 wayland-info >/dev/null 2>&1; then
+    wayland_connect=ok
+else
+    wayland_connect=failed
+fi
+if [ -n "$runtime" ] && [ -d "$runtime" ] && [ -w "$runtime" ]; then
+    xdg_runtime=present
+else
+    xdg_runtime=missing
+fi
+signature="${HYPRLAND_INSTANCE_SIGNATURE:-}"
+if [ -n "$signature" ] && [ -n "$runtime" ] \
+        && [ -S "$runtime/hypr/$signature/.socket.sock" ] \
+        && [ -S "$runtime/hypr/$signature/.socket2.sock" ]; then
+    hypr_sockets=present
+else
+    hypr_sockets=missing
+fi
+if [ -z "${DISPLAY:-}" ] && [ -z "${WAYLAND_SOCKET:-}" ]; then
+    legacy_display=absent
+else
+    legacy_display=present
+fi
+if timeout 5 busctl --user --no-pager list >/dev/null 2>&1; then
+    dbus_connect=ok
+else
+    dbus_connect=failed
+fi
+if timeout 5 pactl info >/dev/null 2>&1; then
+    pulse_connect=ok
+else
+    pulse_connect=failed
+fi
+if [ -n "$runtime" ] && [ -S "$runtime/pipewire-0" ] \
+        && [ -S "$runtime/pulse/native" ]; then
+    pipewire_sockets=present
+else
+    pipewire_sockets=missing
+fi
+{
+    printf 'wayland_display=%s\n' "$wayland_display"
+    printf 'wayland_socket=%s\n' "$wayland_socket"
+    printf 'wayland_connect=%s\n' "$wayland_connect"
+    printf 'xdg_runtime=%s\n' "$xdg_runtime"
+    printf 'hypr_sockets=%s\n' "$hypr_sockets"
+    printf 'legacy_display=%s\n' "$legacy_display"
+    printf 'dbus_connect=%s\n' "$dbus_connect"
+    printf 'pulse_connect=%s\n' "$pulse_connect"
+    printf 'pipewire_sockets=%s\n' "$pipewire_sockets"
+} > "$tmp" 2>/dev/null && mv "$tmp" "$out" 2>/dev/null
+exit 0
+EOF
+chmod 755 /tmp/pikes-launch-env-probe.sh 2>/dev/null || true
+probe_launch_env() {
+    rm -f "$EVIDENCE/$1" 2>/dev/null || true
+    hctl dispatch "hl.dsp.exec_cmd(\"/bin/sh /tmp/pikes-launch-env-probe.sh $EVIDENCE/$1\")" >/dev/null 2>&1 || true
+    i=0
+    while [ "$i" -lt 80 ] && [ ! -s "$EVIDENCE/$1" ]; do sleep 0.1; i=$((i + 1)); done
+}
+env_row() {
+    sed -n "s/^$2=//p" "$EVIDENCE/$1" 2>/dev/null | head -n1
+}
+launch_env_summary() {
+    l_wayland="$(env_row "$1" wayland_connect)"
+    l_hypr="$(env_row "$1" hypr_sockets)"
+    l_legacy="$(env_row "$1" legacy_display)"
+    l_dbus="$(env_row "$1" dbus_connect)"
+    l_pulse="$(env_row "$1" pulse_connect)"
+    l_pipewire="$(env_row "$1" pipewire_sockets)"
+    printf 'wayland=%s hypr=%s legacy=%s dbus=%s pulse=%s pipewire=%s' \
+        "${l_wayland:-unknown}" "${l_hypr:-unknown}" "${l_legacy:-unknown}" \
+        "${l_dbus:-unknown}" "${l_pulse:-unknown}" "${l_pipewire:-unknown}"
+}
+
+probe_launch_env launch-env-before.txt
+launch_env_before_reload="$(launch_env_summary launch-env-before.txt)"
+v="$(env_row launch-env-before.txt wayland_display)"; put "launch_env_wayland_display=${v:-unknown}"
+v="$(env_row launch-env-before.txt wayland_socket)"; put "launch_env_wayland_socket=${v:-unknown}"
+v="$(env_row launch-env-before.txt wayland_connect)"; put "launch_env_wayland_connect=${v:-unknown}"
+v="$(env_row launch-env-before.txt xdg_runtime)"; put "launch_env_xdg_runtime=${v:-unknown}"
+v="$(env_row launch-env-before.txt hypr_sockets)"; put "launch_env_hypr_sockets=${v:-unknown}"
+v="$(env_row launch-env-before.txt legacy_display)"; put "launch_env_legacy_display=${v:-unknown}"
+v="$(env_row launch-env-before.txt dbus_connect)"; put "launch_env_dbus_connect=${v:-unknown}"
+v="$(env_row launch-env-before.txt pulse_connect)"; put "launch_env_pulse_connect=${v:-unknown}"
+v="$(env_row launch-env-before.txt pipewire_sockets)"; put "launch_env_pipewire_sockets=${v:-unknown}"
+put "launch_env_before_reload=$launch_env_before_reload"
 put "env_before_reload=$(probe_env env-before-reload.txt)"
 hctl reload >/dev/null 2>&1 || true
 sleep 1
 put "env_after_reload=$(probe_env env-after-reload.txt)"
+probe_launch_env launch-env-after.txt
+put "launch_env_after_reload=$(launch_env_summary launch-env-after.txt)"
 
 t0=$(date +%s%3N)
 DISP="$(hctl dispatch 'hl.dsp.focus({ workspace = "2" })' 2>&1 | tr '\n' ' ' | sed 's/[[:space:]]*$//' | head -c 120)"

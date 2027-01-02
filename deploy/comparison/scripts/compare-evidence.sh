@@ -56,7 +56,7 @@ log() { printf 'PIKES-COMPARISON-HARNESS: %s\n' "$*"; }
             print "reference_viewer_host=" ((("viewer_host" in r) ? r["viewer_host"] : "unknown"))
             print "candidate_viewer_host=" ((("viewer_host" in c) ? c["viewer_host"] : "unknown"))
             if (duplicate != "") print "duplicate_keys=" duplicate
-            n = split("omarchy_release theme_name theme_colors_sha256 quickshell_version client_foot_mapped workspace_switch_result active_workspace_after workspace_count_before workspace_count_after client_count layer_namespaces protocol_count protocol_interfaces_sha256 binds_count floating_800x600_size env_before_reload env_after_reload result evidence_complete", keys, " ")
+            n = split("omarchy_release theme_name theme_colors_sha256 quickshell_version client_foot_mapped workspace_switch_result active_workspace_after workspace_count_before workspace_count_after client_count layer_namespaces protocol_count protocol_interfaces_sha256 binds_count floating_800x600_size env_before_reload env_after_reload launch_env_wayland_display launch_env_wayland_socket launch_env_wayland_connect launch_env_xdg_runtime launch_env_hypr_sockets launch_env_legacy_display launch_env_dbus_connect launch_env_pulse_connect launch_env_pipewire_sockets launch_env_before_reload launch_env_after_reload result evidence_complete", keys, " ")
             rows = 0; matched = 0; diffs = 0; unknown = 0
             for (i = 1; i <= n; i++) {
                 k = keys[i]

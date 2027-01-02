@@ -23742,3 +23742,70 @@ Omarchy edit, no diagnose schema change (`field_count=76`), no minification.
   `keyword` arguments is not matched (not in the inventory); no live
   differential run against the pinned Hyprland binary; `requirements-v3.tsv`,
   `lab/budgets.env` and ceilings untouched.
+
+## D309 — Launched-application session environment contract (live + differential)
+
+- **Decision.** Reviewer P0 asked for end-to-end evidence that an application
+  launched through Pikes' real execution interface (not the deployment
+  script) can reach D-Bus, PipeWire/Pulse, the correct Wayland display and the
+  Hyprland compatibility sockets, and retains them across reload. A bounded
+  POSIX-sh probe is now created by both the shared comparison workload and the
+  standalone desktop session and launched through each compositor's actual
+  `hyprctl dispatch "hl.dsp.exec_cmd(...)"` path. It reports normalized rows
+  atomically with `timeout 5` service checks and never writes stdout/stderr:
+  `wayland_display`, `wayland_socket`, `wayland_connect` (`wayland-info`),
+  `xdg_runtime`, `hypr_sockets` (`.socket.sock` + `.socket2.sock`),
+  `legacy_display` (`DISPLAY`/`WAYLAND_SOCKET` absence), `dbus_connect`
+  (`busctl --user list`), `pulse_connect` (`pactl info`) and
+  `pipewire_sockets` (`pipewire-0` + `pulse/native`). `workload.sh` runs it
+  before and after the existing `hctl reload` (`launch_env_before_reload` /
+  `launch_env_after_reload` summaries); `compare-evidence.sh` compares 11 new
+  rows; `viewer-session.sh` runs the same probe through the Pikes `hyprctl`
+  shim before the final fail-closed audit and logs `launch_env_*` evidence
+  without gating readiness (evidence only).
+- **Fresh live desktop refresh (D308 binaries).** `deploy/pikes` context
+  binaries were re-staged from HEAD `369081f` in the bounded lab
+  (`shell-1798878046`; `pikes=66acbaa4…`, `pikes-compat-lua=439edf15…`,
+  `pikes-compat-hypr=f92de0c5…`, Cargo.lock `47da123a…`, rust 1.100.1) and
+  `pikes-desktop-omarchy` image `54884d70e126` was rebuilt and recreated over
+  the persisted volumes at `127.0.0.1:5900` (started
+  2027-01-02T08:22:35Z; no volume deleted). Guest observation: `result=RAN`,
+  `session_ready=yes`, persisted `theme_name=vantablack`
+  (`theme_sha256=8a9272c4…`), `font_seed=skipped font_persisted=yes`,
+  Quickshell 0.3.2 shell alive, 5/5 mapped layers, 46 global shortcuts, 232
+  bindings, terminal mapped, 11 session-bus services with notifications
+  present, PipeWire/Pulse ready, `worker_presenter=nested` `epoch=1` 0
+  failures, `pikes_screencopy_grim=ok`, and the probe through Pikes exec:
+  `launch_env_probe=ran`, `launch_env_via=hyprctl_exec_cmd`,
+  wayland display/socket/connect ok, xdg_runtime present, hypr_sockets
+  present, legacy_display absent, dbus_connect ok, pulse_connect ok,
+  pipewire_sockets present.
+- **Fresh differential comparison.** Candidate (`5d1e8a922c12`), reference
+  (`f8b41e6c3153`) and harness (`d75954404a71`) images were rebuilt from the
+  same pinned definitions and `docker compose -f deploy/comparison/compose.yaml
+  up --no-build` completed both guests (`result=RAN`) with
+  `comparison_complete=yes rows=30 match=24 diff=6 unknown=0`. New launch-env
+  rows MATCH for wayland display/socket/connect, xdg_runtime, hypr_sockets,
+  dbus_connect, pulse_connect, pipewire_sockets and reload retention
+  (before/after summaries identical); `launch_env_legacy_display` is an
+  honest DIFF: reference `present` (pinned Hyprland launches with `DISPLAY`
+  for Xwayland), candidate `absent` (Pikes has no Xwayland and protects
+  identity by removing `DISPLAY`). Protocol count is now live-measured 37
+  candidate vs 71 reference (D303 output-power, D305 lock-notify, D306
+  surface are present); `binds_count` 232 vs 252; the remaining DIFFs are
+  protocol count/hash, bind count and legacy DISPLAY (plus the two summaries
+  that include legacy). Frames captured both (`changed=yes`); single TCG
+  workspace-switch dispatch observation 382 ms reference / 167 ms candidate
+  (not a certification). `pixel_comparison=NOT_RUN`,
+  `visual_parity_claim=NO`, `performance_claim=NO`.
+- **Operational note.** The first candidate image rebuild failed on host
+  overlay disk space (`Partition / too full`, 9.8 GiB free on `/`). Only
+  regenerable Docker build cache (`docker builder prune -af`, 13.17 GB) and
+  dangling untagged images (`docker image prune -f`, 8.07 GB reclaimed) were
+  removed; no volume, tagged image or container was deleted, and the retry
+  built all three comparison images and the desktop image successfully.
+- **Non-claims.** No live adapter-replacement retention run in the desktop
+  session (lab `session_env` covers replacement; live probe covers fresh
+  launch + comparison covers accepted config reload); no X11/Wayland pixel
+  or visual parity claim; no performance certification; raw evidence remains
+  in the deployment volumes, not committed.

@@ -21825,3 +21825,64 @@ no host devices, no Python). Artifacts are fresh under `lab/artifacts/`.
 - **Non-claims.** No keyword mutation/cursor visibility/error overlay
   implementation, no `seterror` colour/message form, no live differential
   run, no ceiling/budget edits.
+
+## D309 — Launched-application session environment contract (live + differential)
+
+- **Bounded-lab staging/validation.** `sh -n` on the three changed scripts
+  PASS; `./lab/run shell -- sh -c 'cd /pikes && sh deploy/validate.sh'`
+  (`shell-1798878033`, exit 0, `PASS=151 FAIL=0`,
+  `scope=static-only compose_runtime=NOT_RUN`); context staging
+  `sh deploy/pikes/scripts/build-context.sh` (`shell-1798878046`, exit 0;
+  `pikes_sha256=66acbaa46ad0b8faa58468e74413aaf4603401b9d6f3d60273a945bad6340665`,
+  `pikes-compat-lua_sha256=439edf15469d3950c1d9a6e6235f6616f57b3b2fb4214ad9ad209b1341215f3d`,
+  `pikes-compat-hypr_sha256=f92de0c5a43dbc6fa7a42cfc4dd61b3736ee307f5c882d990be2488c3b568254`,
+  `cargo_lock_sha256=47da123a07260d1c2372feb94824e5229453a702f83dfd5da004e807af9023eb`,
+  rust 1.100.1) and `sh deploy/comparison/scripts/build-context.sh`
+  (`shell-1798878083`, exit 0, identical hashes).
+- **Live Pikes desktop (authorized host Docker/VNC deployment phase).**
+  `docker compose -f deploy/pikes/compose.yaml build` → image
+  `54884d70e126fa78c26434e08c0cd9454f6194f419916fbe66bef24ae403ef4c`
+  (`pikes-desktop-omarchy:4.6.3-pikes-d250-arch2026-12-20`, real package
+  artifact digest verification passed); `up -d --no-build` recreated
+  `pikes-desktop-desktop-1` over the preserved state/evidence volumes
+  (started 2027-01-02T08:22:35Z, `127.0.0.1:5900->5900/tcp`). Guest evidence:
+  `result=RAN`, `session_ready=yes status=ready`, `theme_source=persisted
+  theme_name=vantablack`, `theme_sha256=8a9272c4…`, persisted background
+  `0-dot-hands.webp` 236,190 B, `font_seed=skipped font_persisted=yes`,
+  Quickshell 0.3.2 shell alive, `pikes_status_layer_count=5 layer_mapped=5
+  global_shortcuts=46`, `bindings_records=232`, terminal mapped, 11 session
+  bus services with notifications present, WirePlumber/PipeWire-Pulse ready,
+  `worker_presenter=nested` `epoch=1` `presenter_failures=0`,
+  `pikes_screencopy_grim=ok bytes=79439
+  sha256=38d59789d6d7e13de23bcb782ffc8cb627772a36b92646e746fc2bbcab42dee0`,
+  and launch-env through Pikes exec: `launch_env_probe=ran`,
+  `launch_env_via=hyprctl_exec_cmd`, `launch_env_wayland_display=set`,
+  `launch_env_wayland_socket=yes`, `launch_env_wayland_connect=ok`,
+  `launch_env_xdg_runtime=present`, `launch_env_hypr_sockets=present`,
+  `launch_env_legacy_display=absent`, `launch_env_dbus_connect=ok`,
+  `launch_env_pulse_connect=ok`, `launch_env_pipewire_sockets=present`.
+  `/usr/bin/pikes`/`pikes-compat-lua`/`pikes-compat-hypr` SHA-256 match
+  `context.lock`.
+- **Fresh differential comparison.** After freeing only regenerable Docker
+  build cache (13.17 GB) and dangling untagged images (8.07 GB reclaim; no
+  volumes/tagged images/containers removed), `docker compose -f
+  deploy/comparison/compose.yaml build` rebuilt candidate `5d1e8a922c12`,
+  reference `f8b41e6c3153`, harness `d75954404a71`, and `docker compose -f
+  deploy/comparison/compose.yaml up --no-build` exited 0 with
+  `comparison_complete=yes rows=30 match=24 diff=6 unknown=0`,
+  `result=RAN` both, `pixel_comparison=NOT_RUN visual_parity_claim=NO
+  performance_claim=NO`. 24 MATCH including all launch-env contracts
+  except legacy DISPLAY inside retained reload summaries. Honest DIFFs:
+  `launch_env_legacy_display` reference `present` / candidate `absent`
+  (pinned Hyprland Xwayland `DISPLAY` vs Pikes identity removal),
+  `protocol_count` 71/37, `protocol_interfaces_sha256` mismatch,
+  `binds_count` 252/232, `launch_env_before_reload`/`after_reload` summaries
+  differing only by `legacy=present` vs `legacy=absent`. Both frames captured
+  (`changed=yes`); timing line `workspace_switch_dispatch_ms` 382/167 ms is a
+  single emulated TCG observation, not a certification. Raw report stays in
+  `pikes-comparison-report`; no evidence volume deleted.
+- **Non-claims.** No live desktop adapter-replacement run (lab session_env
+  covers it), no Xwayland implementation, no pixel/visual/performance parity
+  claim, no host-device or physical-GPU claim; scripts are deployment
+  infrastructure, no authority/renderer/adapter/adapter-shim/Lua-shim change
+  and no budget ceiling touched.
