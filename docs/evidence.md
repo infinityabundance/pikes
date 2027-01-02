@@ -22244,3 +22244,38 @@ no host devices, no Python). Artifacts are fresh under `lab/artifacts/`.
   released head/mode proxies remain inert until stop/disconnect; no live
   deployment/oracle/comparison refresh or differential parity; clippy
   pre-existing diagnostics unchanged.
+
+## D318 — Refreshed standalone desktop and differential comparison deployments (D313–D317)
+
+- **Scope.** Authorized host Docker/VNC deployment refresh only; no source,
+  docs, compose, tag or volume deletion changes. Lab release build stages both
+  contexts via the existing scripts (`pikes_sha256=b79f37ea…`, matching
+  desktop and comparison candidate).
+- **Standalone desktop evidence.** `sh deploy/pikes/scripts/build-context.sh`
+  staged 4 hashes; `docker compose -f deploy/pikes/compose.yaml build desktop`
+  built in 86.6s; image digest
+  `sha256:4a278cc52c07a33dbf78fabc3dde030e38f9fd4a988b93daa200c7a4340a8ccc`;
+  `up -d --no-build --force-recreate` started
+  `pikes-desktop-desktop-1` with `127.0.0.1:5900->5900/tcp` listening; logs
+  `pikes_binary_sha256=b79f37ea…`,
+  `backend=qemu-tcg-virtio-gpu-llvmpipe-pikes-standalone`,
+  `session_ready=yes ctl_socket=yes wait_halfs=85`, `result=RAN`; evidence
+  volume contains fresh `session-ready`, `observation.txt`, `desktop.png`,
+  `cage.log`. Dangling untagged desktop image pruned (1.611 GB reclaimed);
+  volumes preserved; disk ~9.8 GB free before/after.
+- **Comparison evidence.** Candidate rebuild 91.9s, digest
+  `sha256:32246e03c1173be297557cf61f6c55afda779ef2344c981eed38b239bd7beae9`;
+  `docker compose -f deploy/comparison/compose.yaml up --no-build` exit 0
+  (reference/candidate/harness exit 0); report
+  `/report/comparison-report.txt` updated: `rows=38 match=32 diff=6 unknown=0`,
+  `comparison_complete=yes`, `reference_result=RAN`, `candidate_result=RAN`,
+  both `evidence_complete=yes`; candidate observation `protocol_count=40`,
+  `binds_count=242`, `launch_env_legacy_display=absent`,
+  `protocol_interfaces_sha256=29c35e0c…`. DIFF rows: protocol_count 71/40,
+  protocol hash, binds 252/242, and launch-env legacy DISPLAY
+  present/absent plus its two reload summaries. `pixel_comparison=NOT_RUN`,
+  `visual_parity_claim=NO`, `performance_claim=NO`. Old dangling candidate
+  image pruned; volumes and unrelated containers/images preserved.
+- **Non-claims.** No code/test change; no full differential parity, Xwayland,
+  visual/performance certification or physical hardware claim; comparison
+  reference/harness images unchanged.

@@ -5564,6 +5564,20 @@ claim without evidence. Keep classifications honest and the authority razor-thin
   persisted, 5/5 layers, 46 shortcuts, launch-env probe all OK. Single TCG
   timing 964/167 ms not certification; no event-socket special capture, no
   Xwayland, no visual/performance claim.
+  **D318 refreshed deployments (D313–D317):** standalone desktop rebuilt from
+  the current context (`pikes_sha256=b79f37ea…`; image
+  `sha256:4a278cc5…`) and recreated over preserved volumes on
+  `127.0.0.1:5900`: logs `result=RAN session_ready=yes`, `wait_halfs=85`, fresh
+  evidence files, persisted state volume retained. Differential candidate
+  rebuilt (`sha256:32246e03…`) and comparison rerun exit 0:
+  `rows=38 match=32 diff=6 unknown=0`, `comparison_complete=yes`, both
+  `result=RAN`/`evidence_complete=yes`; candidate live `protocol_count=40`
+  (D315/D317 globals included) and `binds_count=242` (D314 recovered binds).
+  Honest DIFFs remain protocol_count 71/40 + hash, binds 252/242, and
+  launch-env legacy DISPLAY present/absent (3 rows, Xwayland absent); report
+  declares `pixel_comparison=NOT_RUN`, `visual_parity_claim=NO`,
+  `performance_claim=NO`. Only dangling untagged images pruned; all volumes
+  preserved. No Verified parity, Xwayland or performance claim.
 - [ ] **Fair timing comparison in the same emulator.** Time menu open, workspace
   switch and wallpaper change on Hyprland and Pikes under identical emulated
   hardware, reporting medians and tail observations honestly (emulator/TCG

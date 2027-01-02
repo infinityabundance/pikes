@@ -24305,3 +24305,44 @@ Omarchy edit, no diagnose schema change (`field_count=76`), no minification.
   deployment/oracle/comparison refresh and no differential parity claim;
   released head/mode proxies remain inert in the manager record until
   stop/disconnect; clippy pre-existing diagnostics unchanged.
+
+## D318 — Refreshed standalone desktop and differential comparison deployments (D313–D317)
+
+- **Decision.** Restage the current HEAD binaries (D313 exec placement, D314
+  recovered binds, D315 single-pixel/cursor-shape, D316 per-snapshot retired
+  worker gating, D317 output manager) into the existing independent Compose
+  deployments without changing source, compose files, tags or volumes. The
+  standalone desktop is recreated over persisted volumes; the differential
+  candidate is rebuilt and the comparison rerun to observe the new protocol
+  count, bind count and launch-env rows.
+- **Standalone desktop.** `sh deploy/pikes/scripts/build-context.sh` staged the
+  same context hashes as the comparison candidate
+  (`pikes_sha256=b79f37ea…`), `docker compose -f deploy/pikes/compose.yaml
+  build desktop` built
+  `pikes-desktop-omarchy:4.6.3-pikes-d250-arch2026-12-20`
+  (`sha256:4a278cc52c07a33dbf78fabc3dde030e38f9fd4a988b93daa200c7a4340a8ccc`),
+  and `up -d --no-build --force-recreate` recreated
+  `pikes-desktop-desktop-1` on `127.0.0.1:5900`. Logs record
+  `pikes_binary_sha256=b79f37ea…`, `backend=qemu-tcg-virtio-gpu-llvmpipe-pikes-standalone`,
+  `session_ready=yes ctl_socket=yes wait_halfs=85`, `result=RAN`; all volumes
+  (desktop state/evidence and comparison/oracle volumes) preserved; only
+  dangling untagged images pruned.
+- **Differential comparison.** Candidate image rebuilt
+  (`sha256:32246e03c1173be297557cf61f6c55afda779ef2344c981eed38b239bd7beae9`)
+  and `docker compose -f deploy/comparison/compose.yaml up --no-build` exited 0
+  with reference/candidate/harness all exit 0. Report
+  `/report/comparison-report.txt`: `rows=38 match=32 diff=6 unknown=0`,
+  `comparison_complete=yes`, `reference_result=RAN`, `candidate_result=RAN`,
+  both `evidence_complete=yes`. Remaining honest DIFFs: `protocol_count`
+  71/40 and `protocol_interfaces_sha256` (candidate now 40 live interfaces
+  including D315 single-pixel/cursor-shape and D317 output manager),
+  `binds_count` 252/242 (8 virtual switch binds unsupported plus 2
+  shared-chord pairs as one ordered record each), and the three launch-env
+  legacy `DISPLAY` rows (reference present via Xwayland, candidate absent).
+  All special-workspace, workspace, client/layer, theme, query and other rows
+  MATCH. Report itself declares `pixel_comparison=NOT_RUN`,
+  `visual_parity_claim=NO`, `performance_claim=NO`.
+- **Non-claims.** No Verified-parity or visual/performance claim; no
+  Xwayland/legacy DISPLAY fabrication; single TCG run is not latency/performance
+  certification; reference/harness images were not rebuilt (candidate only
+  changed); no physical GPU/DRM/seat claim.
