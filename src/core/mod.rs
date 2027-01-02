@@ -1063,8 +1063,7 @@ impl SessionCore {
         None
     }
 
-    fn for_each_pending_reader(&self, f: &mut dyn FnMut(SnapshotId)) {
-        self.in_flight.values().for_each(|u| f(u.snapshot));
+    fn for_each_non_present_reader(&self, f: &mut dyn FnMut(SnapshotId)) {
         for scene in self.scene_in_flight.values() {
             scene.snapshots.iter().for_each(|&s| f(s));
         }
@@ -1078,22 +1077,39 @@ impl SessionCore {
         self.restore_synth.values().for_each(|l| f(l.snapshot));
     }
 
+    fn for_each_pending_reader(&self, f: &mut dyn FnMut(SnapshotId)) {
+        self.in_flight.values().for_each(|u| f(u.snapshot));
+        self.for_each_non_present_reader(f);
+    }
+
     fn pending_readers_refer(&self, snapshot: SnapshotId) -> bool {
         let mut found = false;
         self.for_each_pending_reader(&mut |id| found |= id == snapshot);
         found
     }
 
-    /// True when no in-flight/pending presentation, restoration, deferred
-    /// scene or unaccounted pending callback can still read `snapshot`. The
-    /// accepted `scene` entry for the owning surface is checked separately by
-    /// the caller and is not itself a reader.
+    /// True when no non-present pending reader or unaccounted pending callback
+    /// can still read `snapshot` and every in-flight Present reader of it is
+    /// accepted by `present_ok`. The accepted `scene` entry for the owning
+    /// surface is checked separately by the caller and is not itself a reader.
     pub fn snapshot_rewrite_readers_clear(&self, snapshot: SnapshotId) -> bool {
-        !self.pending_readers_refer(snapshot)
+        self.snapshot_rewrite_readers_clear_with(snapshot, &|_, snap| snap != snapshot)
+    }
+
+    pub fn snapshot_rewrite_readers_clear_with(
+        &self,
+        snapshot: SnapshotId,
+        present_ok: &dyn Fn(u64, SnapshotId) -> bool,
+    ) -> bool {
+        let mut non_present = false;
+        self.for_each_non_present_reader(&mut |id| non_present |= id == snapshot);
+        !non_present
+            && self
+                .in_flight
+                .iter()
+                .all(|(seq, use_)| present_ok(*seq, use_.snapshot))
             && self.uncompleted.iter().all(|seq| {
-                self.in_flight
-                    .get(seq)
-                    .is_some_and(|u| u.snapshot != snapshot)
+                self.in_flight.contains_key(seq)
                     || self
                         .scene_in_flight
                         .get(seq)

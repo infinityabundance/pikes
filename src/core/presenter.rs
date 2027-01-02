@@ -217,6 +217,12 @@ impl PresenterFallback {
         self.current
     }
 
+    /// True when the active presenter uses the software presentation worker,
+    /// which accepts compact incremental Present patch descriptors.
+    pub fn software_worker(&self) -> bool {
+        self.current == PresenterMode::Software || self.current == PresenterMode::Nested
+    }
+
     pub fn max_consecutive_failures(&self) -> u32 {
         self.max_consecutive_failures
     }

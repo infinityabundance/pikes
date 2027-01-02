@@ -63,8 +63,8 @@ use smithay::wayland::shm::{with_buffer_contents, with_buffer_contents_mut, Buff
 
 use super::presentation::monotonic_timestamp;
 use super::{
-    capture, resource_alive_for_client, retain_other_connections, ConnectionId, PresenterMode,
-    SessionLockPhase, SessionState, WorkerPhase,
+    capture, resource_alive_for_client, retain_other_connections, ConnectionId, SessionLockPhase,
+    SessionState, WorkerPhase,
 };
 use crate::core::{capture_geometry_fits, capture_payload_bytes, Layer};
 
@@ -258,10 +258,8 @@ fn write_screencopy_pixels(
 
 impl SessionState {
     fn screencopy_worker_ready(&self) -> bool {
-        matches!(
-            self.presenter.current(),
-            PresenterMode::Software | PresenterMode::Nested
-        ) && !self.config.in_process_presenter
+        self.presenter.software_worker()
+            && !self.config.in_process_presenter
             && self.core.phase == WorkerPhase::Running
             && self.worker.ipc.is_some()
     }

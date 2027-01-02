@@ -35,6 +35,10 @@ pub struct SnapshotEntry {
     /// dimensions. Empty means no precise content damage is available (the
     /// worker conservatively falls back to the full layer rectangle).
     pub damage: Vec<IpcRect>,
+    /// Immutable compact descriptor of the latest incremental damage rows
+    /// (concatenated in `damage` rect order). Delivered instead of the mutable
+    /// master so an incremental Present never reads the master file.
+    pub present_patch: Option<File>,
     /// For arena slots: every worker epoch to which a message referencing
     /// this slot was enqueued for sending (pinned before the socket send
     /// succeeds so backpressure cannot release the slot underneath a queued
@@ -92,6 +96,18 @@ pub(super) struct SnapshotPatch {
     pub(super) width: u32,
     pub(super) rects: Vec<IpcRect>,
     pub(super) pixels: Vec<u8>,
+}
+
+/// Create an unsealed memfd containing `bytes`. Used for mutable master
+/// snapshots and the immutable compact present patch descriptor.
+fn memfd_file(name: &str, bytes: &[u8]) -> Result<File, String> {
+    let fd = memfd_create(name, MemfdFlags::CLOEXEC | MemfdFlags::ALLOW_SEALING)
+        .map_err(|e| format!("{name} memfd: {e}"))?;
+    ftruncate(&fd, bytes.len() as u64).map_err(|e| format!("{name} truncate: {e}"))?;
+    let file = File::from(fd);
+    file.write_all_at(bytes, 0)
+        .map_err(|e| format!("{name} write: {e}"))?;
+    Ok(file)
 }
 
 type DamageCopy = Option<(Vec<IpcRect>, Vec<u8>)>;
@@ -364,16 +380,7 @@ impl SessionState {
             CopiedSnapshot::Memory(pixels) => SnapshotStorage::Memory(pixels),
             CopiedSnapshot::Mapped(file) => SnapshotStorage::Sealed(file),
             CopiedSnapshot::Copy(pixels) => {
-                let fd = memfd_create(
-                    "pikes-snapshot",
-                    MemfdFlags::CLOEXEC | MemfdFlags::ALLOW_SEALING,
-                )
-                .map_err(|e| format!("snapshot memfd: {e}"))?;
-                ftruncate(&fd, pixels.len() as u64)
-                    .map_err(|e| format!("snapshot truncate: {e}"))?;
-                let file = File::from(fd);
-                file.write_all_at(&pixels, 0)
-                    .map_err(|e| format!("snapshot write: {e}"))?;
+                let file = memfd_file("snapshot", &pixels)?;
                 if class == crate::core::SnapshotClass::Client {
                     // Ordinary client snapshots remain authority-owned and
                     // mutable for damage-proportional in-place update under the
@@ -409,15 +416,17 @@ impl SessionState {
             height,
             format,
             damage: Vec::new(),
+            present_patch: None,
             sent_epochs: BTreeSet::new(),
         })
     }
 
     /// True only when `id` may be rewritten in place: default copy transport,
-    /// no retired/quarantined worker, no queued message or in-flight request
-    /// referencing `id`, no pending capture/map/target/remove/deferred scene,
-    /// lock Unlocked and no pending callback/restoration reader of `id`. Other
-    /// snapshot ids being consumed do not block this one.
+    /// no retired/quarantined worker, no queued message referencing `id`, no
+    /// pending capture/map/target, lock Unlocked, no non-present reader of
+    /// `id`, and every in-flight Present of `id` carried the compact patch
+    /// descriptor (so it does not read the mutable master). Other snapshot ids
+    /// being consumed do not block this one.
     fn snapshot_rewrite_allowed(&self, key: SurfaceKey, id: SnapshotId) -> bool {
         let blocks = |p: &PendingMap| p.key == key || p.layer.snapshot == id;
         (self.config.snapshot_transport == SnapshotTransport::Copy
@@ -433,10 +442,11 @@ impl SessionState {
             && (self.lock_phase == SessionLockPhase::Unlocked
                 && !self.pending_maps.iter().any(blocks))
             && self.core.phase == WorkerPhase::Running
-            && self.core.snapshot_rewrite_readers_clear(id)
-            && self.core.pending_removes() == 0
-            && !self.core.scene_pending()
-            && !self.core.override_scene_pending()
+            && self
+                .core
+                .snapshot_rewrite_readers_clear_with(id, &|seq, snap| {
+                    snap != id || self.present_reads.contains(&(seq, id, true))
+                })
     }
 
     /// Record an incremental client snapshot update or allocate a fresh full
@@ -579,6 +589,7 @@ impl SessionState {
                 Ok(()) => {
                     if let Some(entry) = self.snapshots.get_mut(&id) {
                         entry.damage = patch.rects;
+                        entry.present_patch = memfd_file("pikes-present-patch", &patch.pixels).ok();
                     }
                     self.snapshot_incremental_updates =
                         self.snapshot_incremental_updates.saturating_add(1);
@@ -682,6 +693,7 @@ impl SessionState {
                 height,
                 format: PixelFormat::Xrgb8888,
                 damage: Vec::new(),
+                present_patch: None,
                 sent_epochs: BTreeSet::new(),
             },
         );

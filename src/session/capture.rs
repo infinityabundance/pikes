@@ -521,10 +521,7 @@ impl SessionState {
         if !capture_geometry_fits(width, height) {
             return Err(reject(self, ControlErrorCode::CaptureTooLarge));
         }
-        let presenter_supported = matches!(
-            self.presenter.current(),
-            PresenterMode::Software | PresenterMode::Nested
-        );
+        let presenter_supported = self.presenter.software_worker();
         if self.config.in_process_presenter
             || !presenter_supported
             || self.core.phase != WorkerPhase::Running

@@ -6167,3 +6167,106 @@ fn wm_three_busy_4k_windows_present_damage_only() {
     }
     sess.quit();
 }
+
+#[test]
+fn wm_three_busy_4k_windows_continuous_updates_keep_damage_proportional() {
+    const W: u32 = 3840;
+    const H: u32 = 2160;
+    const PATCH: (u32, u32, u32, u32) = (64, 32, 64, 32);
+    const PATCH_BYTES: u64 = 64 * 32 * 4;
+    let mut sess = SessionProc::launch_wm_with_output_size(W, H);
+    sess.wait_epoch_running(1, T);
+    let mut clients: Vec<WmFixtureClient> = (0..3)
+        .map(|_| WmFixtureClient::connect(&sess.socket_path, false).expect("connect 4k window"))
+        .collect();
+    for (client, color) in clients.iter_mut().zip([COL_A, COL_B, COL_C]) {
+        client
+            .commit_solid(color, W, H, T)
+            .expect("initial 4k frame");
+    }
+    let (_, layout) = wait_layout(
+        &sess,
+        |l| l.len() == 3 && l.iter().all(|e| e.visible && e.src_w == W),
+        "three tiled 4k windows",
+    );
+    let colors = [COL_A, COL_B, COL_C, COL_D];
+    clients[0]
+        .commit_solid_region(colors[0], W, H, PATCH, T)
+        .expect("4k slot warmup");
+    wait_quiet(&sess, "4k continuous warmup quiet");
+    let base = wait_quiet(&sess, "4k continuous baseline quiet");
+    assert_eq!(base["worker_last_output_slots_valid"], "2");
+    let worker_pid = u64_status(&base, "worker_pid") as u32;
+    assert!(worker_pid > 0, "worker pid");
+    let before_copied = u64_status(&base, "snapshot_bytes_copied");
+    let before_full_copies = u64_status(&base, "snapshot_full_copies");
+    let before_created = u64_status(&base, "snapshots_created");
+    let before_rchar = proc_io_bytes(worker_pid, "rchar");
+    let before_output = u64_status(&base, "worker_output_write_bytes");
+    let before_full = u64_status(&base, "worker_full_recomposes");
+    let before_damage = u64_status(&base, "worker_damage_recomposes");
+    let mut callbacks: Vec<(usize, u64)> = Vec::with_capacity(colors.len() * clients.len());
+    for &color in &colors {
+        for (window, client) in clients.iter_mut().enumerate() {
+            let (seq, rel) = client
+                .begin_solid_region(color, W, H, PATCH)
+                .expect("begin continuous 4k update");
+            client.wait_released(rel + 1, T).expect("release 4k update");
+            callbacks.push((window, seq));
+        }
+    }
+    for (window, seq) in callbacks {
+        clients[window]
+            .wait_callback(seq, T)
+            .expect("continuous 4k callback");
+    }
+    let st = wait_quiet(&sess, "continuous 4k final quiet");
+    let commits = (colors.len() * clients.len()) as u64;
+    let copied_delta = u64_status(&st, "snapshot_bytes_copied") - before_copied;
+    let full_copies_delta = u64_status(&st, "snapshot_full_copies") - before_full_copies;
+    let created_delta = u64_status(&st, "snapshots_created") - before_created;
+    let rchar_delta = proc_io_bytes(worker_pid, "rchar") - before_rchar;
+    let output_delta = u64_status(&st, "worker_output_write_bytes") - before_output;
+    let full_recomposes_delta = u64_status(&st, "worker_full_recomposes") - before_full;
+    let damage_recomposes_delta = u64_status(&st, "worker_damage_recomposes") - before_damage;
+    assert_eq!(
+        copied_delta,
+        commits * PATCH_BYTES,
+        "continuous updates must copy only the 64x32 damaged patch per commit"
+    );
+    assert_eq!(full_copies_delta, 0, "no full snapshot copy during churn");
+    assert_eq!(
+        created_delta, 0,
+        "incremental updates reuse retained storage"
+    );
+    assert!(
+        rchar_delta <= commits * 64 * 1024,
+        "worker read {rchar_delta} B across {commits} updates (full window {W}x{H})"
+    );
+    assert!(
+        output_delta <= commits * 64 * 1024,
+        "worker output write {output_delta} B across {commits} updates"
+    );
+    assert_eq!(full_recomposes_delta, 0, "damage-only output updates");
+    assert_eq!(
+        damage_recomposes_delta, commits,
+        "each continuous update is damage-proportional"
+    );
+    let last_color = colors[colors.len() - 1];
+    let (_, pixels) = sess.read_output().expect("read 4k output");
+    assert_eq!(pixels.len(), (W * H * 4) as usize);
+    for entry in layout.iter().filter(|entry| entry.visible) {
+        let x = entry.x as u32 + PATCH.0 + PATCH.2 / 2;
+        let y = entry.y as u32 + PATCH.1 + PATCH.3 / 2;
+        let offset = ((y * W + x) * 4) as usize;
+        assert_eq!(
+            &pixels[offset..offset + 4],
+            &last_color,
+            "final round patch must appear in tile at ({x},{y})"
+        );
+    }
+    println!(
+        "4k-continuous commits={commits} snapshot_copy_bytes={copied_delta} full_copies_delta={full_copies_delta} snapshots_created_delta={created_delta} worker_rchar_delta={rchar_delta} output_write_delta={output_delta} full_recomposes_delta={full_recomposes_delta} damage_recomposes_delta={damage_recomposes_delta}"
+    );
+    sess.quit();
+}

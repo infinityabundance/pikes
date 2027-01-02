@@ -902,9 +902,14 @@ fn clone_snapshot_fds(files: &[&File]) -> std::io::Result<Vec<OwnedFd>> {
 fn snapshot_files<'a>(
     snapshots: &'a BTreeMap<SnapshotId, SnapshotEntry>,
     ids: &[SnapshotId],
+    patch: bool,
 ) -> Vec<&'a File> {
     ids.iter()
-        .filter_map(|id| snapshots.get(id).and_then(|entry| entry.file()))
+        .filter_map(|id| snapshots.get(id))
+        .filter_map(|entry| match patch {
+            true => entry.present_patch.as_ref(),
+            false => entry.file(),
+        })
         .collect()
 }
 
@@ -1153,6 +1158,10 @@ pub struct SessionState {
     /// Current mutable client snapshot per surface (copy transport only).
     mutable_snapshots: Vec<(SurfaceKey, SnapshotId)>,
     snapshot_patches: Vec<(SnapshotId, SnapshotPatch)>,
+    /// Accepted in-flight Present readers `(seq, snapshot, compact)`; `compact`
+    /// is true when the Present carried the immutable patch descriptor and so
+    /// never reads the mutable snapshot master.
+    present_reads: Vec<(u64, SnapshotId, bool)>,
     next_snapshot_id: u64,
     in_process_frame_seq: u64,
     in_process_composer: FrameComposer,
@@ -1651,11 +1660,11 @@ impl SessionState {
         let old_stale = self.core.stale_rejected;
         let old_duplicates = self.core.duplicates_ignored;
         let old_scene_acked = self.core.scene_acked_generation;
-        let completion = match &event {
-            Event::WorkerPresented { epoch, seq } => Some((*seq, epoch.0)),
-            Event::WorkerReady { epoch } => Some((0, epoch.0)),
-            Event::WorkerFailed { epoch, .. } => Some((0, epoch.0)),
-            _ => None,
+        let (completion, presented_seq) = match &event {
+            Event::WorkerPresented { epoch, seq } => (Some((*seq, epoch.0)), Some(*seq)),
+            Event::WorkerReady { epoch } => (Some((0, epoch.0)), None),
+            Event::WorkerFailed { epoch, .. } => (Some((0, epoch.0)), None),
+            _ => (None, None),
         };
         let client_event = match &event {
             Event::AcceptConnection { connection } => Some(Ok(connection.0)),
@@ -1673,6 +1682,9 @@ impl SessionState {
                 return;
             }
         };
+        if let Some(seq) = presented_seq {
+            self.present_reads.retain_compact(|(s, _, _)| *s != seq);
+        }
         self.bump_state_generation();
         if self.core.epoch != old_epoch {
             self.fence_worker_input();
@@ -2106,97 +2118,57 @@ impl SessionState {
         label: &'static str,
         note: impl FnOnce(&mut Self),
     ) -> bool {
-        if !self.worker_outbound.is_empty() {
-            let sent = self.enqueue_worker_message(message, Vec::new(), effect);
-            if sent {
-                note(self);
-            }
-            return sent;
-        }
-        let result = send_borrowed(
-            self.worker.ipc.as_ref(),
-            &mut self.worker_send_buf,
-            &message,
-            &[],
-        );
-        match result {
-            Ok(()) => {
-                self.complete_direct_send(&message, &effect);
-                note(self);
-                true
-            }
-            Err(IpcError::WouldBlock) => {
-                let sent = self.enqueue_worker_message(message, Vec::new(), effect);
-                if sent {
-                    note(self);
-                }
-                sent
-            }
-            Err(e) => {
-                self.set_last_error(format!("send {label}: {e}"));
-                false
-            }
-        }
+        self.send_worker_message_files(message, &[], false, effect, label, note)
     }
 
-    /// Deliver one snapshot-file-backed authority-to-worker message, cloning
-    /// owned descriptors when the message must wait in the outbound queue.
-    fn enqueue_worker_files_message(
+    /// Deliver one authority-to-worker message, cloning owned snapshot
+    /// descriptors when it must wait in the outbound queue.
+    fn send_worker_message_files(
         &mut self,
         message: Message,
         snapshot_ids: &[SnapshotId],
+        patch: bool,
+        effect: WorkerStateEffect,
         label: &'static str,
         note: impl FnOnce(&mut Self),
     ) -> bool {
+        if self.worker_outbound.is_empty() {
+            let result = {
+                let files = snapshot_files(&self.snapshots, snapshot_ids, patch);
+                let fds: Vec<BorrowedFd<'_>> = files.iter().map(|f| f.as_fd()).collect();
+                send_borrowed(
+                    self.worker.ipc.as_ref(),
+                    &mut self.worker_send_buf,
+                    &message,
+                    &fds,
+                )
+            };
+            match result {
+                Ok(()) => {
+                    self.complete_direct_send(&message, &effect);
+                    note(self);
+                    return true;
+                }
+                Err(IpcError::WouldBlock) => {}
+                Err(e) => {
+                    self.set_last_error(format!("send {label}: {e}"));
+                    return false;
+                }
+            }
+        }
         let cloned = {
-            let files = snapshot_files(&self.snapshots, snapshot_ids);
+            let files = snapshot_files(&self.snapshots, snapshot_ids, patch);
             clone_snapshot_fds(&files)
         };
         let owned = match cloned {
             Ok(owned) => owned,
             Err(e) => return self.snapshot_clone_failed(e, label),
         };
-        let sent = self.enqueue_worker_message(message, owned, WorkerStateEffect::None);
+        let sent = self.enqueue_worker_message(message, owned, effect);
         if sent {
             note(self);
         }
         sent
-    }
-
-    fn send_worker_message_files(
-        &mut self,
-        message: Message,
-        snapshot_ids: &[SnapshotId],
-        label: &'static str,
-        note: impl FnOnce(&mut Self),
-    ) -> bool {
-        if !self.worker_outbound.is_empty() {
-            return self.enqueue_worker_files_message(message, snapshot_ids, label, note);
-        }
-        let result = {
-            let files = snapshot_files(&self.snapshots, snapshot_ids);
-            let fds: Vec<BorrowedFd<'_>> = files.iter().map(|f| f.as_fd()).collect();
-            send_borrowed(
-                self.worker.ipc.as_ref(),
-                &mut self.worker_send_buf,
-                &message,
-                &fds,
-            )
-        };
-        match result {
-            Ok(()) => {
-                self.complete_direct_send(&message, &WorkerStateEffect::None);
-                note(self);
-                true
-            }
-            Err(IpcError::WouldBlock) => {
-                self.enqueue_worker_files_message(message, snapshot_ids, label, note)
-            }
-            Err(e) => {
-                self.set_last_error(format!("send {label}: {e}"));
-                false
-            }
-        }
     }
 
     /// Drop all queued authority-to-worker messages. Clearing may make a
@@ -2338,6 +2310,19 @@ impl SessionState {
             self.set_last_error("present references non-file snapshot");
             return false;
         }
+        // Incremental Presents on the copy software/nested workers deliver the
+        // immutable compact patch descriptor instead of the mutable master.
+        let compact = self.config.snapshot_transport == SnapshotTransport::Copy
+            && !self.config.in_process_presenter
+            && self.presenter.software_worker()
+            && old_meta.is_some_and(|o| {
+                (o.width, o.height, o.format) == (meta.width, meta.height, meta.format)
+            })
+            && crate::core::partial_surface_damage(&surface_damage, meta.width, meta.height)
+            && self
+                .snapshots
+                .get(&layer.snapshot)
+                .is_some_and(|e| e.present_patch.is_some());
         let message = Message::Present {
             epoch,
             seq,
@@ -2345,9 +2330,17 @@ impl SessionState {
             damage,
             snapshot_damage: surface_damage,
         };
-        self.send_worker_message_files(message, &[layer.snapshot], "present", |this| {
-            this.note_sent_present(meta)
-        })
+        self.send_worker_message_files(
+            message,
+            &[layer.snapshot],
+            compact,
+            WorkerStateEffect::None,
+            "present",
+            |this| {
+                this.note_sent_present(meta);
+                this.present_reads.push((seq, layer.snapshot, compact));
+            },
+        )
     }
 
     fn send_remove(&mut self, seq: u64, surface: SurfaceKey) -> bool {
@@ -2392,7 +2385,7 @@ impl SessionState {
             return false;
         }
         let snapshot_ids: Vec<SnapshotId> = layers.iter().map(|l| l.snapshot).collect();
-        if snapshot_files(&self.snapshots, &snapshot_ids).len() != metas.len() {
+        if snapshot_files(&self.snapshots, &snapshot_ids, false).len() != metas.len() {
             self.set_last_error("hello snapshot resolution mismatch");
             return false;
         }
@@ -2402,9 +2395,14 @@ impl SessionState {
             seq,
             layers: metas,
         };
-        self.send_worker_message_files(message, &snapshot_ids, "hello", |this| {
-            this.note_sent_scene(&sent_metas)
-        })
+        self.send_worker_message_files(
+            message,
+            &snapshot_ids,
+            false,
+            WorkerStateEffect::None,
+            "hello",
+            |this| this.note_sent_scene(&sent_metas),
+        )
     }
 
     /// Send the complete visible scene atomically to the current worker. The
@@ -2431,7 +2429,7 @@ impl SessionState {
         }
         let (metas, damage) = self.scene_metas_and_damage(layers);
         let snapshot_ids: Vec<SnapshotId> = layers.iter().map(|l| l.snapshot).collect();
-        if snapshot_files(&self.snapshots, &snapshot_ids).len() != metas.len() {
+        if snapshot_files(&self.snapshots, &snapshot_ids, false).len() != metas.len() {
             self.set_last_error("scene snapshot resolution mismatch");
             return false;
         }
@@ -2442,9 +2440,14 @@ impl SessionState {
             layers: metas,
             damage,
         };
-        self.send_worker_message_files(message, &snapshot_ids, "scene", |this| {
-            this.note_sent_scene(&sent_metas)
-        })
+        self.send_worker_message_files(
+            message,
+            &snapshot_ids,
+            false,
+            WorkerStateEffect::None,
+            "scene",
+            |this| this.note_sent_scene(&sent_metas),
+        )
     }
 
     fn send_scene_arena(&mut self, seq: u64, layers: &[Layer]) -> bool {
@@ -3001,6 +3004,7 @@ impl SessionState {
         self.clear_worker_outbound();
         self.worker.shadow.clear();
         self.worker_sent_layers.clear();
+        self.present_reads.clear();
         self.reader_epochs_dirty = true;
         self.worker.worker_pid = None;
         self.worker.started_at = None;
@@ -5850,6 +5854,7 @@ pub fn run_session(mut config: SessionConfig) -> Result<(), String> {
         snapshots: BTreeMap::new(),
         mutable_snapshots: Vec::new(),
         snapshot_patches: Vec::new(),
+        present_reads: Vec::new(),
         next_snapshot_id: 1,
         in_process_frame_seq: 0,
         in_process_composer: FrameComposer::with_background(config.background),
@@ -6460,6 +6465,7 @@ mod tests {
             snapshots: BTreeMap::new(),
             mutable_snapshots: Vec::new(),
             snapshot_patches: Vec::new(),
+            present_reads: Vec::new(),
             next_snapshot_id: 1,
             in_process_frame_seq: 0,
             in_process_composer: FrameComposer::with_background(config.background),
@@ -6699,6 +6705,7 @@ mod tests {
                 height: 4,
                 format: PixelFormat::Xrgb8888,
                 damage: Vec::new(),
+                present_patch: None,
                 sent_epochs: BTreeSet::new(),
             },
         );
@@ -6776,6 +6783,7 @@ mod tests {
                 height: 4,
                 format: PixelFormat::Xrgb8888,
                 damage: Vec::new(),
+                present_patch: None,
                 sent_epochs: BTreeSet::new(),
             },
         );
@@ -6832,6 +6840,7 @@ mod tests {
                 height: 4,
                 format: PixelFormat::Xrgb8888,
                 damage: Vec::new(),
+                present_patch: None,
                 sent_epochs: BTreeSet::new(),
             },
         );

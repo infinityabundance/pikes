@@ -119,6 +119,18 @@ fn release_from_marker(marker: &std::path::Path) {
     std::fs::write(PathBuf::from(s), b"go\n").expect("write release");
 }
 
+fn proc_io_bytes(pid: u32, field: &str) -> u64 {
+    let text = std::fs::read_to_string(format!("/proc/{pid}/io")).unwrap_or_default();
+    text.lines()
+        .find_map(|line| line.strip_prefix(&format!("{field}:")))
+        .and_then(|value| value.trim().parse().ok())
+        .unwrap_or(0)
+}
+
+fn patch_bytes(rect: (u32, u32, u32, u32)) -> u64 {
+    u64::from(rect.2 * rect.3 * 4)
+}
+
 #[test]
 fn incremental_retained_snapshots_are_damage_proportional_and_byte_exact() {
     let mut sess = SessionProc::launch(1000, 3000, None);
@@ -493,9 +505,10 @@ fn alternating_buffers_format_resize_and_surface_reuse_fallbacks() {
 }
 
 #[test]
-fn in_flight_present_and_retired_worker_force_full_snapshot_fallback() {
-    // In-flight reader gate: pause the worker before it reads a Present, then
-    // commit another partial update while the first snapshot may still be read.
+fn in_flight_compact_present_allows_continuous_same_surface_updates() {
+    // An incremental Present carries an immutable compact patch descriptor, so
+    // a second partial commit while it is unacknowledged may still rewrite the
+    // mutable master in place.
     let mut sess = SessionProc::launch(1500, 3000, None);
     sess.wait_epoch_running(1, T);
     let mut client = WmFixtureClient::connect(&sess.socket_path, false).expect("fixture");
@@ -532,8 +545,8 @@ fn in_flight_present_and_retired_worker_force_full_snapshot_fallback() {
     assert_eq!(sess.val_u64("snapshot_full_copies"), before_full);
     assert_eq!(st["in_flight"], "1", "first Present must be in flight");
 
-    // Second partial commit while Present B is unacknowledged: cannot mutate the
-    // snapshot the paused worker may still read; allocate a fresh full snapshot.
+    // Second partial commit while compact Present B is unacknowledged: B does
+    // not read the mutable master, so C stays incremental on the same snapshot.
     let before_copied = sess.val_u64("snapshot_bytes_copied");
     let before_inc = sess.val_u64("snapshot_incremental_updates");
     let before_full = sess.val_u64("snapshot_full_copies");
@@ -541,7 +554,7 @@ fn in_flight_present_and_retired_worker_force_full_snapshot_fallback() {
     let rect_c = (21u32, 10u32, 10u32, 5u32);
     let (seq_c, rel_c) = client
         .begin_solid_region(C, W, H, rect_c)
-        .expect("begin partial C while in flight");
+        .expect("begin partial C while compact present in flight");
     client.wait_released(rel_c + 1, T).expect("release C");
     sess.wait_status(
         |s| s["commits"].parse::<u64>().unwrap_or(0) >= 2,
@@ -550,12 +563,12 @@ fn in_flight_present_and_retired_worker_force_full_snapshot_fallback() {
     );
     assert_eq!(
         sess.val_u64("snapshot_bytes_copied") - before_copied,
-        u64::from(W * H * 4),
-        "in-flight reader must force a full snapshot copy"
+        patch_bytes(rect_c),
+        "compact in-flight Present leaves the mutable master rewritable"
     );
-    assert_eq!(sess.val_u64("snapshot_incremental_updates"), before_inc);
-    assert_eq!(sess.val_u64("snapshot_full_copies"), before_full + 1);
-    assert_eq!(sess.val_u64("snapshots_created"), before_created + 1);
+    assert_eq!(sess.val_u64("snapshot_incremental_updates"), before_inc + 1);
+    assert_eq!(sess.val_u64("snapshot_full_copies"), before_full);
+    assert_eq!(sess.val_u64("snapshots_created"), before_created);
 
     release_from_marker(&marker);
     let mut expected = solid_output(A, W, H);
@@ -665,7 +678,7 @@ fn unrelated_in_flight_present_allows_incremental_other_surface() {
 }
 
 #[test]
-fn same_surface_in_flight_after_import_forces_full_snapshot_and_recovers() {
+fn same_surface_compact_present_after_import_allows_incremental_and_recovers() {
     let mut sess = SessionProc::launch(1500, 3000, None);
     sess.wait_epoch_running(1, T);
     let mut client = WmFixtureClient::connect(&sess.socket_path, false).expect("fixture");
@@ -702,8 +715,8 @@ fn same_surface_in_flight_after_import_forces_full_snapshot_and_recovers() {
     assert_eq!(sess.val_u64("snapshot_incremental_updates"), before_inc + 1);
     assert_eq!(sess.val_u64("snapshot_full_copies"), before_full);
 
-    // Same surface's snapshot is still referenced by the imported in-flight
-    // Present: a second partial commit must allocate a fresh full snapshot.
+    // The imported compact Present carries the immutable patch descriptor, so a
+    // second partial commit while it is unacknowledged stays incremental.
     let rect_c = (21u32, 10u32, 10u32, 5u32);
     let before_copied = sess.val_u64("snapshot_bytes_copied");
     let before_inc = sess.val_u64("snapshot_incremental_updates");
@@ -711,21 +724,21 @@ fn same_surface_in_flight_after_import_forces_full_snapshot_and_recovers() {
     let before_created = sess.val_u64("snapshots_created");
     let (seq_c, rel_c) = client
         .begin_solid_region(C, W, H, rect_c)
-        .expect("begin partial C while same surface in flight");
+        .expect("begin partial C while same surface compact present in flight");
     client.wait_released(rel_c + 1, T).expect("release C");
     sess.wait_status(
         |s| s["commits"].parse::<u64>().unwrap_or(0) >= 3,
         T,
-        "second partial accepted while in flight",
+        "second partial accepted while compact present in flight",
     );
     assert_eq!(
         sess.val_u64("snapshot_bytes_copied") - before_copied,
-        u64::from(W * H * 4),
-        "active same-surface reader must force a full snapshot copy"
+        patch_bytes(rect_c),
+        "compact in-flight Present does not block the same surface master"
     );
-    assert_eq!(sess.val_u64("snapshot_incremental_updates"), before_inc);
-    assert_eq!(sess.val_u64("snapshot_full_copies"), before_full + 1);
-    assert_eq!(sess.val_u64("snapshots_created"), before_created + 1);
+    assert_eq!(sess.val_u64("snapshot_incremental_updates"), before_inc + 1);
+    assert_eq!(sess.val_u64("snapshot_full_copies"), before_full);
+    assert_eq!(sess.val_u64("snapshots_created"), before_created);
 
     release_from_marker(&marker);
     let mut expected = solid_output(A, W, H);
@@ -736,7 +749,7 @@ fn same_surface_in_flight_after_import_forces_full_snapshot_and_recovers() {
     client.wait_callback(seq_c, T).expect("callback C");
     quiet(&sess, "in-flight cleared quiet");
 
-    // Once the old reader retires, incremental updates resume on the fresh id.
+    // After the compact Present is acknowledged, updates stay incremental.
     let before_copied = sess.val_u64("snapshot_bytes_copied");
     let before_inc = sess.val_u64("snapshot_incremental_updates");
     let before_full = sess.val_u64("snapshot_full_copies");
@@ -753,6 +766,211 @@ fn same_surface_in_flight_after_import_forces_full_snapshot_and_recovers() {
     );
     assert_eq!(sess.val_u64("snapshot_incremental_updates"), before_inc + 1);
     assert_eq!(sess.val_u64("snapshot_full_copies"), before_full);
+    sess.quit();
+}
+
+#[test]
+fn in_flight_full_snapshot_present_forces_full_copy_until_acked() {
+    // A Present that carries the full snapshot fd (here a fresh full-surface
+    // commit with no compact patch) is a genuine reader of the mutable master:
+    // a partial commit while it is unacknowledged must allocate a fresh full
+    // snapshot instead of rewriting the master in place.
+    let mut sess = SessionProc::launch(5000, 3000, None);
+    sess.wait_epoch_running(1, T);
+    let mut client = WmFixtureClient::connect(&sess.socket_path, false).expect("fixture");
+    client.commit_solid(A, W, H, T).expect("initial A");
+    sess.wait_output_raw(1, &solid_output(A, W, H), T, "initial A");
+    quiet(&sess, "initial quiet");
+
+    let epoch0 = sess.epoch();
+    sess.arm_fault("recv_pause");
+    sess.kill_worker(Signal::KILL);
+    sess.wait_epoch_running(epoch0 + 1, T);
+    sess.wait_status(
+        |s| s["restoring"] == "0" && s["in_flight"] == "0" && s["retired_workers"] == "0",
+        T,
+        "replacement restored and retired reaped",
+    );
+    sess.wait_output_raw(epoch0 + 1, &solid_output(A, W, H), T, "restored A");
+    quiet(&sess, "restored quiet");
+
+    // Full-surface damage allocates a fresh full snapshot with no compact
+    // patch; its Present carries the snapshot fd and pauses before import.
+    let before_copied = sess.val_u64("snapshot_bytes_copied");
+    let before_inc = sess.val_u64("snapshot_incremental_updates");
+    let before_full = sess.val_u64("snapshot_full_copies");
+    let before_created = sess.val_u64("snapshots_created");
+    let (seq_d, rel_d) = client
+        .begin_solid_region(D, W, H, (0, 0, W, H))
+        .expect("begin full D");
+    let marker = sess.wait_fault_marker(T);
+    assert!(marker.exists(), "worker paused before full-read Present");
+    client.wait_released(rel_d + 1, T).expect("release D");
+    assert_eq!(sess.status()["in_flight"], "1", "full Present in flight");
+    assert_eq!(
+        sess.val_u64("snapshot_bytes_copied") - before_copied,
+        u64::from(W * H * 4)
+    );
+    assert_eq!(sess.val_u64("snapshot_incremental_updates"), before_inc);
+    assert_eq!(sess.val_u64("snapshot_full_copies"), before_full + 1);
+    assert_eq!(sess.val_u64("snapshots_created"), before_created + 1);
+
+    let before_copied = sess.val_u64("snapshot_bytes_copied");
+    let before_inc = sess.val_u64("snapshot_incremental_updates");
+    let before_full = sess.val_u64("snapshot_full_copies");
+    let before_created = sess.val_u64("snapshots_created");
+    let rect_e = (5u32, 4u32, 20u32, 15u32);
+    let (seq_e, rel_e) = client
+        .begin_solid_region(E, W, H, rect_e)
+        .expect("begin partial E while full Present in flight");
+    client.wait_released(rel_e + 1, T).expect("release E");
+    sess.wait_status(
+        |s| s["commits"].parse::<u64>().unwrap_or(0) >= 3,
+        T,
+        "partial E accepted while full Present in flight",
+    );
+    assert_eq!(
+        sess.val_u64("snapshot_bytes_copied") - before_copied,
+        u64::from(W * H * 4),
+        "full-read in-flight Present must force a full snapshot copy"
+    );
+    assert_eq!(sess.val_u64("snapshot_incremental_updates"), before_inc);
+    assert_eq!(sess.val_u64("snapshot_full_copies"), before_full + 1);
+    assert_eq!(sess.val_u64("snapshots_created"), before_created + 1);
+
+    release_from_marker(&marker);
+    let mut expected = solid_output(D, W, H);
+    apply_patch(&mut expected, rect_e, E);
+    sess.wait_output_raw(epoch0 + 1, &expected, T, "final D+E output");
+    client.wait_callback(seq_d, T).expect("callback D");
+    client.wait_callback(seq_e, T).expect("callback E");
+    quiet(&sess, "full-read in-flight quiet");
+
+    // Once acknowledged, partial updates resume incremental copying.
+    let before_copied = sess.val_u64("snapshot_bytes_copied");
+    let before_inc = sess.val_u64("snapshot_incremental_updates");
+    let before_full = sess.val_u64("snapshot_full_copies");
+    let before_created = sess.val_u64("snapshots_created");
+    let rect_f = (10u32, 10u32, 10u32, 10u32);
+    client
+        .commit_solid_region(F, W, H, rect_f, T)
+        .expect("partial F after ack");
+    apply_patch(&mut expected, rect_f, F);
+    sess.wait_output_raw(epoch0 + 1, &expected, T, "post-ack partial F");
+    quiet(&sess, "post-ack partial F quiet");
+    assert_eq!(
+        sess.val_u64("snapshot_bytes_copied") - before_copied,
+        patch_bytes(rect_f)
+    );
+    assert_eq!(sess.val_u64("snapshot_incremental_updates"), before_inc + 1);
+    assert_eq!(sess.val_u64("snapshot_full_copies"), before_full);
+    assert_eq!(sess.val_u64("snapshots_created"), before_created);
+    sess.quit();
+}
+
+#[test]
+fn continuous_same_surface_updates_are_incremental_while_present_in_flight() {
+    let mut sess = SessionProc::launch(5000, 3000, None);
+    sess.wait_epoch_running(1, T);
+    let mut client = WmFixtureClient::connect(&sess.socket_path, false).expect("fixture");
+    client.commit_solid(A, W, H, T).expect("initial A");
+    sess.wait_output_raw(1, &solid_output(A, W, H), T, "initial A");
+    quiet(&sess, "initial quiet");
+
+    let epoch0 = sess.epoch();
+    sess.arm_fault("recv_pause");
+    sess.kill_worker(Signal::KILL);
+    sess.wait_epoch_running(epoch0 + 1, T);
+    sess.wait_status(
+        |s| s["restoring"] == "0" && s["in_flight"] == "0" && s["retired_workers"] == "0",
+        T,
+        "replacement restored and retired reaped",
+    );
+    sess.wait_output_raw(epoch0 + 1, &solid_output(A, W, H), T, "restored A");
+    quiet(&sess, "restored quiet");
+    let pid = sess.status()["worker_pid"]
+        .parse::<u32>()
+        .expect("worker pid");
+
+    let before_copied = sess.val_u64("snapshot_bytes_copied");
+    let before_inc = sess.val_u64("snapshot_incremental_updates");
+    let before_full = sess.val_u64("snapshot_full_copies");
+    let before_created = sess.val_u64("snapshots_created");
+    let rchar_before = proc_io_bytes(pid, "rchar");
+    let mut expected = solid_output(A, W, H);
+
+    let rect_b = (2u32, 2u32, 8u32, 4u32);
+    let (seq_b, rel_b) = client
+        .begin_solid_region(B, W, H, rect_b)
+        .expect("begin paused compact B");
+    let marker = sess.wait_fault_marker(T);
+    assert!(marker.exists(), "worker paused on compact Present");
+    client.wait_released(rel_b + 1, T).expect("release B");
+    apply_patch(&mut expected, rect_b, B);
+    assert_eq!(sess.status()["in_flight"], "1", "compact Present in flight");
+    assert_eq!(
+        sess.val_u64("snapshot_bytes_copied") - before_copied,
+        patch_bytes(rect_b)
+    );
+    assert_eq!(sess.val_u64("snapshot_incremental_updates"), before_inc + 1);
+    let mut seqs = vec![seq_b];
+    let mut copied = before_copied + patch_bytes(rect_b);
+    let mut inc = before_inc + 1;
+    let steps: [([u8; 4], (u32, u32, u32, u32)); 6] = [
+        (C, (2, 2, 8, 4)),
+        (D, (12, 2, 8, 4)),
+        (E, (4, 4, 8, 4)),
+        (F, (20, 10, 8, 4)),
+        (G, (22, 12, 8, 4)),
+        (H_COL, (2, 2, 8, 4)),
+    ];
+    for (index, (color, rect)) in steps.iter().enumerate() {
+        let (seq, rel) = client
+            .begin_solid_region(*color, W, H, *rect)
+            .expect("begin continuous partial update");
+        client.wait_released(rel + 1, T).expect("release partial");
+        apply_patch(&mut expected, *rect, *color);
+        copied += patch_bytes(*rect);
+        inc += 1;
+        let in_flight = (index + 2) as u64;
+        sess.wait_status(
+            |s| {
+                s["snapshot_bytes_copied"].parse::<u64>().unwrap_or(0) == copied
+                    && s["snapshot_incremental_updates"]
+                        .parse::<u64>()
+                        .unwrap_or(0)
+                        == inc
+                    && s["in_flight"].parse::<u64>().unwrap_or(0) == in_flight
+            },
+            T,
+            "incremental churn commit accepted",
+        );
+        assert_eq!(sess.val_u64("snapshot_full_copies"), before_full);
+        assert_eq!(sess.val_u64("snapshots_created"), before_created);
+        seqs.push(seq);
+    }
+
+    release_from_marker(&marker);
+    sess.wait_output_raw(epoch0 + 1, &expected, T, "final continuous output");
+    for seq in seqs {
+        client
+            .wait_callback(seq, T)
+            .expect("continuous frame callback");
+    }
+    quiet(&sess, "continuous updates quiet");
+    let rchar_delta = proc_io_bytes(pid, "rchar") - rchar_before;
+    let full_window = u64::from(W * H * 4);
+    assert_eq!(sess.val_u64("snapshot_full_copies"), before_full);
+    assert_eq!(sess.val_u64("snapshots_created"), before_created);
+    assert_eq!(sess.val_u64("snapshot_bytes_copied"), copied);
+    assert!(
+        rchar_delta < full_window,
+        "worker read {rchar_delta} B across 7 compact updates, full window is {full_window} B"
+    );
+    println!(
+        "continuous_incremental updates=7 snapshot_copy_bytes={} worker_rchar_delta={rchar_delta} full_window_bytes={full_window}",
+        copied - before_copied
+    );
     sess.quit();
 }
 

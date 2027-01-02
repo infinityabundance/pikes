@@ -496,8 +496,10 @@ pub(crate) fn load_pixels(
 }
 
 /// Import a Present snapshot in copy mode, reading only surface-local damage
-/// rows when the previous layer owned a matching-size buffer for the same
-/// snapshot identity. Any mismatch or uncertainty falls back to a full read.
+/// rows when the previous layer owned a matching-size buffer. The present fd
+/// carries a compact damage-row descriptor when its length equals the damage
+/// row bytes, otherwise a full snapshot read at absolute offsets. Any
+/// mismatch or uncertainty falls back to a full read.
 fn load_present_pixels(
     meta: &LayerMeta,
     fd: OwnedFd,
@@ -509,15 +511,15 @@ fn load_present_pixels(
     let Some(mut buf) = reuse else {
         return load_pixels(meta, fd, import_mapped, None);
     };
-    let same = old.map(|o| (o.snapshot, o.width, o.height, o.format))
-        == Some((meta.snapshot, meta.width, meta.height, meta.format));
-    let partial = !import_mapped
-        && same
-        && crate::core::partial_surface_damage(damage, meta.width, meta.height);
     let need = meta
         .pixel_len()
         .ok_or_else(|| "invalid snapshot length".to_string())?;
-    if !partial || buf.len() != need {
+    let base_ok = !import_mapped
+        && old.is_some_and(|o| {
+            (o.width, o.height, o.format) == (meta.width, meta.height, meta.format)
+        })
+        && crate::core::partial_surface_damage(damage, meta.width, meta.height);
+    if !base_ok || buf.len() != need {
         return load_pixels(meta, fd, import_mapped, Some(buf));
     }
     let file = File::from(fd);
@@ -525,15 +527,25 @@ fn load_present_pixels(
         .metadata()
         .map_err(|e| format!("snapshot metadata: {e}"))?
         .len();
-    if file_len < need as u64 {
+    let compact_len = damage
+        .iter()
+        .try_fold(0usize, |total, rect| -> Option<usize> {
+            let row = (rect.width as usize).checked_mul(4)?;
+            total.checked_add(row.checked_mul(rect.height as usize)?)
+        });
+    let compact = compact_len.and_then(|len| u64::try_from(len).ok()) == Some(file_len);
+    if !compact && file_len < need as u64 {
         return Err(format!("snapshot short: {file_len} < {need}"));
     }
+    let mut pos = 0u64;
     for rect in damage {
         let seg = rect.width as usize * 4;
         for dy in 0..rect.height as usize {
             let off = ((rect.y as usize + dy) * meta.width as usize + rect.x as usize) * 4;
-            file.read_exact_at(&mut buf[off..off + seg], off as u64)
+            let src = if compact { pos } else { off as u64 };
+            file.read_exact_at(&mut buf[off..off + seg], src)
                 .map_err(|e| format!("snapshot partial read: {e}"))?;
+            pos += seg as u64;
         }
     }
     Ok(ImportedPixels::Owned(buf))
@@ -2560,5 +2572,61 @@ mod tests {
         let (hdr_after, pixels_after) = output_frame(&worker);
         assert_eq!(hdr_after.seq, hdr_before.seq);
         assert_eq!(pixels_after, pixels_before);
+    }
+
+    #[test]
+    fn present_compact_patch_reads_sequential_rows_and_snapshot_reads_offsets() {
+        let color_a = [0x10, 0x20, 0x30, 0xFF];
+        let color_b = [0x40, 0x50, 0x60, 0xFF];
+        let old = layer_meta(1, 500, 1, 0, 0, 8, 6, 0);
+        let new = layer_meta(1, 501, 2, 0, 0, 8, 6, 0);
+        let damage = [IpcRect {
+            x: 2,
+            y: 1,
+            width: 3,
+            height: 2,
+        }];
+        let mut expected = solid_pixels(&old, color_a);
+        paint_rect(&mut expected, 8, 2, 1, 3, 2, color_b);
+        let mut patch = Vec::new();
+        for _ in 0..6 {
+            patch.extend_from_slice(&color_b);
+        }
+        let compact = load_present_pixels(
+            &new,
+            memfd_fd(&patch),
+            false,
+            Some(&old),
+            Some(solid_pixels(&old, color_a)),
+            &damage,
+        )
+        .expect("compact patch");
+        let ImportedPixels::Owned(compact_buf) = compact else {
+            panic!("compact patch must own pixels");
+        };
+        assert_eq!(compact_buf, expected);
+        let full = expected.clone();
+        let snapshot = load_present_pixels(
+            &new,
+            memfd_fd(&full),
+            false,
+            Some(&old),
+            Some(solid_pixels(&old, color_a)),
+            &damage,
+        )
+        .expect("snapshot partial");
+        let ImportedPixels::Owned(snapshot_buf) = snapshot else {
+            panic!("snapshot partial must own pixels");
+        };
+        assert_eq!(snapshot_buf, expected);
+        let short = load_present_pixels(
+            &new,
+            memfd_fd(&patch[..patch.len() - 4]),
+            false,
+            Some(&old),
+            Some(solid_pixels(&old, color_a)),
+            &damage,
+        );
+        assert!(matches!(short, Err(e) if e.contains("snapshot short")));
     }
 }

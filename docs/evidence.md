@@ -21303,3 +21303,71 @@ no host devices, no Python). Artifacts are fresh under `lab/artifacts/`.
   semantics); no Lua callback dispatch of drag/resize and no wrapper form; no
   shim change; no live desktop/differential run; no Verified parity claim;
   `requirements-v3.tsv`, `lab/budgets.env` and ceilings untouched.
+
+## D295 — Immutable compact Present patch descriptors and per-present reader gating
+
+- **Commands run (orchestrator, bounded lab).** `./lab/run fmt`
+  (`fmt-1798858594`, exit 0); focused worker unit tests (`shell-1798858603`, 10
+  passed / 0 failed); focused `snapshot_incremental` 13 passed / 0 failed and
+  `wm` 32 passed / 0 failed (`shell-1798858608`); direct `--nocapture` runs of
+  `continuous_same_surface_updates_are_incremental_while_present_in_flight`
+  (`continuous_incremental updates=7 snapshot_copy_bytes=896
+  worker_rchar_delta=896 full_window_bytes=4800`) and
+  `wm_three_busy_4k_windows_continuous_updates_keep_damage_proportional`
+  (`4k-continuous commits=12 snapshot_copy_bytes=98304 full_copies_delta=0
+  snapshots_created_delta=0 worker_rchar_delta=98304 output_write_delta=189184
+  full_recomposes_delta=0 damage_recomposes_delta=12`); full `./lab/run test`
+  (`test-1798858616`, exit 0, 1,207 passed / 0 failed / 61 ignored); budget
+  (`budget-1798858702`, `budget_verdict=PASS`); consumer audit
+  (`shell-1798858718`, `verdict=PASS`, `rows=107 citations=188
+  content_matches=107 citation_matches=188 evidence_symbols=48
+  uncovered_dynamic=0 uncovered_companion=0`); no live desktop/oracle/
+  comparison run in this increment.
+- **Budget evidence (`budget-1798858702`).** Authority SLOC 52,392/52,400
+  (8 headroom); renderer SLOC 2,377/2,400 (23); deployment SLOC 72,724/72,800
+  (breakdown authority 52,392 renderer 2,377 nested 1,339 adapter 13,442
+  client_presentation 3,174); `session/mod.rs` raw 6,932/7,130; max module
+  5,495/6,000 (top `src/session/adapter_ipc.rs` 2,387); adapter Rust
+  13,442/13,450; Lua shim 2,236/2,250; authority stripped 4,682,088/4,700,000 B
+  (17,912 B headroom, +4,112 B from 4,677,976 B); hypr adapter stripped
+  689,048/695,800 B unchanged; deployment stripped 6,520,352/6,650,000 B
+  (+4,112 B); authority ready RSS 5,648/6,656 KiB; idle CPU 0 ns / 0 context
+  switches.
+- **Behavior-preservation evidence.** `send_worker_message`,
+  `enqueue_worker_files_message` and `send_worker_message_files` now share one
+  routine with identical success, `WouldBlock`→enqueue, clone-failure, error
+  and `note` ordering (read by hunk: empty `snapshot_ids` takes the identical
+  path as the former no-fd sender); `memfd_file` performs the same
+  `memfd_create(CLOEXEC|ALLOW_SEALING)` + `ftruncate` + `write_all_at` as the
+  former inline code (the master memfd name is `snapshot` instead of
+  `pikes-snapshot`; only a diagnostic name); `PresenterFallback::
+  software_worker()` is the same `Software | Nested` disjunction used at the
+  three replaced sites; `snapshot_rewrite_readers_clear_with(id, |_, snap|
+  snap != id)` is logically identical to the old `!pending_readers_refer &&
+  uncompleted` expression (in-flight is checked globally by the same
+  predicate, `uncompleted` still requires in-flight or a non-referencing
+  scene-in-flight). All pre-existing tests pass unchanged except the two
+  deliberate full-fallback expectations updated for compact-Present
+  incremental continuation.
+- **Protocol/transport semantics.** `Message::Present` wire payload and one-fd
+  arity unchanged. Compact descriptor selected only for `Copy` transport,
+  non-in-process, `Software | Nested` presenter, same old
+  `(width,height,format)` in `worker_sent_layers`, `partial_surface_damage`,
+  and `present_patch.is_some()`; the compact file contains exactly
+  `patch.pixels` (concatenated rows in `entry.damage` rect order), and the
+  master file is still written at `apply_effects` start before any message
+  referencing it. Worker distinguishes compact (file length == damage row
+  bytes, strictly < full `pixel_len` under `partial_surface_damage`) from the
+  full snapshot at absolute offsets; any other short length keeps the existing
+  `snapshot short` error. `present_reads` entries are pushed only on accepted
+  direct/queued sends, pruned on `WorkerPresented`, cleared on epoch detach; a
+  missing entry conservatively blocks.
+- **Non-claims.** Copy-transport software/nested worker only; mapped, arena,
+  in-process, accelerated-GL and guest workers, per-layer `Scene`/`Hello` read
+  accounting, pending captures/screencopy, `pending_target`, retired-worker
+  quarantine and queued-message references remain conservative full
+  fallbacks; no region tracking, copy-on-write or GPU/dmabuf work; no live
+  desktop, differential parity or performance certification claim; 4K
+  continuous evidence is a bounded synthetic fixture, not a real 4K
+  application/Chromium workload; `requirements-v3.tsv`, `lab/budgets.env` and
+  ceilings untouched.

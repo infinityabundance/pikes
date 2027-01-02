@@ -22866,3 +22866,130 @@ Omarchy edit, no diagnose schema change (`field_count=76`), no minification.
   dispatch rows; binding registration path already existed); no shim change;
   no live desktop rebuild or differential Hyprland run; no Verified parity
   claim; `requirements-v3.tsv`, `lab/budgets.env` and ceilings untouched.
+
+## D295 — Immutable compact Present patch descriptors and per-present reader gating
+
+- **Decision.** Steady-state incremental updates now deliver the damaged pixel
+  rows to the software presentation worker as an immutable, per-commit compact
+  patch descriptor instead of letting the worker read the mutable retained
+  snapshot file. `SnapshotEntry::present_patch: Option<File>` holds an unsealed
+  memfd written by `flush_snapshot_patches` with the exact concatenated
+  damage rows (`patch.pixels`, in `patch.rects` order) immediately after the
+  same rows are written to the mutable master. The master remains
+  authority-scoped for recovery, `Scene`/`Hello`, capture and restored pixels;
+  the compact descriptor is immutable and never mutated after creation (an old
+  descriptor lives only through fds already passed or queued).
+- **Transport selection.** `send_present` sends the `present_patch` fd as the
+  single `Message::Present` descriptor (wire format and payload unchanged, no
+  new message, one fd as before) only when the active worker is the software
+  worker (`PresenterMode::Software | Nested` via `PresenterFallback::
+  software_worker()`), the transport is `Copy`, the presenter is not in-process,
+  the worker already has a layer for the surface with the same
+  `(width, height, format)` (authority mirror: `worker_sent_layers` `old_meta`),
+  `partial_surface_damage(&surface_damage, ..)` holds, and `present_patch` is
+  present. Otherwise (initial map, new snapshot/geometry/format change,
+  `Accelerated`/`Guest` workers that do full reads, missing descriptor, arena/
+  mapped/in-process) the snapshot fd path is unchanged. A queued compact Present
+  clones the patch fd like any snapshot fd.
+- **Worker.** `load_present_pixels` treats matching old `(width, height,
+  format)` plus `partial_surface_damage` as the incremental base (snapshot id
+  equality is no longer required, because the patch content itself is the
+  delta). If the fd's length equals the exact damage-row byte count it reads
+  the rows sequentially from offset 0 in `damage` rect order; if the length is
+  the full snapshot length (`pixel_len`) it keeps the previous absolute-offset
+  partial read; a shorter/other length remains the existing `snapshot short`
+  error. `load_pixels`, `handle_scene`, `handle_hello`, `handle_capture` and
+  mapped/arena imports are unchanged.
+- **Reader gating.** Because a compact Present never reads the mutable master,
+  `SessionState::present_reads: Vec<(u64 seq, SnapshotId, bool compact)>`
+  records for each accepted (sent or queued) Present the snapshot it names and
+  whether it carried the compact descriptor. Entries are removed on the
+  matching `Event::WorkerPresented` (any epoch, stale seq removal harmless) and
+  cleared with the epoch in `detach_worker_epoch_state`. `SessionCore::
+  snapshot_rewrite_readers_clear_with(snapshot, present_ok)` delegates each
+  in-flight Present to `present_ok(seq, snapshot)` while keeping the exact old
+  semantics for `Scene`-in-flight, deferred `pending_scene`/override scene,
+  restore commits/synth and the unaccounted-callback guard; the default
+  wrapper `snapshot_rewrite_readers_clear` passes `|_, snap| snap != snapshot`,
+  identical to the previous gate. `snapshot_rewrite_allowed` accepts a
+  same-snapshot in-flight Present only when `present_reads` contains
+  `(seq, id, true)` (missing entry ⇒ blocked). The redundant global
+  `pending_removes == 0`, `!scene_pending()` and `!override_scene_pending()`
+  gates were removed: pending scenes' layer snapshots are already covered
+  per-snapshot by the non-present reader scan and `Remove` messages never read
+  snapshot content. All other gates (transport, non-in-process,
+  `worker_outbound` references, retired worker quarantine, pending capture/
+  screencopy, `pending_target`, lock unlocked, same-surface/snapshot pending
+  maps, Running phase, scene/WM/mutable-storage checks) are unchanged.
+  Therefore a surface's next partial commit can rewrite the master in place
+  while its previous *incremental* Present is still unacknowledged; a Present
+  that carries the full snapshot fd (initial map, new snapshot, geometry or
+  format change, missing descriptor, non-software worker) still blocks until
+  acknowledged.
+- **Alternatives.** Region-aware overlap tracking against the mutable master
+  (rejected: a compact immutable descriptor removes the shared mutable read
+  entirely and is simpler); deferring master writes until old readers clear
+  (rejected: would leave `Scene`/`Hello`/capture able to observe a stale
+  master); double-buffering whole snapshots (rejected: full-window storage at
+  4K/5K and a full copy per switch); requiring snapshot-id equality for
+  incremental reads (rejected: forced a cascade of full copies whenever a
+  reader forced a new snapshot id); changing `Message::Present` or adding a
+  message (rejected: fd content length identifies the descriptor and the
+  payload stays identical); raising ceilings (rejected: measured consolidation
+  kept every gate under budget).
+- **Consolidation (same behaviour).** `send_worker_message`,
+  `enqueue_worker_files_message` and `send_worker_message_files` unified into
+  one file-backed send routine (no-file messages pass an empty id list; the
+  same direct-send, `WouldBlock` enqueue, clone-failure, error and `note`
+  ordering); `memfd_file` replaces the duplicated memfd/ftruncate/write
+  sequences; `PresenterFallback::software_worker()` replaces three identical
+  `Software | Nested` matches (`capture.rs`, `screencopy.rs`, `send_present`);
+  `for_each_non_present_reader` splits the pending-reader walk without changing
+  the visited set. Net authority SLOC 52,374 → 52,392 (8 headroom under the
+  unchanged 52,400 ceiling); renderer 2,377/2,400; deployment 72,724/72,800.
+- **Acceptance.** Worker unit test
+  `present_compact_patch_reads_sequential_rows_and_snapshot_reads_offsets`
+  (compact sequential rows, full-snapshot offset read, short-file error);
+  `tests/snapshot_incremental.rs` updated
+  `in_flight_compact_present_allows_continuous_same_surface_updates` and
+  `same_surface_compact_present_after_import_allows_incremental_and_recovers`
+  (second partial commit while the compact Present is unacknowledged copies
+  only `rect` bytes, no full copy, same SnapshotId, exact combined output and
+  callbacks), new `in_flight_full_snapshot_present_forces_full_copy_until_acked`
+  (full-surface Present paused before import still forces a full snapshot copy
+  for a partial commit until acknowledged, then resumes incremental) and new
+  `continuous_same_surface_updates_are_incremental_while_present_in_flight`
+  (7 overlapping/disjoint partial commits on one surface while a compact
+  Present stays in flight: `snapshot_copy_bytes=896`, `worker_rchar_delta=896`,
+  full window 4,800 B, no full copy/snapshot creation, exact final output, all
+  callbacks complete); new
+  `tests/wm.rs::wm_three_busy_4k_windows_continuous_updates_keep_damage_proportional`
+  (3 tiled 3840×2160 windows × 4 rounds of back-to-back 64×32 same-rect partial
+  commits without waiting between same-window commits:
+  `commits=12 snapshot_copy_bytes=98304 full_copies_delta=0
+  snapshots_created_delta=0 worker_rchar_delta=98304 output_write_delta=189184
+  full_recomposes_delta=0 damage_recomposes_delta=12`, final patch pixels
+  correct in each tile). Fresh orchestrator gates: fmt PASS
+  (`fmt-1798858594`); focused 13/0 `snapshot_incremental` + 32/0 `wm`
+  (`shell-1798858608`) and 10/0 worker unit tests (`shell-1798858603`); full
+  `./lab/run test` 1,207 passed / 0 failed / 61 ignored (`test-1798858616`);
+  budget PASS (`budget-1798858702`): authority 52,392/52,400 (8 headroom),
+  renderer 2,377/2,400 (23), deployment 72,724/72,800 (76), `session/mod.rs`
+  raw 6,932/7,130, max module 5,495/6,000, adapter Rust 13,442/13,450, Lua
+  shim 2,236/2,250, authority stripped 4,682,088/4,700,000 B, hypr adapter
+  stripped 689,048/695,800 B, deployment stripped 6,520,352/6,650,000 B, ready
+  RSS 5,648/6,656 KiB, idle CPU 0 ns / 0 context switches; consumer audit PASS
+  (`shell-1798858718`, `rows=107 citations=188 content_matches=107
+  citation_matches=188 evidence_symbols=48 uncovered_dynamic=0
+  uncovered_companion=0`).
+- **Non-claims.** Scoped to the copy-transport software/nested worker; mapped,
+  arena, in-process, `Accelerated` (GL) and `Guest` workers keep the snapshot
+  fd path (so a full-read Present still blocks in-place rewrite until acked).
+  No per-layer `Scene` read accounting yet: an in-flight `Scene` or `Hello`
+  still blocks all snapshots it carries, and pending `capture`/screencopy,
+  `pending_target`, retired-worker quarantine and queued outbound messages
+  remain conservative full fallbacks. No region tracking, generation-stamped
+  regions or GPU/dmabuf subresource work; no GPU/DRM/physical/input-to-photon
+  or differential Hyprland parity/performance claim; the 4K continuous court is
+  a bounded synthetic fixture, not a real 4K application or Chromium workload;
+  `requirements-v3.tsv`, `lab/budgets.env` and ceilings untouched.

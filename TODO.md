@@ -4540,6 +4540,48 @@ claim without evidence. Keep classifications honest and the authority razor-thin
   Present sends only the changed layer): w9/w10/w12/w15 reused and fd
   expectations updated to the retained-layer accounting. Full bench 20/0 and
   full `./lab/run test` PASS (1027 passed, 0 failed, 61 ignored).
+  **D295 compact Present patch descriptors and per-present reader gating:**
+  incremental Presents on the copy-transport software/nested worker now carry
+  an immutable compact patch descriptor (`SnapshotEntry::present_patch`, a
+  memfd of the exact damage rows written by `flush_snapshot_patches`) instead
+  of the mutable master, with the same single-fd `Message::Present` payload.
+  `send_present` selects it only for Copy transport, non-in-process,
+  `Software | Nested` (`PresenterFallback::software_worker()`), matching old
+  `(width,height,format)`, `partial_surface_damage` and a present descriptor;
+  otherwise the snapshot fd path is unchanged. The worker
+  (`load_present_pixels`) reads compact rows sequentially when the fd length
+  equals the damage-row bytes, keeps the absolute-offset partial read for a
+  full snapshot fd and no longer requires snapshot-id equality (the patch is
+  the delta). `present_reads: Vec<(seq, SnapshotId, compact)>` is pushed only
+  on accepted sends, pruned on `WorkerPresented`, cleared on epoch detach, and
+  `snapshot_rewrite_readers_clear_with` delegates in-flight Present readers to
+  it (missing entry blocks); the redundant global `pending_removes`,
+  `scene_pending` and `override_scene_pending` gates were dropped because
+  pending scenes' layer snapshots are already covered per-snapshot and
+  `Remove` never reads snapshot content. Non-compact Presents (initial map,
+  new snapshot/geometry/format change, missing descriptor, GL/guest workers)
+  still block in-place rewrite until acknowledged. Consolidation: unified
+  message-send helpers, `memfd_file`, `software_worker()` and
+  `for_each_non_present_reader` (authority 52,374 → 52,392/52,400). Tests:
+  worker unit compact/offset/short cases; renamed and updated compact
+  in-flight incremental tests; `in_flight_full_snapshot_present_forces_full_
+  copy_until_acked`; `continuous_same_surface_updates_are_incremental_while_
+  present_in_flight` (`updates=7 snapshot_copy_bytes=896
+  worker_rchar_delta=896 full_window_bytes=4800`);
+  `wm_three_busy_4k_windows_continuous_updates_keep_damage_proportional`
+  (`commits=12 snapshot_copy_bytes=98304 full_copies_delta=0
+  snapshots_created_delta=0 worker_rchar_delta=98304 output_write_delta=189184
+  full_recomposes_delta=0 damage_recomposes_delta=12`). Fresh verification:
+  fmt PASS (`fmt-1798858594`); focused 10/0 worker units (`shell-1798858603`),
+  13/0 `snapshot_incremental` + 32/0 `wm` (`shell-1798858608`); full
+  `./lab/run test` 1,207/0/61 (`test-1798858616`); budget PASS
+  (`budget-1798858702`): authority 52,392, renderer 2,377, deployment 72,724,
+  stripped authority 4,682,088 B, deployment stripped 6,520,352 B, ready RSS
+  5,648/6,656 KiB, idle 0 ns / 0 ctx; consumer audit PASS (`shell-1798858718`).
+  Non-claims: mapped/arena/in-process/GL/guest workers, per-layer `Scene`/
+  `Hello` read accounting, pending captures/screencopy, `pending_target`,
+  retired-worker quarantine and queued messages stay conservative full
+  fallbacks; no real 4K application/Chromium or differential parity claim.
 - [x] **Fault-injection court for renderer stall timeout.** Prove a genuinely
   stalled worker is fenced and recovered, a slow-but-progressing worker is not
   unnecessarily fenced, input/authority stay responsive during stalls, and
