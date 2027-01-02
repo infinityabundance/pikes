@@ -9368,11 +9368,11 @@ fn unmodified_omarchy_shell_consumes_special_workspace_events() {
         "pinned SUPER+code:49 shows qconsole special workspace",
     );
     events.wait_exact("activespecial>>special:qconsole,HEADLESS-1");
-    events.wait_exact("activespecialv2>>special:qconsole,-1,HEADLESS-1");
+    events.wait_exact("activespecialv2>>special:qconsole,special:qconsole,HEADLESS-1");
     let monitors_qconsole = wait_hypr_request_contains(
         &hypr_adapter,
         "j/monitors",
-        "\"specialWorkspace\":{\"address\":\"special:qconsole\",\"id\":-1,\"type\":\"special\",\"name\":\"special:qconsole\"}",
+        "\"specialWorkspace\":{\"address\":\"special:qconsole\",\"type\":\"special\",\"name\":\"special:qconsole\"}",
         "monitor active qconsole special",
     );
     assert!(monitors_qconsole.contains(
@@ -9381,7 +9381,7 @@ fn unmodified_omarchy_shell_consumes_special_workspace_events() {
     let workspaces_qconsole = wait_hypr_request_contains(
         &hypr_adapter,
         "j/workspaces",
-        "{\"address\":\"special:qconsole\",\"id\":-1,\"type\":\"special\",\"name\":\"special:qconsole\",",
+        "{\"address\":\"special:qconsole\",\"type\":\"special\",\"name\":\"special:qconsole\",",
         "qconsole special workspace listed",
     );
     assert!(workspaces_qconsole.contains("\"windows\":0"));
@@ -9434,7 +9434,7 @@ fn unmodified_omarchy_shell_consumes_special_workspace_events() {
         "pinned SUPER+code:49 hides qconsole special workspace",
     );
     events.wait_exact("activespecial>>,HEADLESS-1");
-    events.wait_exact("activespecialv2>>,0,HEADLESS-1");
+    events.wait_exact("activespecialv2>>,,HEADLESS-1");
     wait_hypr_request_contains(
         &hypr_adapter,
         "j/monitors",
@@ -9470,11 +9470,11 @@ fn unmodified_omarchy_shell_consumes_special_workspace_events() {
         "pinned SUPER+S shows scratchpad special workspace",
     );
     events.wait_exact("activespecial>>special:scratchpad,HEADLESS-1");
-    events.wait_exact("activespecialv2>>special:scratchpad,-2,HEADLESS-1");
+    events.wait_exact("activespecialv2>>special:scratchpad,special:scratchpad,HEADLESS-1");
     let monitors_scratchpad = wait_hypr_request_contains(
         &hypr_adapter,
         "j/monitors",
-        "\"specialWorkspace\":{\"address\":\"special:scratchpad\",\"id\":-2,\"type\":\"special\",\"name\":\"special:scratchpad\"}",
+        "\"specialWorkspace\":{\"address\":\"special:scratchpad\",\"type\":\"special\",\"name\":\"special:scratchpad\"}",
         "monitor active scratchpad special",
     );
     assert!(monitors_scratchpad.contains(
@@ -9483,7 +9483,7 @@ fn unmodified_omarchy_shell_consumes_special_workspace_events() {
     let workspaces_scratchpad = wait_hypr_request_contains(
         &hypr_adapter,
         "j/workspaces",
-        "{\"address\":\"special:scratchpad\",\"id\":-2,\"type\":\"special\",\"name\":\"special:scratchpad\",",
+        "{\"address\":\"special:scratchpad\",\"type\":\"special\",\"name\":\"special:scratchpad\",",
         "scratchpad special workspace listed",
     );
     assert!(workspaces_scratchpad.contains("\"windows\":0"));
@@ -9509,7 +9509,7 @@ fn unmodified_omarchy_shell_consumes_special_workspace_events() {
         "pinned SUPER+S hides scratchpad special workspace",
     );
     events.wait_exact("activespecial>>,HEADLESS-1");
-    events.wait_exact("activespecialv2>>,0,HEADLESS-1");
+    events.wait_exact("activespecialv2>>,,HEADLESS-1");
     wait_hypr_request_contains(
         &hypr_adapter,
         "j/monitors",
@@ -9596,19 +9596,19 @@ fn unmodified_omarchy_shell_consumes_special_workspace_events() {
          base_layer_count={base_layer_count} base_layer_keys={base_layer_keys} usable_area=0,26,320,214\n\
          workspaces_plugin=omarchy.workspaces workspaces_plugin_enabled=true\n\
          qconsole_status active={} count={} workspace={} visible={}\n\
-         qconsole_events=activespecial>>special:qconsole,HEADLESS-1|activespecialv2>>special:qconsole,-1,HEADLESS-1\n\
+         qconsole_events=activespecial>>special:qconsole,HEADLESS-1|activespecialv2>>special:qconsole,special:qconsole,HEADLESS-1\n\
          qconsole_monitor={} qconsole_workspaces={}\n\
          qconsole_bar_band_hash={:#018x} qconsole_output_hash={:#018x} qconsole_diff_pixels={qconsole_diff_pixels} qconsole_bar_diff_pixels={qconsole_bar_diff_pixels} qconsole_outside_bar_diff_pixels={qconsole_outside_bar_diff_pixels}\n\
-         qconsole_close_events=activespecial>>,HEADLESS-1|activespecialv2>>,0,HEADLESS-1 qconsole_close_status active={} count={} workspace={} qconsole_closed_hash={:#018x} qconsole_closed_matches_baseline=true\n\
+         qconsole_close_events=activespecial>>,HEADLESS-1|activespecialv2>>,,HEADLESS-1 qconsole_close_status active={} count={} workspace={} qconsole_closed_hash={:#018x} qconsole_closed_matches_baseline=true\n\
          scratchpad_status active={} count={} workspace={} visible={}\n\
-         scratchpad_events=activespecial>>special:scratchpad,HEADLESS-1|activespecialv2>>special:scratchpad,-2,HEADLESS-1\n\
+         scratchpad_events=activespecial>>special:scratchpad,HEADLESS-1|activespecialv2>>special:scratchpad,special:scratchpad,HEADLESS-1\n\
          scratchpad_monitor={} scratchpad_workspaces={}\n\
          scratchpad_dimmed_underlay=true scratchpad_output_hash={:#018x}\n\
-         scratchpad_close_events=activespecial>>,HEADLESS-1|activespecialv2>>,0,HEADLESS-1 scratchpad_close_status active={} count={} workspace={}\n\
+         scratchpad_close_events=activespecial>>,HEADLESS-1|activespecialv2>>,,HEADLESS-1 scratchpad_close_status active={} count={} workspace={}\n\
          final_output_hash={final_stats_hash:#018x} final_matches_baseline=true\n\
          adapter_events_seen={events_seen}\n\
          shell_log_clean=true warn_hyprland_instance_signature_unset={} warn_hyprland_ipc_errors={} warn_hyprland_toplevel_mapping={} warn_hyprland_focus_grab={} warn_idle_notify={} warn_global_shortcut_protocol={} warn_hyprctl_missing={}\n\
-         shell_consumer_proof=pinned SUPER+code:49 and SUPER+S bound shortcuts executed through the real Lua adapter; compat-hypr emitted exact activespecial/activespecialv2 payloads and monitor JSON; unmodified shell Bar.qml noteSpecial consoleMonitor consumed activespecial and repainted only the 320x26 bar band (bar_diff={qconsole_bar_diff_pixels}, hash {:#018x}->{:#018x}), then returned byte-exact baseline on hide. notifications/Service.qml also handles activespecial/activespecialv2 refresh; pinned Workspaces.qml filters id<=0 special workspaces and does not render special overlays, so scratchpad show/hide still dims the underlying shell layers outside the bar band while the bar band and geometry stay unchanged, and hide restores the byte-exact baseline.\n\
+         shell_consumer_proof=pinned SUPER+code:49 and SUPER+S bound shortcuts executed through the real Lua adapter; compat-hypr emitted exact activespecial/activespecialv2 payloads (pinned special workspace identity, no synthetic numeric id) and monitor/workspace JSON; unmodified shell Bar.qml noteSpecial consoleMonitor consumed activespecial and repainted only the 320x26 bar band (bar_diff={qconsole_bar_diff_pixels}, hash {:#018x}->{:#018x}), then returned byte-exact baseline on hide. notifications/Service.qml also handles activespecial/activespecialv2 refresh; pinned Workspaces.qml does not render special workspaces, so scratchpad show/hide still dims the underlying shell layers outside the bar band while the bar band and geometry stay unchanged, and hide restores the byte-exact baseline.\n\
          non_claim_protocols=bounded named special workspace state/JSON/events/dispatch only; no multi-monitor specials, no hl.dsp.focus special, no general Hyprland dispatch/Lua; no physical GPU/DRM/input/seat/login; software-headless 320x240 only\n\
          non_claim_services=no DBus/PipeWire/NetworkManager/UPower/PAM/polkit/network/audio/tray; no python collectors; no full Omarchy shell certification\n\
          shell_descendant_count={shell_descendant_count} lua_descendant_count={lua_descendant_count} shell_children_reaped=true lua_children_reaped=true shell_gone=true hypr_adapter_gone=true lua_adapter_gone=true session_quit=true worker_gone=true\n\

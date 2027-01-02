@@ -10709,11 +10709,11 @@ fn run_shell_working_day(lines: &mut Vec<String>, lines_static: &mut Vec<String>
         "SUPER+code49 shows shell qconsole special",
     );
     events.wait_exact("activespecial>>special:qconsole,HEADLESS-1");
-    events.wait_exact("activespecialv2>>special:qconsole,-1,HEADLESS-1");
+    events.wait_exact("activespecialv2>>special:qconsole,special:qconsole,HEADLESS-1");
     wait_hypr_request_contains(
         &hypr_adapter,
         "j/monitors",
-        "\"specialWorkspace\":{\"address\":\"special:qconsole\",\"id\":-1,\"type\":\"special\",\"name\":\"special:qconsole\"}",
+        "\"specialWorkspace\":{\"address\":\"special:qconsole\",\"type\":\"special\",\"name\":\"special:qconsole\"}",
         "monitor active qconsole",
     );
     let qconsole_pixels = wait_stable_pixels(
@@ -10752,7 +10752,7 @@ fn run_shell_working_day(lines: &mut Vec<String>, lines_static: &mut Vec<String>
         "SUPER+code49 hides shell qconsole special",
     );
     events.wait_exact("activespecial>>,HEADLESS-1");
-    events.wait_exact("activespecialv2>>,0,HEADLESS-1");
+    events.wait_exact("activespecialv2>>,,HEADLESS-1");
     let (_, closed_pixels) = wait_stable_pixels(
         &sess,
         1,

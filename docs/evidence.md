@@ -21911,3 +21911,30 @@ no host devices, no Python). Artifacts are fresh under `lab/artifacts/`.
   or renderer/adapter code changed.
 - **Non-claims.** `pending_target`, retired workers, lock phase and pending
   map policy remain conservative; no live run or ceiling/budget edits.
+
+## D311 — Pinned 0.57.2 special-workspace IPC identity (D258 resolved)
+
+- **Commands run (orchestrator, bounded lab).** `./lab/run fmt`
+  (`fmt-1798879734`, exit 0); focused (`shell-1798879740`, exit 0):
+  `--bin pikes-compat-hypr` 51/0, `--test hypr_ipc_adapter` 58/0; full
+  `./lab/run test` (`test-1798879752`, exit 0, 1,301 passed / 0 failed / 61
+  ignored); budget (`budget-1798879752`, `budget_verdict=PASS`); consumer
+  audit (`shell-1798879766`, `verdict=PASS`, rows=107 citations=188
+  content_matches=107 citation_matches=188 evidence_symbols=54 uncovered
+  0/0). No live desktop/comparison run in this increment; heavy shell courts
+  updated and compiled but not executed here.
+- **Budget evidence (`budget-1798879752`).** Authority SLOC 52,382/52,400;
+  renderer 2,399/2,400; adapter Rust 13,437/13,450; Lua shim 2,244/2,250;
+  deployment 72,731/72,800; authority stripped 4,260,456/4,700,000 B;
+  deployment stripped 5,993,272/6,650,000 B; ready RSS 5,464/6,656 KiB;
+  idle 0 ns / 0 ctx.
+- **Provenance and behaviour-preservation.** Pinned citations:
+  `Workspace::AbstractWorkspace.hpp` (`WorkspaceID` variant), `Commands.cpp`
+  conditional `"id"` omission, `Monitor.cpp` activespecial/activespecialv2
+  formats, `HLWorkspace.cpp` create/destroy workspace v2 formats,
+  `Window.cpp` movewindow/2 formats, `FocusState.cpp` focusedmon/focusedmonv2.
+  Internal snapshot shape/parsing is unchanged; only emitted JSON/event
+  strings changed, with unit, integration and court expectation updates.
+- **Non-claims.** No new event kinds beyond `focusedmonv2`, no
+  `destroyworkspacev2` for specials, no non-v2 workspace events, no live
+  differential run, no ceiling/budget edits.

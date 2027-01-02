@@ -5465,11 +5465,26 @@ claim without evidence. Keep classifications honest and the authority razor-thin
   output-name change (and unchanged-output silence); real kernel/output
   hotplug, multi-output monitor IDs, real `omarchy-hyprland-monitor-watch`
   end-to-end and differential court rows remain open and unclaimed.
-- [ ] **Workspace JSON special-id parity (D258 remaining):** verify on a live
+- [x] **Workspace JSON special-id parity (D258 resolved by D311):** verify on a live
   oracle special workspace whether Hyprland reports `id: -99` in
   `j/workspaces`/clients and decide whether Pikes should adopt `-99` (all
   specials) plus `address` disambiguation instead of documented sequential
   `-1`, `-2` synthetic ids; keep address stable either way.
+  **D311 resolution (pinned source):** Hyprland 0.57.2 uses
+  `SWorkspaceSpecialID` so `numberedID()` is `nullopt`; `j/workspaces`,
+  `j/clients[].workspace` and `j/monitors[].specialWorkspace` omit `"id"`
+  entirely for specials (neither `-99` nor synthetic negatives), and
+  `activespecialv2`/`createworkspacev2`/`movewindowv2` carry
+  addressable/display names (`special:<name>,special:<name>`; clear
+  `activespecialv2>>,,monitor`); `focusedmonv2>>monitor,workspace` is emitted
+  after `focusedmon`. Adapter now matches those exact shapes; internal
+  synthetic ids remain ordering/validation-only and are never emitted.
+  Adapter 13,437/13,450 (+5); tests `pikes-compat-hypr` 51/0,
+  `hypr_ipc_adapter` 58/0, full `./lab/run test` 1,301/0/61
+  (`test-1798879752`), budget PASS (`budget-1798879752`), audit PASS
+  (`shell-1798879766`). Non-claims: no non-v2 workspace events,
+  `destroyworkspacev2` for specials or `moveworkspace*`; heavy shell courts
+  expectations updated/compiled but not run live in this increment.
 - [ ] **Architecture discipline.** Minimize architectural complexity, not merely
   lines; consolidate duplicated primitives first, justify every new authority
   primitive independently of Hyprland, never compress/obscure correct code to

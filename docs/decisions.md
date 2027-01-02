@@ -23843,3 +23843,52 @@ Omarchy edit, no diagnose schema change (`field_count=76`), no minification.
   phase and pending map policy remain global/conservative gates; no live
   differential/desktop run in this increment; `requirements-v3.tsv`,
   `lab/budgets.env` and ceilings untouched.
+
+## D311 — Pinned 0.57.2 special-workspace IPC identity (D258 resolved)
+
+- **Decision.** Pinned Hyprland 0.57.2
+  (`11cbc6c577b84ffb1edf4df3fc5b6128c3ae6947`) represents special
+  workspaces with `SWorkspaceSpecialID`, so `numberedID()` is `nullopt`
+  (`src/workspace/AbstractWorkspace.hpp`). Consequently:
+  - `src/ipc/s1/Commands.cpp` omits the `"id"` field entirely for a special
+    workspace in `j/workspaces`, in each `j/clients` window's nested
+    `workspace` object (both guarded by `numberedID()`), and in
+    `j/monitors[].specialWorkspace`; `address` and `name` are the
+    addressable/display name `special:<name>`, `type` is `"special"`.
+  - `src/output/Monitor.cpp` emits `activespecial>>addressable,monitor` and
+    `activespecialv2>>addressable,display,monitor` on activation, and
+    `activespecial>>,monitor` / `activespecialv2>>,,monitor` on clear (no
+    numeric id/0).
+  - `src/workspace/HLWorkspace.cpp` emits `createworkspacev2` and
+    `destroyworkspacev2` as `addressable,display` names; for numbered
+    workspaces these are the decimal id strings, for specials both are
+    `special:<name>`.
+  - `src/desktop/view/window/Window.cpp` emits
+    `movewindowv2>>hexaddr,addressable,display`.
+  - `src/desktop/state/FocusState.cpp` emits `focusedmon` followed by
+    `focusedmonv2>>monitor,workspace-address`.
+  The adapter now omits `"id"` in all three JSON shapes for specials and emits
+  the pinned name-based event payloads; it adds paired `focusedmonv2`. Internal
+  `SpecialWorkspace.id` bookkeeping stays for ordering/validation only and is
+  never emitted. This resolves the D258 open item: pinned 0.57.2 reports
+  neither `-99` nor `-1`; it omits the field.
+- **Budget.** Adapter Rust 13,432 → 13,437/13,450 (+5); authority, renderer,
+  Lua shim unchanged.
+- **Acceptance.** Updated unit tests
+  `special_workspace_state_json_and_events_represent_named_specials`/
+  `events_workspace_switch_create_destroy_order`, real-session integration
+  `hypr_ipc_reports_special_workspace_state_events_and_dispatch` and
+  minimized-dock round-trip, and shell court expectations in
+  `tests/omarchy_court.rs`/`tests/working_day_court.rs` (compiled; heavy courts
+  not run in this increment). Fresh gates: fmt PASS (`fmt-1798879734`);
+  focused (`shell-1798879740`): `pikes-compat-hypr` 51/0,
+  `hypr_ipc_adapter` 58/0; full `./lab/run test` (`test-1798879752`) 1,301
+  passed / 0 failed / 61 ignored; budget PASS (`budget-1798879752`): authority
+  52,382/52,400, renderer 2,399/2,400, adapter 13,437/13,450, deployment
+  72,731/72,800, stripped authority 4,260,456/4,700,000 B, deployment stripped
+  5,993,272/6,650,000 B, RSS 5,464/6,656 KiB, idle 0/0; consumer audit PASS
+  (`shell-1798879766`).
+- **Non-claims.** No non-v2 `createworkspace`/`destroyworkspace`, no
+  `destroyworkspacev2` for specials and no `moveworkspace*` events; no live
+  differential run in this increment; `requirements-v3.tsv`, `lab/budgets.env`
+  and ceilings untouched.

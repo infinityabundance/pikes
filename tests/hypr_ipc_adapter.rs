@@ -929,6 +929,7 @@ fn hypr_ipc_serves_state_dispatch_events_and_refusals() {
     wait_workspace(&sess, "2", "workspace 2");
     events.wait_exact("createworkspacev2>>2,2");
     events.wait_exact("focusedmon>>HEADLESS-1,2");
+    events.wait_exact("focusedmonv2>>HEADLESS-1,2");
     events.wait_exact("workspacev2>>2,2");
     assert_eq!(
         wait_request(
@@ -965,6 +966,7 @@ fn hypr_ipc_serves_state_dispatch_events_and_refusals() {
     );
     wait_workspace(&sess, "1", "workspace 1");
     events.wait_exact("focusedmon>>HEADLESS-1,1");
+    events.wait_exact("focusedmonv2>>HEADLESS-1,1");
     events.wait_exact("workspacev2>>1,1");
     events.wait_exact("destroyworkspacev2>>2,2");
     let workspaces = wait_request(
@@ -1632,19 +1634,22 @@ fn hypr_ipc_reports_special_workspace_state_events_and_dispatch() {
         T,
         "scratchpad created and hidden",
     );
-    events.wait_exact(&format!("movewindowv2>>{addr},-1,special:scratchpad"));
+    events.wait_exact(&format!(
+        "movewindowv2>>{addr},special:scratchpad,special:scratchpad"
+    ));
     events.wait_exact("activewindowv2>>");
     let workspaces = wait_request_contains(
         &adapter,
         "j/workspaces",
-        "{\"address\":\"special:scratchpad\",\"id\":-1,\"type\":\"special\",\"name\":\"special:scratchpad\",",
+        "{\"address\":\"special:scratchpad\",\"type\":\"special\",\"name\":\"special:scratchpad\",",
         "hidden special workspace listed",
     );
     assert!(workspaces.contains("\"windows\":1"));
+    assert!(!workspaces.contains("\"id\":-"));
     let clients = wait_request_contains(
         &adapter,
         "j/clients",
-        "\"workspace\":{\"address\":\"special:scratchpad\",\"id\":-1,\"type\":\"special\",\"name\":\"special:scratchpad\"}",
+        "\"workspace\":{\"address\":\"special:scratchpad\",\"type\":\"special\",\"name\":\"special:scratchpad\"}",
         "client reports special workspace",
     );
     assert!(clients.contains(&format!("\"address\":\"{addr}\"")));
@@ -1680,12 +1685,12 @@ fn hypr_ipc_reports_special_workspace_state_events_and_dispatch() {
         "scratchpad active",
     );
     events.wait_exact("activespecial>>special:scratchpad,HEADLESS-1");
-    events.wait_exact("activespecialv2>>special:scratchpad,-1,HEADLESS-1");
+    events.wait_exact("activespecialv2>>special:scratchpad,special:scratchpad,HEADLESS-1");
     events.wait_exact(&format!("activewindowv2>>{addr}"));
     let monitors = wait_request_contains(
         &adapter,
         "j/monitors",
-        "\"specialWorkspace\":{\"address\":\"special:scratchpad\",\"id\":-1,\"type\":\"special\",\"name\":\"special:scratchpad\"}",
+        "\"specialWorkspace\":{\"address\":\"special:scratchpad\",\"type\":\"special\",\"name\":\"special:scratchpad\"}",
         "monitor active special",
     );
     assert!(monitors.contains(
@@ -1712,7 +1717,7 @@ fn hypr_ipc_reports_special_workspace_state_events_and_dispatch() {
         "scratchpad hidden state",
     );
     events.wait_exact("activespecial>>,HEADLESS-1");
-    events.wait_exact("activespecialv2>>,0,HEADLESS-1");
+    events.wait_exact("activespecialv2>>,,HEADLESS-1");
     events.wait_exact("activewindowv2>>");
     wait_request_contains(
         &adapter,
@@ -1721,7 +1726,8 @@ fn hypr_ipc_reports_special_workspace_state_events_and_dispatch() {
         "monitor no active special",
     );
 
-    // Second named special: synthetic negative id -2, active while empty.
+    // Second named special, active while empty: emitted identity is
+    // special:qconsole with no id field or synthetic negative id.
     events.clear();
     assert_eq!(
         adapter.dispatch("hl.dsp.workspace.toggle_special(\"qconsole\")"),
@@ -1737,20 +1743,20 @@ fn hypr_ipc_reports_special_workspace_state_events_and_dispatch() {
         "qconsole active",
     );
     events.wait_exact("activespecial>>special:qconsole,HEADLESS-1");
-    events.wait_exact("activespecialv2>>special:qconsole,-2,HEADLESS-1");
+    events.wait_exact("activespecialv2>>special:qconsole,special:qconsole,HEADLESS-1");
     let workspaces = wait_request_contains(
         &adapter,
         "j/workspaces",
-        "{\"address\":\"special:qconsole\",\"id\":-2,\"type\":\"special\",\"name\":\"special:qconsole\",",
+        "{\"address\":\"special:qconsole\",\"type\":\"special\",\"name\":\"special:qconsole\",",
         "empty active qconsole listed",
     );
     assert!(workspaces.contains(
-        "\"address\":\"special:scratchpad\",\"id\":-1,\"type\":\"special\",\"name\":\"special:scratchpad\""
+        "\"address\":\"special:scratchpad\",\"type\":\"special\",\"name\":\"special:scratchpad\""
     ));
     let monitors = wait_request_contains(
         &adapter,
         "j/monitors",
-        "\"specialWorkspace\":{\"address\":\"special:qconsole\",\"id\":-2,\"type\":\"special\",\"name\":\"special:qconsole\"}",
+        "\"specialWorkspace\":{\"address\":\"special:qconsole\",\"type\":\"special\",\"name\":\"special:qconsole\"}",
         "monitor active qconsole",
     );
     assert!(monitors.contains(
@@ -1793,13 +1799,15 @@ fn hypr_ipc_reports_special_workspace_state_events_and_dispatch() {
         "qconsole active with moved window",
     );
     events.wait_exact("activespecial>>special:qconsole,HEADLESS-1");
-    events.wait_exact("activespecialv2>>special:qconsole,-2,HEADLESS-1");
-    events.wait_exact(&format!("movewindowv2>>{addr},-2,special:qconsole"));
+    events.wait_exact("activespecialv2>>special:qconsole,special:qconsole,HEADLESS-1");
+    events.wait_exact(&format!(
+        "movewindowv2>>{addr},special:qconsole,special:qconsole"
+    ));
     events.wait_exact(&format!("activewindowv2>>{addr}"));
     wait_request_contains(
         &adapter,
         "j/clients",
-        "\"workspace\":{\"address\":\"special:qconsole\",\"id\":-2,\"type\":\"special\",\"name\":\"special:qconsole\"}",
+        "\"workspace\":{\"address\":\"special:qconsole\",\"type\":\"special\",\"name\":\"special:qconsole\"}",
         "client moved to qconsole",
     );
 
@@ -1815,7 +1823,7 @@ fn hypr_ipc_reports_special_workspace_state_events_and_dispatch() {
         "qconsole hidden before home move",
     );
     events.wait_exact("activespecial>>,HEADLESS-1");
-    events.wait_exact("activespecialv2>>,0,HEADLESS-1");
+    events.wait_exact("activespecialv2>>,,HEADLESS-1");
     events.wait_exact("activewindowv2>>");
     events.clear();
     assert_eq!(
@@ -1845,8 +1853,9 @@ fn hypr_ipc_reports_special_workspace_state_events_and_dispatch() {
     // Both named specials are now empty and inactive: they stay out of
     // j/workspaces while the authority retains their names (count=2).
     let workspaces = adapter.request("j/workspaces", false);
-    assert!(!workspaces.contains("\"id\":-1,"));
-    assert!(!workspaces.contains("\"id\":-2,"));
+    assert!(!workspaces.contains("special:scratchpad"));
+    assert!(!workspaces.contains("special:qconsole"));
+    assert!(!workspaces.contains("\"id\":-"));
     let (map, _) = wait_authority(&sess, |_, _| true, "final special state");
     let final_status = sess.status();
     assert_eq!(final_status["wm_special_active"], "-");
@@ -2214,7 +2223,7 @@ fn hypr_ipc_window_tag_eval_and_minimized_dock_roundtrip() {
     let clients = wait_request_contains(
         &adapter,
         "j/clients",
-        "\"workspace\":{\"address\":\"special:minimized\",\"id\":-1,\"type\":\"special\",\"name\":\"special:minimized\"}",
+        "\"workspace\":{\"address\":\"special:minimized\",\"type\":\"special\",\"name\":\"special:minimized\"}",
         "clients minimized special workspace",
     );
     assert!(clients.contains(&format!("\"address\":\"{addr}\"")));

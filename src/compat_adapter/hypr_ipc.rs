@@ -166,20 +166,26 @@
 //! Order: `monitorremoved`/`monitorremovedv2` then `monitoradded`/
 //! `monitoraddedv2` when the output name changes (id 0, exact names and the
 //! `Pikes Software Headless` description; no fabricated EDID data, no replay
-//! while the output is unchanged), `configreloaded` (output/usable area), new workspaces
-//! (`createworkspacev2`, including a newly occupied named special with its
-//! synthetic negative id and `special:<name>` before moves/active events),
-//! active workspace
-//! (`focusedmon` then `workspacev2`), active special workspace
-//! (`activespecial>>name,monitor` then `activespecialv2>>name,id,monitor`;
-//! empty name and id `0` when no special is shown), window closes, workspace
-//! moves (`movewindowv2`), floating changes, title changes, new windows
-//! (`openwindow`), focus (`activewindowv2`, empty data when focus becomes
-//! none), focused-workspace fullscreen aggregate (`fullscreen`), and finally
-//! removed workspaces (`destroyworkspacev2`) after closes/moves/switch.
-//! Named special workspaces are reported with sequential synthetic negative
-//! ids (`-1`, `-2`, ...) and their `special:<name>` workspace name in
-//! `j/workspaces`, `j/clients` and `monitors[].specialWorkspace`.
+//! while the output is unchanged), `configreloaded` (output/usable area),
+//! new workspaces (`createworkspacev2>>name,name` — the decimal id for a
+//! numbered workspace, `special:<name>` for a newly occupied named special —
+//! before moves/active events), active workspace (`focusedmon` then
+//! `focusedmonv2`, both `monitor,workspace`, then `workspacev2`), active
+//! special workspace (`activespecial>>name,monitor` then
+//! `activespecialv2>>name,name,monitor` with the `special:<name>` identity;
+//! empty `activespecial>>,monitor` and `activespecialv2>>,,monitor` when no
+//! special is shown), window closes, workspace moves
+//! (`movewindowv2>>0x<id>,<addressable>,<display>`), floating changes, title
+//! changes, new windows (`openwindow`), focus (`activewindowv2`, empty data
+//! when focus becomes none), focused-workspace fullscreen aggregate
+//! (`fullscreen`), and finally removed workspaces (`destroyworkspacev2`) after
+//! closes/moves/switch. Named special workspaces report the addressable and
+//! display name `special:<name>` and `type:"special"` with the `"id"` field
+//! omitted entirely, matching pinned Hyprland 0.57.2 (`WorkspaceID` variant
+//! where `numberedID()` is `nullopt` for specials) in `j/workspaces`,
+//! `j/clients` and `monitors[].specialWorkspace`; no synthetic negative ids are
+//! emitted in JSON or events. Non-claims: no `createworkspace` non-v2 event,
+//! no `destroyworkspacev2` for specials, no `moveworkspace*` events.
 //! A changed `session_id` (authority restart) emits only `closewindow` for
 //! every previous window followed by `configreloaded`; old/new state semantics
 //! are not mixed (clients re-query `j/*` after `configreloaded`). Titles and
@@ -880,15 +886,20 @@ fn workspace_stats(snapshot: &Snapshot, id: u32) -> (u32, bool) {
     (windows, fullscreen)
 }
 
-/// Pinned Hyprland workspace object identity prefix: `address`, `id`, `type`
-/// and `name` in the reference `HyprCtl` order. The address is the stable
-/// workspace identity string (`<id>` for numbered workspaces, the
-/// `special:<name>` identity for special workspaces).
+/// Pinned Hyprland workspace object identity prefix: `address`, optional `id`,
+/// `type` and `name` in the reference `HyprCtl` order. The address is the
+/// stable workspace identity string (`<id>` for numbered workspaces, the
+/// `special:<name>` identity for special workspaces). Pinned Hyprland omits
+/// `id` for specials (`numberedID()` is `nullopt`), so a negative internal
+/// special id emits no `id` field at all.
 fn push_workspace_identity(out: &mut String, snapshot: &Snapshot, workspace: u32, id: i32) {
     let kind = if id < 0 { "special" } else { "normal" };
     out.push_str("{\"address\":");
     push_workspace_name_json(out, snapshot, workspace);
-    let _ = write!(out, ",\"id\":{id},\"type\":\"{kind}\",\"name\":");
+    if id >= 0 {
+        let _ = write!(out, ",\"id\":{id}");
+    }
+    let _ = write!(out, ",\"type\":\"{kind}\",\"name\":");
     push_workspace_name_json(out, snapshot, workspace);
 }
 
@@ -1211,15 +1222,16 @@ pub fn diff_events(previous: &Snapshot, next: &Snapshot) -> Vec<String> {
     }
     for special in &next.specials {
         if special.windows > 0 && !previous.specials.iter().any(|old| old.name == special.name) {
-            events.push(format!(
-                "createworkspacev2>>{},{}",
-                special.id, special.name
-            ));
+            events.push(format!("createworkspacev2>>{0},{0}", special.name));
         }
     }
     if previous.workspace != next.workspace {
         events.push(format!(
             "focusedmon>>{},{}",
+            next.output_name, next.workspace
+        ));
+        events.push(format!(
+            "focusedmonv2>>{},{}",
             next.output_name, next.workspace
         ));
         events.push(format!(
@@ -1232,12 +1244,12 @@ pub fn diff_events(previous: &Snapshot, next: &Snapshot) -> Vec<String> {
     if previous_special.map(|special| special.name.as_str())
         != next_special.map(|special| special.name.as_str())
     {
-        let (name, id) = match next_special {
-            Some(special) => (special.name.as_str(), special.id),
-            None => ("", 0),
-        };
+        let name = next_special.map_or("", |special| special.name.as_str());
         events.push(format!("activespecial>>{name},{}", next.output_name));
-        events.push(format!("activespecialv2>>{name},{id},{}", next.output_name));
+        events.push(format!(
+            "activespecialv2>>{name},{name},{}",
+            next.output_name
+        ));
     }
     let previous_windows = ordered_windows(previous, true);
     let next_windows = ordered_windows(next, true);
@@ -1251,8 +1263,9 @@ pub fn diff_events(previous: &Snapshot, next: &Snapshot) -> Vec<String> {
             continue;
         };
         if old.workspace != window.workspace {
-            let ws_id = workspace_id(next, window.workspace);
-            let mut event = format!("movewindowv2>>0x{:x},{ws_id},", window.id);
+            let mut event = format!("movewindowv2>>0x{:x},", window.id);
+            push_workspace_name_plain(&mut event, next, window.workspace);
+            event.push(',');
             push_workspace_name_plain(&mut event, next, window.workspace);
             events.push(event);
         }
@@ -3202,6 +3215,7 @@ mod tests {
             vec![
                 "createworkspacev2>>2,2".to_string(),
                 "focusedmon>>HEADLESS-1,2".to_string(),
+                "focusedmonv2>>HEADLESS-1,2".to_string(),
                 "workspacev2>>2,2".to_string(),
                 "destroyworkspacev2>>1,1".to_string(),
             ]
@@ -3211,6 +3225,7 @@ mod tests {
             vec![
                 "createworkspacev2>>1,1".to_string(),
                 "focusedmon>>HEADLESS-1,1".to_string(),
+                "focusedmonv2>>HEADLESS-1,1".to_string(),
                 "workspacev2>>1,1".to_string(),
                 "destroyworkspacev2>>2,2".to_string(),
             ]
@@ -4471,14 +4486,20 @@ mod tests {
         assert_eq!(active.specials[0].name, "special:scratchpad");
         assert!(active.specials[0].active);
         assert!(monitors_json(&active).contains(
-            "\"specialWorkspace\":{\"address\":\"special:scratchpad\",\"id\":-1,\"type\":\"special\",\"name\":\"special:scratchpad\"}"
+            "\"specialWorkspace\":{\"address\":\"special:scratchpad\",\"type\":\"special\",\"name\":\"special:scratchpad\"}"
         ));
         assert!(workspaces_json(&active).contains(
-            "{\"address\":\"special:scratchpad\",\"id\":-1,\"type\":\"special\",\"name\":\"special:scratchpad\",\"monitor\":\"HEADLESS-1\",\"monitorID\":0,\"windows\":1,\"hasfullscreen\":false,\"lastwindow\":\"0x1\",\"lastwindowtitle\":\"alpha-title\",\"ispersistent\":false,\"tiledLayout\":\"dwindle\"}"
+            "{\"address\":\"special:scratchpad\",\"type\":\"special\",\"name\":\"special:scratchpad\",\"monitor\":\"HEADLESS-1\",\"monitorID\":0,\"windows\":1,\"hasfullscreen\":false,\"lastwindow\":\"0x1\",\"lastwindowtitle\":\"alpha-title\",\"ispersistent\":false,\"tiledLayout\":\"dwindle\"}"
         ));
         assert!(clients_json(&active).contains(
-            "\"workspace\":{\"address\":\"special:scratchpad\",\"id\":-1,\"type\":\"special\",\"name\":\"special:scratchpad\"}"
+            "\"workspace\":{\"address\":\"special:scratchpad\",\"type\":\"special\",\"name\":\"special:scratchpad\"}"
         ));
+        // Pinned Hyprland omits "id" for special workspaces in every JSON
+        // shape; no synthetic negative id is emitted anywhere.
+        assert!(!monitors_json(&active).contains("\"id\":-1"));
+        assert!(!workspaces_json(&active).contains("\"id\":-"));
+        assert!(!clients_json(&active).contains("\"id\":-1"));
+        assert!(workspaces_json(&active).contains("\"id\":1,\"type\":\"normal\""));
         let inactive =
             parse_ok(&base.replace("focus_key=", "special_entry=11,scratchpad,0,1\nfocus_key="));
         assert!(monitors_json(&inactive)
@@ -4487,14 +4508,14 @@ mod tests {
             diff_events(&inactive, &active),
             vec![
                 "activespecial>>special:scratchpad,HEADLESS-1".to_string(),
-                "activespecialv2>>special:scratchpad,-1,HEADLESS-1".to_string(),
+                "activespecialv2>>special:scratchpad,special:scratchpad,HEADLESS-1".to_string(),
             ]
         );
         assert_eq!(
             diff_events(&active, &inactive),
             vec![
                 "activespecial>>,HEADLESS-1".to_string(),
-                "activespecialv2>>,0,HEADLESS-1".to_string(),
+                "activespecialv2>>,,HEADLESS-1".to_string(),
             ]
         );
         let mut normal_window = active.clone();
@@ -4509,14 +4530,15 @@ mod tests {
             diff_events(&normal_window, &special_window),
             vec![
                 "activespecial>>special:scratchpad,HEADLESS-1".to_string(),
-                "activespecialv2>>special:scratchpad,-1,HEADLESS-1".to_string(),
-                "movewindowv2>>0x1,-1,special:scratchpad".to_string(),
+                "activespecialv2>>special:scratchpad,special:scratchpad,HEADLESS-1".to_string(),
+                "movewindowv2>>0x1,special:scratchpad,special:scratchpad".to_string(),
                 "activewindowv2>>0x1".to_string(),
             ]
         );
-        // Two named specials get sequential negative ids; an inactive empty
-        // special is omitted from j/workspaces while an active empty one is
-        // listed, and switching specials emits the matching event pair.
+        // Two named specials keep internal sequential negative ids for
+        // ordering/filters while their emitted identity omits "id"; an
+        // inactive empty special is omitted from j/workspaces while an active
+        // empty one is listed, and switching specials emits the event pair.
         let two = parse_ok(&base.replace(
             "focus_key=",
             "special_entry=11,scratchpad,0,1\nspecial_entry=12,qconsole,1,0\nfocus_key=",
@@ -4526,30 +4548,34 @@ mod tests {
         assert_eq!(two.specials[1].id, -2);
         assert_eq!(two.specials[1].name, "special:qconsole");
         assert!(monitors_json(&two).contains(
-            "\"specialWorkspace\":{\"address\":\"special:qconsole\",\"id\":-2,\"type\":\"special\",\"name\":\"special:qconsole\"}"
+            "\"specialWorkspace\":{\"address\":\"special:qconsole\",\"type\":\"special\",\"name\":\"special:qconsole\"}"
         ));
         let list = workspaces_json(&two);
         assert!(list.contains(
-            "{\"address\":\"special:scratchpad\",\"id\":-1,\"type\":\"special\",\"name\":\"special:scratchpad\""
+            "{\"address\":\"special:scratchpad\",\"type\":\"special\",\"name\":\"special:scratchpad\""
         ));
         assert!(list.contains(
-            "{\"address\":\"special:qconsole\",\"id\":-2,\"type\":\"special\",\"name\":\"special:qconsole\""
+            "{\"address\":\"special:qconsole\",\"type\":\"special\",\"name\":\"special:qconsole\""
         ));
+        assert!(!list.contains("\"id\":-1"));
+        assert!(!list.contains("\"id\":-2"));
         let empty_active = parse_ok(&base.replace("window=1:10,11,", "window=1:10,12,").replace(
             "focus_key=",
             "special_entry=11,scratchpad,0,0\nspecial_entry=12,qconsole,1,1\nfocus_key=",
         ));
-        assert!(!workspaces_json(&empty_active).contains("\"id\":-1,"));
-        assert!(workspaces_json(&empty_active).contains("\"id\":-2,"));
+        let empty_list = workspaces_json(&empty_active);
+        assert!(!empty_list.contains("\"address\":\"special:scratchpad\""));
+        assert!(empty_list.contains("\"address\":\"special:qconsole\""));
+        assert!(!empty_list.contains("\"id\":-"));
         assert_eq!(
             diff_events(&inactive, &two),
             vec![
                 "activespecial>>special:qconsole,HEADLESS-1".to_string(),
-                "activespecialv2>>special:qconsole,-2,HEADLESS-1".to_string(),
+                "activespecialv2>>special:qconsole,special:qconsole,HEADLESS-1".to_string(),
             ]
         );
         // A newly appearing named special is announced with createworkspacev2
-        // before movewindowv2 so clients track its synthetic negative id.
+        // using its addressable/display name before movewindowv2.
         let mut newly_special = inactive.clone();
         newly_special.specials[0].windows = 1;
         newly_special.windows[0].workspace = 11;
@@ -4559,8 +4585,8 @@ mod tests {
         assert_eq!(
             diff_events(&without_new_special, &newly_special),
             vec![
-                "createworkspacev2>>-1,special:scratchpad".to_string(),
-                "movewindowv2>>0x1,-1,special:scratchpad".to_string(),
+                "createworkspacev2>>special:scratchpad,special:scratchpad".to_string(),
+                "movewindowv2>>0x1,special:scratchpad,special:scratchpad".to_string(),
             ]
         );
         // Invalid special state is rejected: out-of-range id, bad name,
