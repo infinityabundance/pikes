@@ -3255,6 +3255,198 @@ fn wm_single_window_update_reuses_layers_and_limits_damage_recomposition() {
 }
 
 #[test]
+fn wm_scene_placement_change_reuses_layer_pixels_without_full_read() {
+    let two_column = expected_solid_scene(&[
+        SolidLayer {
+            x: 0,
+            y: 0,
+            tile_w: 160,
+            tile_h: 240,
+            src_w: 320,
+            src_h: 240,
+            color: COL_A,
+        },
+        SolidLayer {
+            x: 160,
+            y: 0,
+            tile_w: 160,
+            tile_h: 240,
+            src_w: 320,
+            src_h: 240,
+            color: COL_B,
+        },
+    ]);
+
+    // Phase 1: swapping two windows changes order and placement but not any
+    // snapshot's bytes. The worker must reuse both imported layers and read no
+    // snapshot file (a full read would transfer 2 * 307,200 B).
+    let mut sess = SessionProc::launch_wm_with_transport("copy");
+    sess.wait_epoch_running(1, T);
+    let mut a = WmFixtureClient::connect(&sess.socket_path, false).expect("connect a");
+    let mut b = WmFixtureClient::connect(&sess.socket_path, false).expect("connect b");
+    a.commit_solid(COL_A, 320, 240, T).expect("a map");
+    b.commit_solid(COL_B, 320, 240, T).expect("b map");
+    let (_, layout) = wait_layout(
+        &sess,
+        |l| l.len() == 2 && l.iter().all(|e| e.visible && e.tile_w == 160) && l[1].focused,
+        "two columns initial",
+    );
+    let a_key = layout[0].key();
+    let b_key = layout[1].key();
+    wait_output(&sess, &two_column, "initial two columns");
+    let base = wait_quiet(&sess, "swap baseline quiet");
+    let worker_pid = u64_status(&base, "worker_pid") as u32;
+    assert!(worker_pid > 0, "worker pid");
+    let rchar_before = proc_io_bytes(worker_pid, "rchar");
+    let full_before = u64_status(&base, "worker_full_recomposes");
+
+    shortcut(&sess, MOD_ALT_SHIFT, KEY_H);
+    let (_, layout) = wait_layout(
+        &sess,
+        |l| {
+            l.len() == 2
+                && l[0].key() == b_key
+                && l[1].key() == a_key
+                && l[0].focused
+                && l[0].tile_w == 160
+        },
+        "swapped order",
+    );
+    assert_eq!(layout[1].key(), a_key);
+    let expected_ba = expected_solid_scene(&[
+        SolidLayer {
+            x: 0,
+            y: 0,
+            tile_w: 160,
+            tile_h: 240,
+            src_w: 320,
+            src_h: 240,
+            color: COL_B,
+        },
+        SolidLayer {
+            x: 160,
+            y: 0,
+            tile_w: 160,
+            tile_h: 240,
+            src_w: 320,
+            src_h: 240,
+            color: COL_A,
+        },
+    ]);
+    wait_output(&sess, &expected_ba, "swapped output");
+    let st = wait_quiet(&sess, "swap quiet");
+    let rchar_delta = proc_io_bytes(worker_pid, "rchar") - rchar_before;
+    let full_snapshots_bytes = 2 * 320 * 240 * 4;
+    assert_eq!(st["worker_last_reused_layers"], "2");
+    assert_eq!(
+        u64_status(&st, "worker_full_recomposes"),
+        full_before + 1,
+        "order change still full-recomposes output"
+    );
+    assert!(
+        rchar_delta < 64 * 1024,
+        "placement-only scene read {rchar_delta} B, both full snapshots are {full_snapshots_bytes} B"
+    );
+    assert_eq!(st["snapshots"], "2");
+    println!(
+        "wm-placement-reuse transport=copy worker_rchar_delta={rchar_delta} reused_layers={} full_snapshots_bytes={full_snapshots_bytes}",
+        st["worker_last_reused_layers"]
+    );
+    sess.quit();
+
+    // Phase 2: adding a third window retiles the existing two while their
+    // snapshot bytes stay unchanged; only the new window's snapshot is read.
+    let mut sess = SessionProc::launch_wm_with_transport("copy");
+    sess.wait_epoch_running(1, T);
+    let mut a = WmFixtureClient::connect(&sess.socket_path, false).expect("connect a");
+    let mut b = WmFixtureClient::connect(&sess.socket_path, false).expect("connect b");
+    a.commit_solid(COL_A, 320, 240, T).expect("a map");
+    b.commit_solid(COL_B, 320, 240, T).expect("b map");
+    let (_, layout) = wait_layout(
+        &sess,
+        |l| l.len() == 2 && l.iter().all(|e| e.visible && e.tile_w == 160) && l[1].focused,
+        "two columns before retile",
+    );
+    let a_key = layout[0].key();
+    let b_key = layout[1].key();
+    wait_output(&sess, &two_column, "retile baseline output");
+    let base = wait_quiet(&sess, "retile baseline quiet");
+    let worker_pid = u64_status(&base, "worker_pid") as u32;
+    assert!(worker_pid > 0, "worker pid");
+    let rchar_before = proc_io_bytes(worker_pid, "rchar");
+
+    let mut c = WmFixtureClient::connect(&sess.socket_path, false).expect("connect c");
+    c.commit_solid(COL_C, 320, 240, T).expect("c map");
+    let (_, layout) = wait_layout(
+        &sess,
+        |l| {
+            l.len() == 3
+                && l[0].key() == a_key
+                && l[0].tile_w == 160
+                && l[0].tile_h == 240
+                && l[1].key() == b_key
+                && l[1].tile_w == 160
+                && l[1].tile_h == 120
+                && l[2].tile_w == 160
+                && l[2].tile_h == 120
+                && l[2].focused
+        },
+        "retiled three windows",
+    );
+    let c_key = layout[2].key();
+    let expected_abc = expected_solid_scene(&[
+        SolidLayer {
+            x: 0,
+            y: 0,
+            tile_w: 160,
+            tile_h: 240,
+            src_w: 320,
+            src_h: 240,
+            color: COL_A,
+        },
+        SolidLayer {
+            x: 160,
+            y: 0,
+            tile_w: 160,
+            tile_h: 120,
+            src_w: 320,
+            src_h: 240,
+            color: COL_B,
+        },
+        SolidLayer {
+            x: 160,
+            y: 120,
+            tile_w: 160,
+            tile_h: 120,
+            src_w: 320,
+            src_h: 240,
+            color: COL_C,
+        },
+    ]);
+    wait_output(&sess, &expected_abc, "retiled three-window output");
+    let st = wait_quiet(&sess, "retile quiet");
+    let rchar_delta = proc_io_bytes(worker_pid, "rchar") - rchar_before;
+    let snapshot_bytes = 320u64 * 240 * 4;
+    assert_eq!(
+        st["worker_last_reused_layers"], "2",
+        "both unchanged layers are reused while the new window is imported"
+    );
+    assert!(
+        rchar_delta < 2 * snapshot_bytes,
+        "retile read {rchar_delta} B, one new snapshot is {snapshot_bytes} B and all three are {} B",
+        3 * snapshot_bytes
+    );
+    assert_eq!(st["snapshots"], "3");
+    println!(
+        "wm-retile-reuse transport=copy worker_rchar_delta={rchar_delta} reused_layers={} new_snapshot_bytes={snapshot_bytes} full_snapshots_bytes={}",
+        st["worker_last_reused_layers"],
+        3 * snapshot_bytes
+    );
+    let _ = (b_key, c_key);
+    sess.quit();
+}
+
+#[test]
 fn wm_physical_commands_float_fullscreen_direction_close_and_recovery() {
     let mut sess = SessionProc::launch_wm(1000, 3000, None);
     sess.wait_epoch_running(1, T);

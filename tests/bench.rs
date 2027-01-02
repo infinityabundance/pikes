@@ -3389,7 +3389,12 @@ fn compare_wm(workload: &str, mono: &WmMetrics, split: &WmMetrics, output_parity
     let parity_output = !output_parity || mono.output_frames == split.output_frames;
     let parity_snapshots = mono.snapshots_created == split.snapshots_created
         && mono.snapshot_bytes_copied == split.snapshot_bytes_copied;
-    let parity_worker_stats = mono.worker_reused_layers == split.worker_reused_layers
+    // Composition decisions must match exactly. The split worker additionally
+    // counts a layer as reused when only its placement/style metadata changed
+    // (identical imported pixels), while the in-process control still derives
+    // reuse telemetry from full metadata equality; only that counter may
+    // differ, and split reuse is never lower.
+    let parity_worker_stats = split.worker_reused_layers >= mono.worker_reused_layers
         && mono.worker_composed_pixels == split.worker_composed_pixels
         && mono.worker_full_recomposes == split.worker_full_recomposes
         && mono.worker_damage_recomposes == split.worker_damage_recomposes

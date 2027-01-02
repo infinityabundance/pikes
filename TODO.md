@@ -4582,6 +4582,32 @@ claim without evidence. Keep classifications honest and the authority razor-thin
   `Hello` read accounting, pending captures/screencopy, `pending_target`,
   retired-worker quarantine and queued messages stay conservative full
   fallbacks; no real 4K application/Chromium or differential parity claim.
+  **D296 placement/style-only Scene pixel reuse:** the software worker now
+  reuses an imported layer's pixel buffer/mapping when content identity
+  `(surface, snapshot, generation, width, height, format)`
+  (`pixel_content_eq`) is unchanged across `handle_hello`, `handle_scene`,
+  `handle_present`, `handle_present_arena` (plus arena offset/len match) and
+  `import_arena_layers`, instead of full-meta equality that included
+  x/y/tile/border/src/clip/dim/opacity. `meta_content_eq` remains the
+  nothing-changed `identical` skip and `software.rs` placement damage
+  classification is unchanged, so moves/swaps/retiles/focus-border/opacity
+  changes recompose the same old+new rect union without full snapshot reads.
+  New `tests/wm.rs::wm_scene_placement_change_reuses_layer_pixels_without_
+  full_read`: two-window swap reads `worker_rchar_delta=0` against 614,400 B of
+  full snapshots with `reused_layers=2` and exact swapped oracle; adding a
+  third window retiles with exact three-window oracle and
+  `worker_rchar_delta=307200` (only the new window) against 921,600 B.
+  `tests/bench.rs::compare_wm` reuse parity relaxed to `split >= mono` while
+  output frames/composed pixels/recompose counters remain exactly equal
+  (workload11 12→16, workload15 278→282). Fresh verification: fmt PASS
+  (`fmt-1798859355`); focused `wm` 33/0, `snapshot_incremental` 13/0, worker
+  units 10/0, `bench` 20/0 (`shell-1798859360`); full `./lab/run test`
+  1,208/0/61 (`test-1798859385`); budget PASS (`budget-1798859524`): authority
+  52,392 unchanged, renderer 2,378/2,400, deployment 72,725/72,800, authority
+  stripped 4,680,600 B, deployment stripped 6,518,864 B, RSS 5,524,
+  idle 0/0; consumer audit PASS (`shell-1798859552`). Non-claims: renderer
+  worker only; in-process control telemetry and accelerated/guest/nested
+  workers unchanged; no snapshot/capture/lock/recovery semantics changed.
 - [x] **Fault-injection court for renderer stall timeout.** Prove a genuinely
   stalled worker is fenced and recovered, a slow-but-progressing worker is not
   unnecessarily fenced, input/authority stay responsive during stalls, and

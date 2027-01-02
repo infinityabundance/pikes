@@ -21371,3 +21371,47 @@ no host devices, no Python). Artifacts are fresh under `lab/artifacts/`.
   continuous evidence is a bounded synthetic fixture, not a real 4K
   application/Chromium workload; `requirements-v3.tsv`, `lab/budgets.env` and
   ceilings untouched.
+
+## D296 — Reuse imported layer pixels across placement/style-only Scene changes
+
+- **Commands run (orchestrator, bounded lab).** `./lab/run fmt`
+  (`fmt-1798859355`, exit 0); focused suites (`shell-1798859360`): `wm` 33
+  passed / 0 failed, `snapshot_incremental` 13/0, `--lib worker::tests` 10/0,
+  `bench` 20/0; direct `--nocapture` run of the new test:
+  `wm-placement-reuse transport=copy worker_rchar_delta=0 reused_layers=2
+  full_snapshots_bytes=614400`, `wm-retile-reuse transport=copy
+  worker_rchar_delta=307200 reused_layers=2 new_snapshot_bytes=307200
+  full_snapshots_bytes=921600`; full `./lab/run test` (`test-1798859385`, exit 0,
+  1,208 passed / 0 failed / 61 ignored); budget (`budget-1798859524`,
+  `budget_verdict=PASS`); consumer audit (`shell-1798859552`, `verdict=PASS`,
+  `rows=107 citations=188 content_matches=107 citation_matches=188
+  evidence_symbols=48 uncovered_dynamic=0 uncovered_companion=0`); no live
+  desktop/oracle/comparison run in this increment.
+- **Budget evidence (`budget-1798859524`).** Authority SLOC 52,392/52,400
+  unchanged; renderer SLOC 2,378/2,400 (22 headroom; +1); deployment SLOC
+  72,725/72,800 (+1); `session/mod.rs` raw 6,932/7,130; max module 5,495/6,000;
+  adapter Rust 13,442/13,450; Lua shim 2,236/2,250; authority stripped
+  4,680,600/4,700,000 B; hypr adapter stripped 689,048/695,800 B; deployment
+  stripped 6,518,864/6,650,000 B; authority ready RSS 5,524/6,656 KiB; idle CPU
+  0 ns / 0 context switches.
+- **Behavior-preservation evidence.** Composition and damage decisions are
+  unchanged: `finish_single_update`'s `identical` skip and `finish_scene`
+  `scene_changes` still use full meta equality, so placement-only changes
+  recompose the same old+new rect union; the swap phase still full-recomposes
+  output (`worker_full_recomposes` +1) and produces the byte-exact expected
+  scene; the retile phase produces the exact three-window oracle. The only
+  observable accounting change is truthful `worker_reused_layers` growth for
+  layers whose imported pixels were retained; `tests/bench.rs::compare_wm`
+  relaxed its mono/split reuse equality to `split >= mono` while confirming
+  output frames, composed pixels, full/damage/skipped recomposes and snapshot
+  creation remain exactly equal (workload11 12→16, workload15 278→282 reused
+  layers).
+- **Renderer semantics.** `pixel_content_eq` = surface + snapshot + generation
+  + width + height + format; reuse applies in `handle_hello`, `handle_scene`,
+  `handle_present`, `handle_present_arena` (with arena offset/len match) and
+  `import_arena_layers` (with offset/len match). The composer reads x/y/tile/
+  border/src/clip/dim/opacity from the updated meta.
+- **Non-claims.** Renderer-worker only; in-process control telemetry
+  unchanged; accelerated/guest/nested workers unchanged; no snapshot, capture,
+  lock or recovery semantics changed; no live or differential parity claim;
+  `requirements-v3.tsv`, `lab/budgets.env` and ceilings untouched.

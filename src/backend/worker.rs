@@ -582,6 +582,19 @@ fn meta_content_eq(a: &LayerMeta, b: &LayerMeta) -> bool {
         && a.opacity == b.opacity
 }
 
+/// True when two layer metas reference identical imported pixel bytes
+/// (same surface snapshot, generation, dimensions and format); placement
+/// and presentation style are applied by the composer and do not change
+/// the imported pixels.
+fn pixel_content_eq(a: &LayerMeta, b: &LayerMeta) -> bool {
+    a.surface == b.surface
+        && a.snapshot == b.snapshot
+        && a.generation == b.generation
+        && a.width == b.width
+        && a.height == b.height
+        && a.format == b.format
+}
+
 fn rect_area(rect: Rect, width: u32, height: u32) -> u32 {
     let clipped = rect.clip_to(width, height);
     if clipped.is_empty() {
@@ -624,7 +637,7 @@ fn import_arena_layers(
         seen.push(layer.meta.surface);
         let (offset, len) = arena_layer_slice(arena, &layer.meta, layer.offset, layer.len)?;
         let reusable = old.iter().position(|candidate| {
-            meta_content_eq(&candidate.meta, &layer.meta)
+            pixel_content_eq(&candidate.meta, &layer.meta)
                 && matches!(
                     &candidate.pixels,
                     ImportedPixels::Arena { offset: o, len: l }
@@ -991,7 +1004,7 @@ impl Worker {
                 return Err("duplicate hello surface".to_string());
             }
             seen.push(meta.surface);
-            if let Some(index) = old.iter().position(|l| meta_content_eq(&l.meta, &meta)) {
+            if let Some(index) = old.iter().position(|l| pixel_content_eq(&l.meta, &meta)) {
                 let layer = old.remove(index);
                 next.push(ImportedLayer {
                     meta,
@@ -1088,7 +1101,7 @@ impl Worker {
                 return Err("duplicate scene surface".to_string());
             }
             seen.push(meta.surface);
-            if let Some(index) = old.iter().position(|l| meta_content_eq(&l.meta, &meta)) {
+            if let Some(index) = old.iter().position(|l| pixel_content_eq(&l.meta, &meta)) {
                 let layer = old.remove(index);
                 next.push(ImportedLayer {
                     meta,
@@ -1153,11 +1166,11 @@ impl Worker {
             return Err("layer limit exceeded in worker".to_string());
         }
         let old_meta = old_index.map(|index| self.layers[index].meta);
-        let content_unchanged = old_meta.is_some_and(|old| meta_content_eq(&old, &meta));
+        let pixels_unchanged = old_meta.is_some_and(|old| pixel_content_eq(&old, &meta));
         let order_changed = old_index.is_some_and(|index| index != meta.stack as usize);
         let old_layer = old_index.map(|index| self.layers.remove(index));
-        let layer = if content_unchanged {
-            let old = old_layer.expect("content unchanged requires old layer");
+        let layer = if pixels_unchanged {
+            let old = old_layer.expect("pixels unchanged requires old layer");
             drop(fd);
             ImportedLayer {
                 meta,
@@ -1189,14 +1202,7 @@ impl Worker {
         }
         self.layers.insert(stack, layer);
         self.fault.hit(FaultPoint::AfterImport, self.epoch)?;
-        self.finish_single_update(
-            seq,
-            old_meta,
-            meta,
-            order_changed,
-            content_unchanged,
-            damage,
-        )
+        self.finish_single_update(seq, old_meta, meta, order_changed, pixels_unchanged, damage)
     }
 
     fn handle_present_arena(
@@ -1220,7 +1226,7 @@ impl Worker {
             return Err("layer limit exceeded in worker".to_string());
         }
         let old_meta = old_index.map(|index| self.layers[index].meta);
-        let content_unchanged = old_meta.is_some_and(|old| meta_content_eq(&old, &meta));
+        let pixels_unchanged = old_meta.is_some_and(|old| pixel_content_eq(&old, &meta));
         let order_changed = old_index.is_some_and(|index| index != meta.stack as usize);
         let off = usize::try_from(offset).map_err(|_| "arena offset out of range".to_string())?;
         let ln = usize::try_from(len).map_err(|_| "arena length out of range".to_string())?;
@@ -1236,7 +1242,7 @@ impl Worker {
             }
         }
         let old_layer = old_index.map(|index| self.layers.remove(index));
-        let can_reuse = content_unchanged
+        let can_reuse = pixels_unchanged
             && old_layer.as_ref().is_some_and(|layer| {
                 matches!(
                     &layer.pixels,

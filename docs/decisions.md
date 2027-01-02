@@ -22993,3 +22993,64 @@ Omarchy edit, no diagnose schema change (`field_count=76`), no minification.
   or differential Hyprland parity/performance claim; the 4K continuous court is
   a bounded synthetic fixture, not a real 4K application or Chromium workload;
   `requirements-v3.tsv`, `lab/budgets.env` and ceilings untouched.
+
+## D296 — Reuse imported layer pixels across placement/style-only Scene changes
+
+- **Decision.** The software presentation worker now treats an imported
+  layer's pixel bytes as identified by `(surface, snapshot, generation, width,
+  height, format)` (`pixel_content_eq`) instead of full `LayerMeta` equality
+  (`meta_content_eq`, which also includes x, y, tile, border, src, clip, dim
+  and opacity). `handle_scene`, `handle_hello`, `handle_present` (descriptor and
+  arena forms) and `import_arena_layers` reuse the previous pixel buffer or
+  mapping when only placement/presentation style changed, dropping the
+  redundant snapshot fd. `meta_content_eq` remains the "nothing changed at all"
+  test used by `finish_single_update`'s `identical` skip, so a placement-only
+  change still recomposes the old+new layer rectangle union through the
+  composer (which reads placement/style from `meta`); `software.rs`
+  `placement_eq`/`layer_meta_content_eq`/`scene_changes`/`single_layer_damage`
+  already classify placement changes as fixed old+new rects and are unchanged.
+- **Why it is safe.** A layer's pixel bytes change only when its snapshot id,
+  generation, dimensions or format change (the authority bumps the layer
+  generation on every committed surface update and never mutates a snapshot
+  under an in-flight reader); mapped snapshots are sealed immutable; arena
+  snapshots keep the same slot for the same snapshot id and the arena reuse
+  still requires equal offset/len. `handle_present`'s reuse branch preserves
+  the previous mapped/arena pixels object under the new meta exactly as the
+  former full-meta reuse branch did, and only drops an fd the worker did not
+  need to read.
+- **Alternatives.** Changing `meta_content_eq` globally (rejected: it would
+  also make placement-only updates skip composition in `finish_single_update`,
+  losing the required old+new damage); changing the composer or `software.rs`
+  damage classification (unnecessary: already correct for placement/style
+  changes); keeping placement in the reuse key (the defect: every move, swap,
+  retile, border or opacity change full-read every affected snapshot).
+- **Acceptance.** New `tests/wm.rs::
+  wm_scene_placement_change_reuses_layer_pixels_without_full_read` (copy
+  transport): (1) two-window swap with unchanged snapshot bytes produces the
+  exact swapped oracle output, `worker_last_reused_layers=2`,
+  `worker_full_recomposes` +1 (order change still full-recomposes) and
+  `worker_rchar_delta=0` against 614,400 B of full snapshots; (2) adding a third
+  window retiles the existing two with the exact three-window dwindle oracle,
+  `worker_last_reused_layers=2` and `worker_rchar_delta=307200` (only the new
+  window's snapshot) against 921,600 B for all three. `tests/bench.rs`
+  `compare_wm` worker-reuse parity relaxed to `split.worker_reused_layers >=
+  mono.worker_reused_layers` (the split worker truthfully counts
+  placement-only-reused layers; output frames, composed pixels, full/damage/
+  skipped recomposition and snapshot creation remain exactly equal; observed
+  deltas workload11 12→16, workload15 278→282). Fresh orchestrator gates: fmt
+  PASS (`fmt-1798859355`); focused `wm` 33/0, `snapshot_incremental` 13/0,
+  worker units 10/0, `bench` 20/0 (`shell-1798859360`); full `./lab/run test`
+  1,208 passed / 0 failed / 61 ignored (`test-1798859385`); budget PASS
+  (`budget-1798859524`): authority SLOC 52,392/52,400 unchanged, renderer
+  2,378/2,400 (22 headroom), deployment 72,725/72,800, authority stripped
+  4,680,600/4,700,000 B, hypr adapter 689,048/695,800 B, deployment stripped
+  6,518,864/6,650,000 B, ready RSS 5,524/6,656 KiB, idle CPU 0 ns / 0 context
+  switches.
+- **Non-claims.** Renderer-worker reuse and read accounting only: the
+  in-process benchmark control (`src/session/in_process.rs`) keeps its
+  placement-sensitive reuse telemetry (out-of-scope control, not production
+  presentation); `Accelerated`/`Guest` workers and the nested presenter path
+  were not changed; no change to snapshot retention, rewrite gating, capture,
+  lock, recovery or IPC; no 4K real-application, GPU/DRM, differential parity
+  or performance certification claim; `requirements-v3.tsv`, `lab/budgets.env`
+  and ceilings untouched.
