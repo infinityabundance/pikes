@@ -541,6 +541,10 @@ pub enum RuntimeAction {
     WindowCenter {
         window: Option<String>,
     },
+    WindowAlterZorder {
+        window: Option<String>,
+        top: bool,
+    },
     WindowResizeRelative {
         window: Option<String>,
         x: i32,
@@ -2152,6 +2156,15 @@ pub fn parse_runtime_action(line: &str) -> Result<RuntimeAction, String> {
             require_runtime_fields(&fields, 4)?;
             Ok(RuntimeAction::WindowCenter { window })
         }
+        "alter_zorder" => {
+            require_runtime_fields(&fields, 5)?;
+            let top = match fields[4] {
+                "top" => true,
+                "bottom" => false,
+                _ => return Err("invalid action alter_zorder".to_string()),
+            };
+            Ok(RuntimeAction::WindowAlterZorder { window, top })
+        }
         "move_workspace" => {
             require_runtime_fields(&fields, 6)?;
             let workspace = parse_action_workspace(fields[4])?;
@@ -2368,6 +2381,7 @@ pub fn parse_runtime_config_layout(line: &str) -> Result<&'static str, String> {
 pub enum EvalRequest {
     WorkspaceMode { workspace: u32, mode: WorkspaceMode },
     Env { name: String, value: String },
+    DispatchFunction { source: String },
 }
 
 fn parse_strict_slot(raw: &str) -> Option<u32> {
@@ -2379,7 +2393,8 @@ fn parse_strict_slot(raw: &str) -> Option<u32> {
 }
 
 /// Parse one bounded private eval-socket request line:
-/// `workspace_mode <1..10> <dwindle|floating|scrolling>`.
+/// `workspace_mode <1..10> <dwindle|floating|scrolling>`, `env <name> <value>`
+/// or `dispatch_fn <hex>` (closed multiline Lua dispatch function source).
 pub fn parse_eval_request(line: &str) -> Result<EvalRequest, &'static str> {
     if line.is_empty()
         || line.len() > MAX_EVAL_REQUEST_BYTES
@@ -2390,6 +2405,15 @@ pub fn parse_eval_request(line: &str) -> Result<EvalRequest, &'static str> {
     let fields: Vec<&str> = line.split(' ').collect();
     if fields.iter().any(|field| field.is_empty()) {
         return Err("malformed");
+    }
+    if fields.first() == Some(&"dispatch_fn") {
+        let source = (fields.len() == 2)
+            .then(|| crate::state::hex_pairs(fields[1]))
+            .flatten()
+            .and_then(|bytes| String::from_utf8(bytes).ok())
+            .and_then(|text| crate::state::valid_dispatch_function(&text).map(str::to_string))
+            .ok_or("malformed")?;
+        return Ok(EvalRequest::DispatchFunction { source });
     }
     if fields.first() == Some(&"env") {
         if fields.len() != 3 {

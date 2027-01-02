@@ -99,6 +99,12 @@
 //!   `hl.dsp.exit()` -> authority `quit`; legacy `workspace <slot>`,
 //!   `focuswindow address:<hex>` and `exec <command>` map to the same typed
 //!   actions. Non-launcher dispatch is refused while locked.
+//! * `dispatch function(..)..end`: the exact closed multiline Lua dispatch
+//!   function source (pinned Omarchy Dock function; printable ASCII plus
+//!   embedded newlines/tabs, trimmed `function(` .. `end`, <=512 bytes) is
+//!   forwarded unchanged to the persistent Lua adapter over its private eval
+//!   socket (`dispatch_fn <hex>`); it is never evaluated here and no other
+//!   multiline expression is accepted.
 //!
 //! `<window ref>` is `"address:<hex>"` (optional `0x`, 1..=16 hex digits) or
 //! `hl.get_window("address:<hex>")`. Everything else is rejected explicitly:
@@ -107,7 +113,8 @@
 //! accepted only by the two commands above; `hl.dsp.focus` still rejects it),
 //! `maximized` as a
 //! `fullscreen` mode, unknown/extra/duplicate fields, malformed/overflowing
-//! integers, escapes, control characters, multiline Lua functions, other
+//! integers, escapes, control characters, multiline non-function
+//! expressions, other
 //! `hl.dsp.layout` actions, other `hl.dsp.global` spellings, `hl.dsp.exec_cmd` option objects,
 //! `window.tag` missing sign/invalid/oversized name,
 //! `hl.config`, `hl.window_rule`, arbitrary `eval` expressions (the pinned
@@ -947,10 +954,15 @@ pub fn active_workspace_json(snapshot: &Snapshot) -> String {
     out
 }
 
+/// Windows ordered by `(workspace, id, key)` for `j/clients`. The window set is
+/// bounded (`MAX_WINDOWS`); one ordered insertion pass yields the identical
+/// stable order without instantiating the generic stable sort.
 fn sorted_windows(snapshot: &Snapshot) -> Vec<&WindowEntry> {
-    let mut windows: Vec<&WindowEntry> = snapshot.windows.iter().collect();
-    windows.sort_by_key(|window| (window.workspace, window.id, window.key.clone()));
-    windows
+    let mut ordered = BTreeMap::new();
+    for window in &snapshot.windows {
+        ordered.insert((window.workspace, window.id, window.key.as_str()), window);
+    }
+    ordered.into_values().collect()
 }
 
 fn push_window_json(
@@ -1276,6 +1288,8 @@ pub fn diff_events(previous: &Snapshot, next: &Snapshot) -> Vec<String> {
 }
 
 /// Classify one raw request-socket payload (no trailing newline expected).
+/// Only a `dispatch ` payload may carry the embedded newlines/tabs of a
+/// multiline Lua function; every other request stays strict single-line.
 pub fn classify_request(bytes: &[u8]) -> Request {
     if bytes.len() > MAX_REQUEST_BYTES {
         return Request::Invalid;
@@ -1283,6 +1297,12 @@ pub fn classify_request(bytes: &[u8]) -> Request {
     let Ok(text) = std::str::from_utf8(bytes) else {
         return Request::Invalid;
     };
+    if let Some(expression) = text.strip_prefix("dispatch ") {
+        if expression.is_empty() || !expression.bytes().all(dispatch_function_byte) {
+            return Request::Invalid;
+        }
+        return Request::Dispatch(expression.to_string());
+    }
     if text.is_empty() || text.chars().any(char::is_control) {
         return Request::Invalid;
     }
@@ -1292,9 +1312,6 @@ pub fn classify_request(bytes: &[u8]) -> Request {
         } else {
             Request::GetOption(name.to_string())
         };
-    }
-    if let Some(expression) = text.strip_prefix("dispatch ") {
-        return Request::Dispatch(expression.to_string());
     }
     if let Some(rest) = text.strip_prefix("getprop ") {
         let mut parts = rest.split_whitespace();
@@ -4471,6 +4488,92 @@ mod tests {
                 "accepted {bad:?}"
             );
         }
+    }
+
+    const DOCK_FUNCTION: &str = "function()\n      local window = hl.get_window(\"address:0x1a2b\")\n      if window and window.floating then\n        hl.dispatch(hl.dsp.window.alter_zorder({ mode = \"top\", window = window }))\n      end\n    end";
+
+    #[test]
+    fn multiline_dispatch_request_is_forwarded_only_as_a_closed_function() {
+        assert_eq!(
+            classify_request(format!("dispatch {DOCK_FUNCTION}").as_bytes()),
+            Request::Dispatch(DOCK_FUNCTION.to_string())
+        );
+        assert_eq!(
+            classify_request(
+                b"dispatch function()\n\tlocal w = hl.get_window(\"address:0x1\")\nend"
+            ),
+            Request::Dispatch(
+                "function()\n\tlocal w = hl.get_window(\"address:0x1\")\nend".to_string()
+            )
+        );
+        for bad in [
+            "dispatch ",
+            "dispatch function()\nend\r",
+            "dispatch function()\u{7} end",
+            "dispatch function()\0 end",
+            "dispatch function() \u{1b} end",
+            "dispatch \u{7}",
+        ] {
+            assert_eq!(
+                classify_request(bad.as_bytes()),
+                Request::Invalid,
+                "{bad:?}"
+            );
+        }
+        assert_eq!(
+            classify_request(b"dispatch function() end"),
+            Request::Dispatch("function() end".to_string())
+        );
+        assert_eq!(
+            classify_request(b"dispatch hl.dsp.focus({ workspace = \"1\" })"),
+            Request::Dispatch("hl.dsp.focus({ workspace = \"1\" })".to_string())
+        );
+        for strict in [
+            "j/status\n",
+            "j/status\t",
+            "workspace 2\n",
+            "getprop address:0x1 opacity\n",
+        ] {
+            assert_eq!(
+                classify_request(strict.as_bytes()),
+                Request::Invalid,
+                "non-dispatch {strict:?}"
+            );
+        }
+        assert_eq!(classify_request(&[0xff, 0xfe]), Request::Invalid);
+        let oversized = format!("dispatch {}", "a".repeat(MAX_REQUEST_BYTES));
+        assert_eq!(classify_request(oversized.as_bytes()), Request::Invalid);
+    }
+
+    #[test]
+    fn closed_dispatch_function_source_is_validated_without_evaluation() {
+        assert_eq!(valid_dispatch_function(DOCK_FUNCTION), Some(DOCK_FUNCTION));
+        assert_eq!(
+            valid_dispatch_function("  \n function() end \t"),
+            Some("function() end")
+        );
+        for bad in [
+            "",
+            "hl.dsp.focus({ workspace = \"2\" })",
+            "function() hl.dsp.window.center({}) ",
+            "function() append",
+            "function() endx",
+            "function()\r\nend",
+            "function()\u{7}end",
+            "function() \u{e9} end",
+            " end",
+            "function()end();",
+        ] {
+            assert_eq!(valid_dispatch_function(bad), None, "accepted {bad:?}");
+        }
+        let long = format!("function() {} end", "a".repeat(MAX_DISPATCH_FUNCTION_BYTES));
+        assert_eq!(valid_dispatch_function(&long), None);
+        let at_bound = format!(
+            "function() {}\nend",
+            "a".repeat(MAX_DISPATCH_FUNCTION_BYTES - 15)
+        );
+        assert_eq!(at_bound.len(), MAX_DISPATCH_FUNCTION_BYTES);
+        assert_eq!(valid_dispatch_function(&at_bound), Some(at_bound.as_str()));
     }
 
     #[test]

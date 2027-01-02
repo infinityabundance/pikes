@@ -22679,3 +22679,108 @@ Omarchy edit, no diagnose schema change (`field_count=76`), no minification.
   next presentation; no live `wayland-info` run after D292 (D290 live measured
   29 interfaces at D289; current code advertises 32 by construction); no
   Verified parity claim; `requirements-v3.tsv`, budgets and adapter untouched.
+
+## D293 — Pinned Dock multiline Lua function dispatch via the persistent runtime (`Q85`)
+
+- **Decision.** Implement the pinned Omarchy Dock consumer contract
+  (`/usr/share/omarchy/shell/plugins/dock/Dock.qml:287-293`): Quickshell sends a
+  raw multiline Lua function expression on the Hyprland request socket
+  (`dispatch function() ... end`). The hypr adapter still never evaluates Lua;
+  it classifies only the closed multiline function source and forwards it
+  verbatim (hex) over the existing private single-client `lua-eval.sock` to the
+  persistent Lua adapter, which evaluates it in the real interpreter and maps
+  the resulting typed runtime action (`window.alter_zorder`) to the existing
+  authority command `omarchy-alter-zorder <id> top|bottom`. No authority change
+  was needed; the authority command already requires a floating, non-fullscreen
+  window.
+- **Semantics.** `classify_request` now accepts embedded `\n`/`\t` only inside a
+  `dispatch ` payload (printable ASCII `0x20..=0x7e` plus those two); every
+  other request keeps the strict no-control rule and `\r`, NUL and other
+  controls stay invalid. `state.rs` holds the single shared validator
+  `valid_dispatch_function` (trim spaces/newlines/tabs, ≤512 bytes, starts
+  `function(`, ends in the `end` token with a non-identifier byte before it,
+  closed byte set). The first line of the pinned function is preserved and the
+  pinned guard `message: if window and window.floating then` is evaluated by
+  the Lua interpreter against parsed authority state, so floating windows emit
+  `action window alter_zorder address:0x… top` → `omarchy-alter-zorder <id>
+  top`, while tiled or missing windows emit no action and the dispatch replies
+  `ok` (no-op). `window.alter_zorder` was added to the shim's closed callback
+  dispatch set (`mode` must be `top|bottom`, only `mode`/`window` fields,
+  `win_ref_token` window reference or `-` focused); the runtime action parser
+  accepts exactly `action window alter_zorder <wref> top|bottom`. The eval
+  request is the closed two-field line `dispatch_fn <hex>` (UTF-8, the shared
+  validator, bounded by the single protocol `MAX_EVAL_REQUEST_BYTES` = 1160 so
+  1024 hex chars fit). The Lua adapter's `handle_eval_request` keeps the
+  workspace-mode availability ordering (`err runtime_unavailable`, `err busy`,
+  `err locked`), writes `invoke <seq> dispatch_fn <hex>` with the existing
+  `INVOKE_TIMEOUT`, and keeps every existing `event workspace_mode …` log line
+  byte-identical; the new family is `event dispatch_fn result=…` and never logs
+  source text. The shim's `invoke <seq> dispatch_fn <hex>` path re-validates
+  the shape, loads the source with `load("return " .. src, "=dispatch", "t",
+  { hl = hl })` (restricted environment exposing only `hl`; no `_G`, `os`,
+  `io` or libraries), requires a function, and runs it inside the existing
+  `in_callback`/`runtime_action_count` window; load or runtime errors produce
+  `invoked <seq> error` with no partial action. The hypr adapter's
+  `dispatch_function` rejects while locked (`err locked`, eval socket never
+  contacted), forwards synchronously with the existing bounded
+  `EVAL_SHIM_TIMEOUT`/`INVOKE_TIMEOUT` precedent, replies `ok` on success (and
+  sets `immediate_poll`) or a bounded safe `err …`/`err runtime_unavailable`
+  otherwise, and never logs the expression.
+- **Alternatives.** A bespoke Lua parser in `hypr_ipc.rs` (rejected: the hypr
+  adapter must never evaluate Lua and the reviewer explicitly discouraged
+  phrase-specific Lua parsers); adding `alter_zorder` directly in the hypr
+  adapter's `parse_dispatch` (rejected: would not evaluate the pinned guard or
+  the general function form); a new authority command (rejected: the existing
+  `omarchy-alter-zorder` is the authoritative operation); raising ceilings or
+  excluding code (rejected: measured same-behaviour consolidation and one
+  identical-order ordered-map construction kept every gate under budget).
+- **Consolidation required for headroom.** Adapter: removed
+  `log_exec_cmd`/`log_dispatch_exec`/`log_mode_rejected` wrappers (inlined at
+  their single call sites with identical log formats), unified
+  `ActionCounts::log_mode` and invoke log sites on `InvokeKind::line` with
+  byte-identical workspace_mode lines, added one `invoke_busy()` helper used by
+  the eval precheck, callback queue and poll timeout, and merged the hypr
+  adapter's `shim_eval_ok` + duplicated socket-path plumbing into one
+  `#[inline(never)] shim_eval_reply`/`shim_eval_line`; `valid_dispatch_function`
+  lives once in `state.rs` and is shared by both boundaries. Hypr adapter
+  stripped binary: `sorted_windows` builds the identical `(workspace, id, key)`
+  stable order via ordered `BTreeMap` insertion (unique keys: window ids are
+  unique) instead of instantiating the generic stable sort, recovering the
+  binary headroom consumed by the new closed path.
+- **Acceptance.** New unit tests for `classify_request` multiline acceptance
+  and rejection (hypr_ipc), `valid_dispatch_function` bounds/shape,
+  `parse_eval_request` `dispatch_fn` closed-set bounds, and
+  `parse_runtime_action` `alter_zorder`; real-harness integration tests:
+  `tests/compat_lua_adapter.rs`
+  `external_adapter_dispatch_fn_raises_floating_window_through_real_lua`
+  (real authority + real `pikes-compat-lua` + real Lua: floating window raised,
+  tiled/missing no-op, `os.execute`/`_G.os.execute` rejected with no file or
+  action, malformed/oversized/control requests rejected without an invoke,
+  locked rejected), `shim_dispatch_fn_invoke_loads_only_restricted_hl_functions`
+  and `eval_dispatch_fn_and_alter_zorder_lines_parse_closed_set_and_bounds`;
+  `tests/hypr_ipc_adapter.rs`
+  `hypr_ipc_forwards_closed_multiline_dock_dispatch_to_eval_socket` and
+  `hypr_ipc_multiline_dispatch_fails_closed_while_locked`. Fresh orchestrator
+  gates: fmt PASS (`fmt-1798855126`); focused adapter suites 140 passed / 0
+  failed (`shell-1798855136`: hypr_ipc_adapter 44, compat_lua_adapter 96); bin
+  unit tests 50 passed (`shell-1798855163`: hypr 46, lua 4); full
+  `./lab/run test` 1,198 passed / 0 failed / 61 ignored (`test-1798855169`);
+  budget PASS (`budget-1798855247`): authority 52,392/52,400 (8 headroom,
+  unchanged), adapter Rust 13,437/13,450 (13 headroom), Lua shim 2,236/2,250
+  (14 headroom), deployment 72,709/72,800, authority stripped 4,677,992/
+  4,700,000 B, hypr adapter stripped 688,824/695,800 B, deployment stripped
+  6,516,032/6,650,000 B, ready RSS 6,116/6,656 KiB, idle CPU 0 ns / 0 context
+  switches; consumer audit PASS (`shell-1798855259`, `rows=107 citations=188
+  content_matches=107 citation_matches=188 evidence_symbols=48
+  uncovered_dynamic=0 uncovered_companion=0`), Q85 now Implemented (inventory:
+  74 Implemented / 18 Partial / 15 Missing, 0 Verified parity).
+- **Non-claims.** No authority or renderer change and no new protocol global;
+  only the closed `alter_zorder` runtime action was added to the Lua callback
+  dispatch set (other Lua functions using unsupported operations return
+  `invoked error`, and a function whose environment needs other Lua globals
+  fails closed); structural validation is not a Lua syntax check (invalid Lua
+  fails at `load` as `err lua_error` with no partial action); the eval call is
+  synchronous on the hypr adapter request path, bounded by the existing
+  `EVAL_SHIM_TIMEOUT`/`INVOKE_TIMEOUT` precedent; no live desktop rebuild,
+  Quickshell differential capture or Verified parity claim;
+  `requirements-v3.tsv`, `budgets.env` and ceilings untouched.

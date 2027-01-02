@@ -61,8 +61,8 @@ use protocol::{
     InvokedStatus, NativeAction, PolicyMode, PolicyResult, RawBind, RuleIdleInhibit, RuleOpacity,
     RuleProps, RuntimeAction, ShimEvent, ShimReport, ShimTimer, WindowRule, WireAction,
     WorkspaceMode, KEYCODE_MOUSE_DOWN, KEYCODE_MOUSE_LEFT, KEYCODE_MOUSE_RIGHT, KEYCODE_MOUSE_UP,
-    MAX_BINDINGS, MAX_EVENT_REGISTRATIONS, MAX_SHIM_OUTPUT_BYTES, MOD_CONTROL, MOD_SHIFT,
-    OPTION_LOCKED, OPTION_MOUSE, OPTION_NON_CONSUMING, OPTION_REPEATING,
+    MAX_BINDINGS, MAX_EVAL_REQUEST_BYTES, MAX_EVENT_REGISTRATIONS, MAX_SHIM_OUTPUT_BYTES,
+    MOD_CONTROL, MOD_SHIFT, OPTION_LOCKED, OPTION_MOUSE, OPTION_NON_CONSUMING, OPTION_REPEATING,
 };
 #[cfg(feature = "lab-hooks")]
 use rustix::process::{kill_process_group, Pid, Signal};
@@ -9090,6 +9090,84 @@ fn eval_invoke_on_and_dwindle_rule_lines_parse_closed_set_and_bounds() {
     }
 }
 
+#[test]
+fn eval_dispatch_fn_and_alter_zorder_lines_parse_closed_set_and_bounds() {
+    const SOURCE: &str = "function()\n  local w = hl.get_window(\"address:0x1a\")\n  if w and w.floating then\n    hl.dispatch(hl.dsp.window.alter_zorder({ mode = \"top\", window = w }))\n  end\nend";
+    let hex = |text: &str| -> String { text.bytes().map(|byte| format!("{byte:02x}")).collect() };
+    assert_eq!(
+        parse_eval_request(&format!("dispatch_fn {}", hex(SOURCE))),
+        Ok(EvalRequest::DispatchFunction {
+            source: SOURCE.to_string()
+        })
+    );
+    assert_eq!(
+        parse_eval_request(&format!(
+            "dispatch_fn {}",
+            hex("  function() end \n").to_uppercase()
+        )),
+        Ok(EvalRequest::DispatchFunction {
+            source: "function() end".to_string()
+        })
+    );
+    let oversized = format!("function() {} end", "a".repeat(520));
+    for bad in [
+        "dispatch_fn".to_string(),
+        "dispatch_fn ".to_string(),
+        "dispatch_fn -".to_string(),
+        "dispatch_fn zz".to_string(),
+        "dispatch_fn 0".to_string(),
+        format!("dispatch_fn {}", hex(SOURCE) + " 00"),
+        format!("dispatch_fn {} extra", hex(SOURCE)),
+        format!("dispatch_fn {}", hex("return 1")),
+        format!("dispatch_fn {}", hex("function()\u{7}end")),
+        format!("dispatch_fn {}", hex("function() return 1 end\r")),
+        format!("dispatch_fn {}", hex("function() \u{e9} end")),
+        format!("dispatch_fn {}", hex(&oversized)),
+        format!("dispatch_fn {}", "a".repeat(1100)),
+        "dispatch_fn \u{1}".to_string(),
+        format!("dispatch_fn {}\t", hex(SOURCE)),
+    ] {
+        assert_eq!(parse_eval_request(&bad), Err("malformed"), "{bad:?}");
+    }
+    assert_eq!(
+        parse_runtime_action("action window alter_zorder address:0x1a top").unwrap(),
+        RuntimeAction::WindowAlterZorder {
+            window: Some("address:0x1a".to_string()),
+            top: true,
+        }
+    );
+    assert_eq!(
+        parse_runtime_action("action window alter_zorder - bottom").unwrap(),
+        RuntimeAction::WindowAlterZorder {
+            window: None,
+            top: false,
+        }
+    );
+    assert_eq!(
+        parse_runtime_action("action window alter_zorder address:0x1A top").unwrap(),
+        RuntimeAction::WindowAlterZorder {
+            window: Some("address:0x1a".to_string()),
+            top: true,
+        }
+    );
+    let long = format!(
+        "action window alter_zorder address:0x{} top",
+        "a".repeat(300)
+    );
+    for bad in [
+        "action window alter_zorder".to_string(),
+        "action window alter_zorder address:0x1a".to_string(),
+        "action window alter_zorder address:0x1a top extra".to_string(),
+        "action window alter_zorder address:0x1a side".to_string(),
+        "action window alter_zorder address:0x1a TOP".to_string(),
+        "action window alter_zorder address:0x0 top".to_string(),
+        "action window alter_zorder - up".to_string(),
+        long,
+    ] {
+        assert!(parse_runtime_action(&bad).is_err(), "{bad:?}");
+    }
+}
+
 #[cfg(feature = "lab-hooks")]
 fn shell_quote_path(path: &Path) -> String {
     format!("'{}'", path.to_string_lossy().replace('\'', "'\\''"))
@@ -10525,6 +10603,84 @@ end
 
 #[cfg(feature = "lab-hooks")]
 #[test]
+fn shim_dispatch_fn_invoke_loads_only_restricted_hl_functions() {
+    let monitor = format!(
+        "{},{},{},{},{},{},{},{},{}",
+        shim_hex("HEADLESS-1"),
+        320,
+        240,
+        1,
+        0,
+        0,
+        320,
+        240,
+        2
+    );
+    let windows = format!(
+        "10,0xa,{},{},1,{},40,40,200,120,1,0,0,{},1;20,0x14,{},{},1,{},40,40,296,216,0,0,0,{},1",
+        shim_hex("foot"),
+        shim_hex("float"),
+        shim_hex("1"),
+        shim_hex("keep"),
+        shim_hex("foot"),
+        shim_hex("tile"),
+        shim_hex("1"),
+        shim_hex("keep"),
+    );
+    let state = format!("state 2\t1\t0\t1\t{monitor}\t1,0,0,0;2,1,1,1\t-\t{windows}\n");
+    let dock = |address: &str| {
+        format!(
+            "function()\n      local window = hl.get_window(\"address:{address}\")\n      if window and window.floating then\n        hl.dispatch(hl.dsp.window.alter_zorder({{ mode = \"top\", window = window }}))\n      end\n    end"
+        )
+    };
+    let pwn = "/tmp/pikes-shim-dispatch-fn-pwn";
+    let _ = fs::remove_file(pwn);
+    let input = format!(
+        "{state}invoke 3 dispatch_fn {}\ninvoke 4 dispatch_fn {}\ninvoke 5 dispatch_fn {}\ninvoke 6 dispatch_fn {}\ninvoke 0 dispatch_fn {}\ninvoke 7 dispatch_fn 7a7a\nquit\n",
+        shim_hex(&dock("0xa")),
+        shim_hex(&dock("0x14")),
+        shim_hex(&format!("function() os.execute(\"touch {pwn}\") end")),
+        shim_hex(&format!("function() return _G.os.execute(\"touch {pwn}\") end")),
+        shim_hex(&dock("0xa")),
+    );
+    let stdout = run_shim("-- no config\n", &input);
+    let lines: Vec<&str> = stdout.lines().collect();
+    assert!(
+        lines.contains(&"action window alter_zorder address:0xa top"),
+        "{stdout:?}"
+    );
+    assert!(
+        !stdout.contains("alter_zorder address:0x14"),
+        "tiled window must not raise: {stdout:?}"
+    );
+    for expected in [
+        "invoked 3 ok",
+        "invoked 4 ok",
+        "invoked 5 error",
+        "invoked 6 error",
+    ] {
+        assert!(
+            lines.contains(&expected),
+            "missing {expected:?} in {stdout:?}"
+        );
+    }
+    assert_eq!(
+        lines
+            .iter()
+            .filter(|line| **line == "protocol_error")
+            .count(),
+        2,
+        "zero seq and malformed hex must fail: {stdout:?}"
+    );
+    assert!(
+        !Path::new(pwn).exists(),
+        "restricted environment must not reach os.execute"
+    );
+    assert!(!stdout.contains("pikes-shim-dispatch-fn-pwn"), "{stdout:?}");
+}
+
+#[cfg(feature = "lab-hooks")]
+#[test]
 fn external_adapter_workspace_mode_results_are_truthful() {
     const OK_CONFIG: &str = "o = {}\nfunction o.workspace_mode(spec) end\n";
     const INVALID_CONFIG: &str = "o = {}\nfunction o.workspace_mode(spec)\n  hl.dispatch(hl.dsp.window.tag({ tag = \"+bad\", window = \"address:0xdeadbeef\" }))\nend\n";
@@ -10603,6 +10759,150 @@ fn external_adapter_workspace_mode_results_are_truthful() {
         T,
         "eval unlocked",
     );
+    sess.quit();
+}
+
+#[cfg(feature = "lab-hooks")]
+#[test]
+fn external_adapter_dispatch_fn_raises_floating_window_through_real_lua() {
+    let dock_source = |address: &str| {
+        format!(
+            "function()\n      local window = hl.get_window(\"address:{address}\")\n      if window and window.floating then\n        hl.dispatch(hl.dsp.window.alter_zorder({{ mode = \"top\", window = window }}))\n      end\n    end"
+        )
+    };
+    let mut sess = SessionProc::launch_wm(1000, 3000, None);
+    sess.wait_epoch_running(1, T);
+    let mut a = WmFixtureClient::connect(&sess.socket_path, false).expect("connect a");
+    a.commit_solid([0x10, 0x20, 0x30, 0xFF], 320, 240, T)
+        .expect("commit a");
+    let mut b = WmFixtureClient::connect(&sess.socket_path, false).expect("connect b");
+    b.commit_solid([0x40, 0x50, 0x60, 0xFF], 320, 240, T)
+        .expect("commit b");
+    let status = sess.wait_status(
+        |s| parse_wm_layout(s).is_ok_and(|layout| layout.len() == 2),
+        T,
+        "two mapped windows",
+    );
+    let layout = parse_wm_layout(&status).expect("parse layout");
+    let state = sess.ctl("omarchy-state");
+    let id_a = state_window_id(&state, &layout[0].key());
+    let id_b = state_window_id(&state, &layout[1].key());
+    assert!(
+        sess.ctl(&format!("omarchy-toggle-float {id_a}"))
+            .starts_with("ok"),
+        "float window a"
+    );
+    let key_a = layout[0].key();
+    let adapter = EvalAdapter::spawn(&sess, "dockfn", "-- no config\n");
+    let order = |sess: &SessionProc| -> Vec<String> {
+        parse_wm_layout(&sess.status())
+            .expect("parse layout")
+            .iter()
+            .map(|entry| entry.key())
+            .collect()
+    };
+    let before = order(&sess);
+    assert!(
+        before.last() != Some(&key_a),
+        "floating window must start below: {before:?}"
+    );
+    let floating = format!("0x{id_a:x}");
+    let tiled = format!("0x{id_b:x}");
+    assert_eq!(
+        adapter.eval(&format!(
+            "dispatch_fn {}",
+            shim_hex(&dock_source(&floating))
+        )),
+        "ok",
+        "pinned Dock function on the floating window"
+    );
+    adapter.wait_log_contains(
+        "event window_action op=alter_zorder result=ok",
+        "floating window raised through the authority",
+    );
+    adapter.wait_log_contains(
+        "event dispatch_fn result=ok accepted=1 rejected=0 uncertain=0",
+        "floating invoke summary",
+    );
+    sess.wait_status(
+        |s| parse_wm_layout(s).is_ok_and(|layout| layout.len() == 2 && layout[1].key() == key_a),
+        T,
+        "floating window at the top of the z-order",
+    );
+    let noop_line = "event dispatch_fn result=ok accepted=0 rejected=0 uncertain=0";
+    let noops = adapter.log_count(noop_line);
+    assert_eq!(
+        adapter.eval(&format!("dispatch_fn {}", shim_hex(&dock_source(&tiled)))),
+        "ok",
+        "pinned Dock function on the tiled window"
+    );
+    adapter.wait_log_count(noop_line, noops + 1, "tiled invoke no-op");
+    assert_eq!(
+        adapter.eval(&format!(
+            "dispatch_fn {}",
+            shim_hex(&dock_source("0xdeadbeef"))
+        )),
+        "ok",
+        "pinned Dock function on a missing window"
+    );
+    adapter.wait_log_count(noop_line, noops + 2, "missing window invoke no-op");
+    assert_eq!(
+        adapter.log_count("event window_action op=alter_zorder result=ok"),
+        1,
+        "only the floating window may raise"
+    );
+    let pwn = std::env::temp_dir().join(format!("pikes-dispatch-fn-pwn-{}", std::process::id()));
+    let _ = fs::remove_file(&pwn);
+    let hostile = format!("function() os.execute(\"touch {}\") end", pwn.display());
+    assert_eq!(
+        adapter.eval(&format!("dispatch_fn {}", shim_hex(&hostile))),
+        "err lua_error",
+        "hostile function must not report ok"
+    );
+    adapter.wait_log_contains(
+        "event dispatch_fn result=lua_error accepted=0 rejected=0 uncertain=0",
+        "hostile function outcome",
+    );
+    assert!(
+        !pwn.exists(),
+        "restricted function environment must not run host commands"
+    );
+    let started = adapter.log_count("event dispatch_fn result=started");
+    let oversized = format!("function() {} end", "a".repeat(520));
+    for bad in [
+        "dispatch_fn zz".to_string(),
+        "dispatch_fn ".to_string(),
+        format!("dispatch_fn {}", shim_hex("return 1")),
+        format!("dispatch_fn {}", shim_hex("function()\u{7}end")),
+        format!("dispatch_fn {}", shim_hex(&oversized)),
+    ] {
+        assert_eq!(adapter.eval(&bad), "err malformed", "{bad:?}");
+    }
+    assert_eq!(
+        eval_raw_response(&adapter.socket, b"dispatch_fn \x01\n", true),
+        "err malformed"
+    );
+    assert_eq!(
+        adapter.log_count("event dispatch_fn result=started"),
+        started,
+        "malformed requests must not start an invoke"
+    );
+    let mut lock = LockFixtureClient::connect(&sess.lock_socket_path, true).expect("eval lock");
+    lock.lock_and_commit([0x12, 0x34, 0x56, 0xFF], 320, 240, T)
+        .expect("lock commit");
+    lock.wait_locked(T).expect("locked event");
+    assert_eq!(
+        adapter.eval(&format!(
+            "dispatch_fn {}",
+            shim_hex(&dock_source(&floating))
+        )),
+        "err locked"
+    );
+    adapter.wait_log_contains(
+        "event dispatch_fn result=rejected reason=locked",
+        "locked dispatch_fn precheck",
+    );
+    lock.unlock_and_destroy().expect("unlock");
     sess.quit();
 }
 
@@ -10763,7 +11063,7 @@ fn external_adapter_eval_socket_receive_deadline_and_idle_behavior() {
         "err malformed"
     );
     assert_eq!(
-        eval_raw_response(&socket, &[b'a'; 200], true),
+        eval_raw_response(&socket, &vec![b'a'; MAX_EVAL_REQUEST_BYTES + 8], true),
         "err malformed"
     );
     assert_eq!(

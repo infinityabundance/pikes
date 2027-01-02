@@ -20,6 +20,9 @@ pub const MAX_POINTER: u32 = 4096;
 pub const MAX_TOKEN_BYTES: usize = 64;
 pub const MAX_REQUEST_BYTES: usize = 4096;
 pub const MAX_DISPATCH_BYTES: usize = 2048;
+/// Largest accepted Lua dispatch function source (the pinned Dock function is
+/// 185 bytes).
+pub const MAX_DISPATCH_FUNCTION_BYTES: usize = 512;
 pub const MAX_DISPATCH_FIELDS: usize = 8;
 pub const MAX_SPECIAL_WORKSPACES: usize = 8;
 pub const MAX_SPECIAL_NAME_BYTES: usize = 32;
@@ -863,6 +866,27 @@ fn validate_layout_value(
         return Err(StateError::invalid(what));
     }
     Ok(value.to_string())
+}
+
+/// Closed multiline Lua dispatch function source byte set: printable ASCII
+/// plus embedded newlines/tabs only.
+pub fn dispatch_function_byte(byte: u8) -> bool {
+    (0x20..=0x7e).contains(&byte) || byte == b'\n' || byte == b'\t'
+}
+
+/// Closed multiline Lua dispatch function source (pinned Omarchy Dock shape):
+/// trimmed `function(` .. `end` within the byte bound. Shared by the hypr
+/// request classifier and the private eval request so both boundaries accept
+/// exactly the same source text.
+pub fn valid_dispatch_function(source: &str) -> Option<&str> {
+    let trimmed = source.trim_matches([' ', '\n', '\t']);
+    let ok = trimmed.len() <= MAX_DISPATCH_FUNCTION_BYTES
+        && trimmed.starts_with("function(")
+        && trimmed.ends_with("end")
+        && trimmed.bytes().all(dispatch_function_byte);
+    let before_end = trimmed.as_bytes().get(trimmed.len().wrapping_sub(4));
+    (ok && before_end.is_some_and(|byte| !byte.is_ascii_alphanumeric() && *byte != b'_'))
+        .then_some(trimmed)
 }
 
 pub fn hex_bytes(bytes: &[u8]) -> String {

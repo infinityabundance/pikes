@@ -58,7 +58,7 @@ use protocol::{
     parse_runtime_timer, parse_runtime_workspace_rule_layout, parse_shim_output,
     parse_stage_response, translate, AckOutcome, AliasBook, DispatchLookup, EvalRequest,
     InstallResponse, InvokedStatus, RuntimeAction, ShimTimer, Translation, HELLO_LINE,
-    MAX_ACTION_TOKEN, MAX_CONFIG_BYTES, MAX_SHIM_OUTPUT_BYTES, MAX_TIMERS,
+    MAX_ACTION_TOKEN, MAX_CONFIG_BYTES, MAX_EVAL_REQUEST_BYTES, MAX_SHIM_OUTPUT_BYTES, MAX_TIMERS,
 };
 use state::bounded_utf8;
 
@@ -85,7 +85,6 @@ const MAX_EVENTS_PER_POLL: usize = 64;
 const MAX_CALLBACK_QUEUE: usize = 16;
 const ACTION_CTL_TIMEOUT: Duration = Duration::from_millis(250);
 const EVAL_SOCKET_NAME: &str = "lua-eval.sock";
-const MAX_EVAL_REQUEST_BYTES: usize = 128;
 const INVOKE_TIMEOUT: Duration = Duration::from_millis(1000);
 /// Bounded accept-to-complete-request deadline for one eval-socket client.
 const EVAL_RECEIVE_TIMEOUT: Duration = Duration::from_millis(300);
@@ -454,33 +453,6 @@ fn exec_error_reason(response: &str) -> &str {
         .trim()
 }
 
-fn log_exec_cmd(
-    logger: &mut Logger,
-    response: Result<String, &'static str>,
-    bytes: usize,
-    source: &str,
-) -> ActionClass {
-    log_exec_outcome(
-        logger,
-        "event exec_cmd ",
-        response,
-        bytes,
-        source,
-        true,
-        true,
-    )
-}
-
-fn log_dispatch_exec(
-    logger: &mut Logger,
-    alias: &str,
-    response: Result<String, &'static str>,
-    bytes: usize,
-) {
-    let prefix = format!("event dispatch alias={} ", log_escape(alias));
-    log_exec_outcome(logger, &prefix, response, bytes, "alias", false, false);
-}
-
 fn log_exec_outcome(
     logger: &mut Logger,
     prefix: &str,
@@ -700,6 +672,12 @@ fn window_action_command(
             let id = action_window_id(window, snapshot)?;
             Ok((Some(format!("omarchy-float-center {id}")), "center"))
         }
+        RuntimeAction::WindowAlterZorder { window, top } => {
+            let id = action_window_id(window, snapshot)?;
+            let mode = if *top { "top" } else { "bottom" };
+            let command = format!("omarchy-alter-zorder {id} {mode}");
+            Ok((Some(command), "alter_zorder"))
+        }
         RuntimeAction::WindowResizeRelative { window, x, y } => {
             let id = action_window_id(window, snapshot)?;
             if state::focus_window_id(snapshot) != Some(id) {
@@ -778,10 +756,28 @@ struct ActiveTimer {
 }
 
 #[derive(Clone, Copy)]
+enum InvokeKind {
+    WorkspaceMode { workspace: u32, mode: &'static str },
+    DispatchFunction,
+}
+
+impl InvokeKind {
+    /// Closed `event <label> result=<result><tail> ...` line body. Lua source
+    /// is never logged.
+    fn line(self, result: &str, tail: &str) -> String {
+        if let Self::WorkspaceMode { workspace, mode } = self {
+            return format!(
+                "event workspace_mode result={result}{tail} workspace={workspace} mode={mode}"
+            );
+        }
+        format!("event dispatch_fn result={result}{tail}")
+    }
+}
+
+#[derive(Clone, Copy)]
 struct PendingInvoke {
     seq: u32,
-    workspace: u32,
-    mode: &'static str,
+    kind: InvokeKind,
 }
 
 /// Closed per-operation classification while a Lua callback/invoke runs.
@@ -813,8 +809,10 @@ impl ActionCounts {
             self.uncertain
         };
         logger.log(&format!(
-            "event workspace_mode result={result} workspace={} mode={} accepted={} rejected={} uncertain={uncertain}",
-            invoke.workspace, invoke.mode, self.accepted, self.rejected
+            "{} accepted={} rejected={} uncertain={uncertain}",
+            invoke.kind.line(result, ""),
+            self.accepted,
+            self.rejected
         ));
     }
 
@@ -1643,10 +1641,8 @@ impl Adapter {
             Some(invoke)
         });
         if let Some(invoke) = cancelled {
-            self.logger.log(&format!(
-                "event workspace_mode result=cancelled reason={reason} workspace={} mode={}",
-                invoke.workspace, invoke.mode
-            ));
+            self.logger
+                .log(&invoke.kind.line("cancelled", &format!(" reason={reason}")));
             self.eval_respond(if reason == "reload" {
                 "err cancelled"
             } else {
@@ -1691,6 +1687,14 @@ impl Adapter {
         }
     }
 
+    /// A pending Lua call or queued callback blocks another invoke.
+    fn invoke_busy(&self) -> bool {
+        self.runtime
+            .as_ref()
+            .is_some_and(|runtime| runtime.pending_call.is_some())
+            || !self.callback_queue.is_empty()
+    }
+
     fn handle_eval_request(&mut self, line: &str, now: Instant) {
         let request = match parse_eval_request(line) {
             Ok(request) => request,
@@ -1701,31 +1705,36 @@ impl Adapter {
                 return;
             }
         };
-        let (workspace, mode) = match request {
-            EvalRequest::WorkspaceMode { workspace, mode } => (workspace, mode),
+        let (kind, call_tail) = match request {
+            EvalRequest::WorkspaceMode { workspace, mode } => (
+                InvokeKind::WorkspaceMode {
+                    workspace,
+                    mode: mode.as_str(),
+                },
+                format!("workspace_mode {workspace} {}", mode.as_str()),
+            ),
+            EvalRequest::DispatchFunction { source } => (
+                InvokeKind::DispatchFunction,
+                format!("dispatch_fn {}", state::hex_bytes(source.as_bytes())),
+            ),
             EvalRequest::Env { name, value } => {
                 self.handle_eval_env(&name, &value);
                 return;
             }
         };
-        let mode_token = mode.as_str();
         if !self.runtime.as_ref().is_some_and(|runtime| runtime.alive) {
-            self.log_mode_rejected("runtime_unavailable", workspace, mode_token);
+            self.logger
+                .log(&kind.line("rejected", " reason=runtime_unavailable"));
             self.eval_respond("err runtime_unavailable");
             return;
         }
-        if self
-            .runtime
-            .as_ref()
-            .is_some_and(|runtime| runtime.pending_call.is_some())
-            || !self.callback_queue.is_empty()
-        {
-            self.log_mode_rejected("busy", workspace, mode_token);
+        if self.invoke_busy() {
+            self.logger.log(&kind.line("rejected", " reason=busy"));
             self.eval_respond("err busy");
             return;
         }
         let Some(snapshot) = self.live_snapshot() else {
-            self.log_mode_rejected("locked", workspace, mode_token);
+            self.logger.log(&kind.line("rejected", " reason=locked"));
             self.eval_respond("err locked");
             return;
         };
@@ -1737,10 +1746,11 @@ impl Adapter {
             self.eval_respond("err runtime_unavailable");
             return;
         };
-        let call = format!("invoke {seq} workspace_mode {workspace} {mode_token}");
+        let call = format!("invoke {seq} {call_tail}");
         if let Err(error) = write_state_call(runtime, &call, &state_line) {
             self.logger.log(&format!(
-                "event workspace_mode result=rejected reason=runtime_ended detail={}",
+                "{} detail={}",
+                kind.line("rejected", " reason=runtime_ended"),
                 runtime_reason(&error)
             ));
             runtime.kill();
@@ -1751,20 +1761,15 @@ impl Adapter {
             callback_id: 0,
             deadline: now + INVOKE_TIMEOUT,
             event: None,
-            invoke: Some(PendingInvoke {
-                seq,
-                workspace,
-                mode: mode_token,
-            }),
+            invoke: Some(PendingInvoke { seq, kind }),
             counts: ActionCounts::default(),
         });
         if let Some(client) = self.eval_client.as_mut() {
             client.awaiting = true;
             client.buf.clear();
         }
-        self.logger.log(&format!(
-            "event workspace_mode result=started workspace={workspace} mode={mode_token} seq={seq}"
-        ));
+        self.logger
+            .log(&format!("{} seq={seq}", kind.line("started", "")));
     }
 
     fn service_eval(&mut self, now: Instant) {
@@ -1871,12 +1876,7 @@ impl Adapter {
             log_callback_dropped(&mut self.logger, "unavailable", callback_id);
             return;
         }
-        if self
-            .runtime
-            .as_ref()
-            .is_some_and(|runtime| runtime.pending_call.is_some())
-            || !self.callback_queue.is_empty()
-        {
+        if self.invoke_busy() {
             if self.callback_queue.len() >= MAX_CALLBACK_QUEUE {
                 log_callback_dropped(&mut self.logger, "busy", callback_id);
             } else {
@@ -2167,12 +2167,7 @@ impl Adapter {
         if self.sock.has_line() {
             return Duration::ZERO;
         }
-        let busy = self
-            .runtime
-            .as_ref()
-            .is_some_and(|runtime| runtime.pending_call.is_some())
-            || !self.event_queue.is_empty()
-            || !self.callback_queue.is_empty();
+        let busy = self.invoke_busy() || !self.event_queue.is_empty();
         let mut timeout = if busy { BUSY_POLL_CAP } else { IDLE_POLL_CAP };
         let mut consider = |deadline: Instant| {
             timeout = timeout.min(deadline.saturating_duration_since(now));
@@ -2301,9 +2296,9 @@ impl Adapter {
                             counts.log_mode(&mut self.logger, label, &invoke, false);
                             self.eval_respond(response);
                         }
-                        Some(_) => self
+                        Some((invoke, _)) => self
                             .logger
-                            .log(&format!("event workspace_mode result=stale seq={seq}")),
+                            .log(&format!("{} seq={seq}", invoke.kind.line("stale", ""))),
                         None => {
                             self.logger
                                 .log(&format!("event invoked_unexpected seq={seq}"));
@@ -2705,13 +2700,15 @@ impl Adapter {
             "runtime"
         };
         let response = self.session_exec_request(&command, startup);
-        log_exec_cmd(&mut self.logger, response, bytes, source)
-    }
-
-    fn log_mode_rejected(&mut self, reason: &str, workspace: u32, mode: &str) {
-        self.logger.log(&format!(
-            "event workspace_mode result=rejected reason={reason} workspace={workspace} mode={mode}"
-        ));
+        log_exec_outcome(
+            &mut self.logger,
+            "event exec_cmd ",
+            response,
+            bytes,
+            source,
+            true,
+            true,
+        )
     }
 
     fn handle_dispatch_line(&mut self, line: &str) {
@@ -2753,7 +2750,16 @@ impl Adapter {
         }
         let bytes = exec.len();
         let response = self.session_exec_request(&exec, None);
-        log_dispatch_exec(&mut self.logger, alias, response, bytes);
+        let prefix = format!("event dispatch alias={} ", log_escape(alias));
+        log_exec_outcome(
+            &mut self.logger,
+            &prefix,
+            response,
+            bytes,
+            "alias",
+            false,
+            false,
+        );
     }
 
     fn hello(&mut self) -> Result<(), String> {

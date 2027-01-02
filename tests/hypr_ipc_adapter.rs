@@ -7013,3 +7013,162 @@ fn hypr_ipc_key_replay_rejects_without_focused_target() {
     assert_eq!(status["modifiers_active"], "0");
     sess.quit();
 }
+
+/// Pinned Omarchy Dock.qml (Dock.qml:287-293) multiline dispatch function.
+const DOCK_DISPATCH_FUNCTION: &str = "function()\n      local window = hl.get_window(\"address:0x1a\")\n      if window and window.floating then\n        hl.dispatch(hl.dsp.window.alter_zorder({ mode = \"top\", window = window }))\n      end\n    end";
+
+fn spawn_eval_server(
+    xdg: &Path,
+    count: usize,
+    response: &'static str,
+) -> thread::JoinHandle<Vec<String>> {
+    let socket = xdg.join("lua-eval.sock");
+    let _ = fs::remove_file(&socket);
+    let listener = UnixListener::bind(&socket).expect("bind fake eval socket");
+    fs::set_permissions(&socket, fs::Permissions::from_mode(0o600)).expect("eval socket mode");
+    thread::spawn(move || {
+        let mut seen = Vec::new();
+        for _ in 0..count {
+            let (mut stream, _) = listener.accept().expect("accept eval client");
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .expect("eval read timeout");
+            let mut request = Vec::new();
+            let mut buf = [0u8; 512];
+            loop {
+                match stream.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(read) => {
+                        request.extend_from_slice(&buf[..read]);
+                        if request.contains(&b'\n') {
+                            break;
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+            seen.push(String::from_utf8_lossy(&request).into_owned());
+            let _ = stream.write_all(response.as_bytes());
+            let _ = stream.shutdown(Shutdown::Both);
+        }
+        seen
+    })
+}
+
+#[test]
+fn hypr_ipc_forwards_closed_multiline_dock_dispatch_to_eval_socket() {
+    let mut sess = SessionProc::launch_wm(1000, 3000, None);
+    sess.wait_epoch_running(1, T);
+    let xdg = create_private_xdg(&sess);
+    let signature = format!("hypr-dockfn-{}", std::process::id());
+    let adapter = AdapterProc::spawn(&sess, &xdg, &signature);
+    let hex: String = DOCK_DISPATCH_FUNCTION
+        .bytes()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    let server = spawn_eval_server(&xdg, 2, "ok\n");
+    assert_eq!(adapter.dispatch(DOCK_DISPATCH_FUNCTION), "ok");
+    assert_eq!(
+        adapter.request(&format!("dispatch {DOCK_DISPATCH_FUNCTION}"), false),
+        "ok"
+    );
+    assert_eq!(
+        server.join().expect("eval server"),
+        vec![format!("dispatch_fn {hex}\n"); 2],
+        "multiline dispatch is forwarded unchanged as one bounded hex eval request"
+    );
+    for bad in [
+        "function() hl.dsp.window.center({}) ".to_string(),
+        "function() end extra".to_string(),
+        format!("function() {} end", "a".repeat(600)),
+        "function()\u{7} end".to_string(),
+        "function() end\r".to_string(),
+    ] {
+        let response = adapter.dispatch(&bad);
+        assert!(
+            response != "ok" && !response.starts_with("ok") && response.len() <= 160,
+            "{bad:?} must be rejected: {response:?}"
+        );
+    }
+    assert_eq!(adapter.request("j/status\n", false), "invalid request");
+    let rejected = spawn_eval_server(&xdg, 1, "err lua_error\n");
+    assert_eq!(adapter.dispatch(DOCK_DISPATCH_FUNCTION), "err lua_error");
+    assert_eq!(
+        rejected.join().expect("eval server"),
+        vec![format!("dispatch_fn {hex}\n")]
+    );
+    let _ = fs::remove_file(xdg.join("lua-eval.sock"));
+    assert_eq!(
+        adapter.dispatch(DOCK_DISPATCH_FUNCTION),
+        "err runtime_unavailable"
+    );
+    let log = fs::read_to_string(&adapter.log_path).expect("adapter log");
+    assert!(
+        !log.contains("hl.get_window") && !log.contains("address:"),
+        "adapter log must not leak the function source: {log}"
+    );
+    sess.quit();
+}
+
+#[test]
+fn hypr_ipc_multiline_dispatch_fails_closed_while_locked() {
+    let mut sess = SessionProc::launch_wm(1000, 3000, None);
+    sess.wait_epoch_running(1, T);
+    let xdg = create_private_xdg(&sess);
+    let signature = format!("hypr-docklock-{}", std::process::id());
+    let adapter = AdapterProc::spawn(&sess, &xdg, &signature);
+    let mut client = WmFixtureClient::connect(&sess.socket_path, true).expect("connect client");
+    client
+        .commit_solid(COL_A, 320, 240, T)
+        .expect("commit window");
+    let (_, wins) = wait_authority(
+        &sess,
+        |_, windows| windows.len() == 1 && windows[0].visible,
+        "one mapped window",
+    );
+    assert_eq!(wins.len(), 1);
+    let mut lock =
+        LockFixtureClient::connect(&sess.lock_socket_path, true).expect("connect lock fixture");
+    lock.lock_and_commit(LOCK_COL, 320, 240, T)
+        .expect("lock and commit");
+    lock.wait_locked(T).expect("locked event");
+    sess.wait_status(
+        |status| {
+            status
+                .get("lock_phase")
+                .is_some_and(|value| value == "locked")
+        },
+        T,
+        "session locked",
+    );
+    thread::sleep(Duration::from_millis(100));
+    let socket = xdg.join("lua-eval.sock");
+    let listener = UnixListener::bind(&socket).expect("bind eval listener");
+    listener
+        .set_nonblocking(true)
+        .expect("nonblocking eval listener");
+    assert_eq!(adapter.dispatch(DOCK_DISPATCH_FUNCTION), "err locked");
+    assert_eq!(
+        listener.accept().err().map(|error| error.kind()),
+        Some(ErrorKind::WouldBlock),
+        "locked multiline dispatch must not contact the eval socket"
+    );
+    let log = fs::read_to_string(&adapter.log_path).expect("adapter log");
+    assert!(log.contains("event dispatch_locked"), "log={log}");
+    lock.unlock_and_destroy().expect("unlock");
+    drop(listener);
+    sess.wait_status(
+        |status| {
+            status
+                .get("lock_phase")
+                .is_some_and(|value| value == "unlocked")
+        },
+        T,
+        "session unlocked",
+    );
+    thread::sleep(Duration::from_millis(100));
+    let server = spawn_eval_server(&xdg, 1, "ok\n");
+    assert_eq!(adapter.dispatch(DOCK_DISPATCH_FUNCTION), "ok");
+    assert!(server.join().expect("eval server")[0].starts_with("dispatch_fn "));
+    sess.quit();
+}

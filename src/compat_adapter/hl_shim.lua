@@ -30,6 +30,7 @@ local real_os_getenv = os.getenv
 local real_dofile = dofile
 local real_loadfile = loadfile
 local real_require = require
+local real_load = load
 
 local config_mode = real_os_getenv("PIKES_LUA_CONFIG_MODE") or "discovery"
 local trusted_config = config_mode == "trusted"
@@ -760,6 +761,11 @@ local function dispatch_window(kind, arg)
   elseif kind == "window.center" then
     if not only_fields(arg, { window = true }) then runtime_reject("field") return end
     emit_action("window", "center", wref)
+  elseif kind == "window.alter_zorder" then
+    if not only_fields(arg, { mode = true, window = true }) then runtime_reject("field") return end
+    local mode = arg.mode
+    if mode ~= "top" and mode ~= "bottom" then runtime_reject("zorder") return end
+    emit_action("window", "alter_zorder", wref, mode)
   elseif kind == "window.move" then
     if arg.workspace ~= nil then
       if not only_fields(arg, { workspace = true, window = true, follow = true }) then runtime_reject("field") return end
@@ -868,7 +874,8 @@ function hl.dispatch(obj)
     elseif kind == "focus" then
       dispatch_focus(obj._args and obj._args[1])
     elseif kind == "window.tag" or kind == "window.center" or kind == "window.move"
-        or kind == "window.resize" or kind == "window.float" or kind == "window.fullscreen" then
+        or kind == "window.resize" or kind == "window.float" or kind == "window.fullscreen"
+        or kind == "window.alter_zorder" then
       dispatch_window(kind, obj._args and obj._args[1])
     else
       runtime_reject("dispatch_kind")
@@ -2171,8 +2178,36 @@ if serve_mode and ok then
         emit_runtime("protocol_error")
       end
     elseif line:sub(1, 7) == "invoke " then
-      local seq, op, ws_raw, mode = line:sub(8):match("^([1-9]%d*) (workspace_mode) ([1-9]%d?) (%S+)$")
-      if not seq or seq:match("^0") or tonumber(seq) > 0x7fffffff
+      local rest = line:sub(8)
+      local seq, op, ws_raw, mode = rest:match("^([1-9]%d*) (workspace_mode) ([1-9]%d?) (%S+)$")
+      local fn_seq, fn_hex = rest:match("^([1-9]%d*) dispatch_fn (%x+)$")
+      local fn_fn = nil
+      local fn_shape = false
+      if fn_seq then
+        local src = from_hex(fn_hex):match("^%s*(.-)%s*$") or ""
+        fn_shape = #src >= 1 and #src <= 512 and src:sub(1, 9) == "function("
+          and src:sub(-3) == "end" and not src:sub(-4, -4):match("[%w_]")
+        if fn_shape then
+          -- Restricted environment: the dispatched function sees only `hl`;
+          -- no _G, os, io or string library is reachable.
+          local chunk = real_load("return " .. src, "=dispatch", "t", { hl = hl })
+          local loaded, value = pcall(chunk)
+          if loaded and type(value) == "function" then fn_fn = value end
+        end
+      end
+      if fn_seq then
+        if not fn_shape then
+          emit_runtime("protocol_error")
+        elseif not fn_fn then
+          emit_runtime("invoked " .. fn_seq .. " error")
+        else
+          in_callback = true
+          runtime_action_count = 0
+          local ran = pcall(fn_fn)
+          in_callback = false
+          emit_runtime("invoked " .. fn_seq .. (ran and " ok" or " error"))
+        end
+      elseif not seq or seq:match("^0") or tonumber(seq) > 0x7fffffff
           or (mode ~= "dwindle" and mode ~= "floating" and mode ~= "scrolling")
           or not tonumber(ws_raw) or tonumber(ws_raw) > MAX_WORKSPACE_SLOTS then
         emit_runtime("protocol_error")

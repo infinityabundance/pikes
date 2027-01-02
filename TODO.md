@@ -4374,6 +4374,67 @@ claim without evidence. Keep classifications honest and the authority razor-thin
   D292 (D290 live measured 29 interfaces at D289; current code advertises 32
   by construction); no Verified parity claim; `requirements-v3.tsv`, budgets
   and adapter untouched.
+  **D293 Q85 pinned Dock multiline Lua function dispatch:** the pinned
+  consumer `shell/plugins/dock/Dock.qml:287-293` sends raw `dispatch
+  function() … end` over the Hyprland request socket (Quickshell 0.3.2
+  `HyprlandIpc::dispatch`); this previously failed as `invalid` because the
+  request classifier rejected embedded newlines. Now `classify_request`
+  accepts embedded `\n`/`\t` only inside a `dispatch ` payload, and the hypr
+  adapter (which still never evaluates Lua) validates the closed function
+  source through shared `state::valid_dispatch_function` (trimmed
+  `function(`..`end` token, printable ASCII plus `\n`/`\t`, <=512 bytes) and
+  forwards it verbatim as a bounded `dispatch_fn <hex>` eval request over the
+  existing private `lua-eval.sock`. The persistent Lua adapter keeps
+  workspace-mode availability ordering (`err runtime_unavailable`/`busy`/
+  `locked`), writes `invoke <seq> dispatch_fn <hex>` with the existing
+  `INVOKE_TIMEOUT`, preserves every `event workspace_mode …` log line
+  byte-for-byte and adds `event dispatch_fn …` (source never logged). The
+  shim loads the function with `load("return " .. src, "=dispatch", "t", {
+  hl = hl })` (restricted env exposing only `hl`; no `_G`/`os`/`io`/libraries)
+  and runs it inside the existing `in_callback` window; unsupported/unsafe Lua
+  returns `invoked error` with no partial action. New closed runtime action
+  `action window alter_zorder <wref> top|bottom` maps to the existing
+  authority command `omarchy-alter-zorder <id> top|bottom`; the pinned guard
+  `window and window.floating` is evaluated from parsed state, so floating
+  windows are raised and tiled/missing windows are an `ok` no-op. Locked
+  sessions return `err locked` without contacting the eval socket; missing/
+  timed-out eval replies return `err runtime_unavailable`. No authority or
+  renderer change and no new protocol global. Consolidation (same-behaviour):
+  `InvokeKind::line` unified invoke log lines with identical workspace_mode
+  strings, inline `log_exec_cmd`/`log_dispatch_exec` at their single call
+  sites, `invoke_busy()` shared by three sites, `shim_eval_reply`/
+  `shim_eval_line` merged eval socket plumbing, one shared dispatch-function
+  validator in `state.rs`, and `sorted_windows` builds the identical
+  `(workspace, id, key)` order via ordered `BTreeMap` insertion (unique ids)
+  instead of a generic stable-sort instantiation (recovers hypr adapter
+  stripped-binary headroom). Tests: unit tests for classification,
+  `valid_dispatch_function`, `parse_eval_request` and `parse_runtime_action`;
+  real-harness `tests/compat_lua_adapter.rs`
+  `external_adapter_dispatch_fn_raises_floating_window_through_real_lua`
+  (real authority + real `pikes-compat-lua` + real Lua: floating window
+  raised, tiled/missing no-op, `os.execute`/`_G.os.execute` rejected with no
+  file/action, malformed/oversized/control rejected without an invoke, locked
+  rejected), `shim_dispatch_fn_invoke_loads_only_restricted_hl_functions`,
+  `eval_dispatch_fn_and_alter_zorder_lines_parse_closed_set_and_bounds`; and
+  `tests/hypr_ipc_adapter.rs`
+  `hypr_ipc_forwards_closed_multiline_dock_dispatch_to_eval_socket` /
+  `hypr_ipc_multiline_dispatch_fails_closed_while_locked`. Fresh orchestrator
+  verification: fmt PASS (`fmt-1798855126`); focused adapter suites 140
+  passed / 0 failed (`shell-1798855136`); bin unit tests 50 passed
+  (`shell-1798855163`); full `./lab/run test` 1,198/0/61 (`test-1798855169`);
+  budget PASS (`budget-1798855247`): authority 52,392/52,400 unchanged, adapter
+  Rust 13,437/13,450 (13 headroom), Lua shim 2,236/2,250 (14 headroom),
+  deployment 72,709/72,800, authority stripped 4,677,992/4,700,000 B, hypr
+  adapter stripped 688,824/695,800 B, deployment stripped 6,516,032/6,650,000
+  B, RSS 6,116/6,656 KiB, idle CPU 0 ns / 0 context switches; consumer audit
+  PASS (`shell-1798855259`, `rows=107 citations=188 content_matches=107
+  citation_matches=188 evidence_symbols=48 uncovered_dynamic=0
+  uncovered_companion=0`), Q85 Implemented (inventory now 74 Implemented / 18
+  Partial / 15 Missing, 0 Verified parity). Non-claims: only `alter_zorder`
+  added to the closed Lua callback dispatch set; structural validation is not
+  a syntax check; eval call is bounded-synchronous on the request path; no
+  live desktop rebuild or differential capture; no Verified parity claim;
+  `requirements-v3.tsv`, `lab/budgets.env` and ceilings untouched.
 - [ ] **Full-resolution real applications and capture.** Prove at 1440p, 4K and
   5K with real full-screen GTK, Qt, Chromium, wallpaper layer surfaces and
   multiple tiled/overlapping windows, plus capture, resizing, renderer recovery

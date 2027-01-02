@@ -13,7 +13,9 @@
 //! bounded pending transaction per adapter: the main loop keeps serving
 //! request/event sockets and polling while the authority reload settles, and
 //! answers a concurrent reload as busy. It never
-//! links the authority or Lua adapter, never evaluates Lua or shell, never
+//! links the authority or Lua adapter, never evaluates Lua or shell itself
+//! (an exact closed multiline Lua dispatch function is forwarded to the
+//! separate Lua adapter over its private eval socket), never
 //! spawns processes, and never logs raw titles, app ids or dispatch
 //! expressions. Socket directory paths follow Quickshell 0.3.2:
 //! `runtimeDir + "/hypr/" + HYPRLAND_INSTANCE_SIGNATURE`, where Quickshell's
@@ -512,6 +514,31 @@ fn devices_response(runtime_dir: &Path, logger: &mut Logger, plain: bool) -> Str
     }
 }
 
+fn dispatch_function(
+    source: &str,
+    snapshot: &Snapshot,
+    logger: &mut Logger,
+    immediate_poll: &mut bool,
+) -> String {
+    if snapshot.locked {
+        logger.log("event dispatch_locked");
+        return "err locked".to_string();
+    }
+    let request = format!("dispatch_fn {}\n", hypr::hex_bytes(source.as_bytes()));
+    let response = shim_eval_reply(&request).unwrap_or_default();
+    if response == "ok" {
+        *immediate_poll = true;
+        logger.log("event dispatch_ok");
+        return "ok".to_string();
+    }
+    if response.starts_with("err ") {
+        logger.log("event dispatch_rejected");
+        return safe_authority_error(&response);
+    }
+    logger.log("event authority_error");
+    "err runtime_unavailable".to_string()
+}
+
 fn handle_request(
     request: Request,
     snapshot: &Snapshot,
@@ -570,6 +597,9 @@ fn handle_request(
             hypr::getprop_response(snapshot, &window, prop).unwrap_or_else(|code| code.to_string())
         }
         Request::Dispatch(expression) => {
+            if let Some(source) = hypr::valid_dispatch_function(&expression) {
+                return Some(dispatch_function(source, snapshot, logger, immediate_poll));
+            }
             let action = match hypr::parse_dispatch(&expression, snapshot) {
                 Ok(action) => action,
                 Err(_) if snapshot.locked => {
@@ -1624,8 +1654,17 @@ fn shim_checked<F: FnOnce(&str) -> bool>(
     }
 }
 
-fn shim_eval_ok(path: &Path, request: &str) -> Result<String, String> {
-    let response = shim_eval_request(path, request).map_err(|code| code.to_string())?;
+/// One bounded private eval-socket exchange: resolve the live socket for
+/// `$XDG_RUNTIME_DIR` and send exactly one request line. Out of line so that
+/// every eval caller shares one implementation instead of inlining copies.
+#[inline(never)]
+fn shim_eval_reply(request: &str) -> Result<String, &'static str> {
+    let path = shim_eval_socket_path()?;
+    shim_eval_request(&path, request)
+}
+
+fn shim_eval_line(request: &str) -> Result<String, String> {
+    let response = shim_eval_reply(request).map_err(|code| code.to_string())?;
     if response == "ok" {
         Ok(String::new())
     } else {
@@ -1830,14 +1869,10 @@ fn execute_shim(command: hyprctl::Command, instance: Option<&str>) -> Result<Str
             shim_checked(&path, &request, "dispatch", |response| response == "ok")
         }
         hyprctl::Command::WorkspaceMode { workspace, mode } => {
-            let path = shim_eval_socket_path().map_err(|code| code.to_string())?;
-            let request = format!("workspace_mode {workspace} {}\n", mode.as_str());
-            shim_eval_ok(&path, &request)
+            shim_eval_line(&format!("workspace_mode {workspace} {}\n", mode.as_str()))
         }
         hyprctl::Command::EvalEnv { name, value } => {
-            let path = shim_eval_socket_path().map_err(|code| code.to_string())?;
-            let request = format!("{}\n", hyprctl::env_eval_request(&name, &value));
-            shim_eval_ok(&path, &request)
+            shim_eval_line(&format!("{}\n", hyprctl::env_eval_request(&name, &value)))
         }
         hyprctl::Command::EvalCursorMove { x, y } => {
             let path = resolve(false)?;

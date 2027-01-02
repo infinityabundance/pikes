@@ -21205,3 +21205,57 @@ no host devices, no Python). Artifacts are fresh under `lab/artifacts/`.
   next presentation; no live `wayland-info` run after D292 (D290 live measured
   29 at D289; current code advertises 32 by construction); no Verified parity
   claim; `requirements-v3.tsv`, budgets and adapter untouched.
+
+## D293 — Pinned Dock multiline Lua function dispatch via the persistent runtime (`Q85`)
+
+- **Commands run (orchestrator, bounded lab).** `./lab/run fmt`
+  (`fmt-1798855126`, exit 0); focused adapter suites
+  `cargo test --locked --offline --features lab-hooks -j 2 --test
+  hypr_ipc_adapter --test compat_lua_adapter -- --test-threads=2` (140 passed
+  / 0 failed: hypr_ipc_adapter 44, compat_lua_adapter 96;
+  `shell-1798855136`); bin unit tests `cargo test --locked --offline -j 2 --bin
+  pikes-compat-hypr --bin pikes-compat-lua -- --test-threads=2` (50 passed:
+  hypr 46, lua 4; `shell-1798855163`); full `./lab/run test`
+  (`test-1798855169`, exit 0, 1,198 passed / 0 failed / 61 ignored); budget
+  (`budget-1798855247`, `budget_verdict=PASS`); consumer audit
+  (`shell-1798855259`, `verdict=PASS`, `rows=107 citations=188
+  content_matches=107 citation_matches=188 evidence_symbols=48
+  uncovered_dynamic=0 uncovered_companion=0`); no live desktop/oracle/
+  comparison run in this increment.
+- **Budget evidence (`budget-1798855247`).** Authority SLOC 52,392/52,400
+  (8 headroom, unchanged); adapter Rust 13,437/13,450 (13 headroom); Lua shim
+  2,236/2,250 (14 headroom); deployment SLOC 72,709/72,800 (authority 52,392 +
+  renderer 2,367 + nested 1,339 + adapter 13,437 + client presentation 3,174);
+  authority stripped 4,677,992/4,700,000 B; hypr adapter stripped
+  688,824/695,800 B; deployment stripped 6,516,032/6,650,000 B; authority ready
+  RSS 6,116/6,656 KiB; idle CPU 0 ns / 0 context switches.
+- **Behavior-preservation evidence.** Adapter consolidation verified by reading
+  each hunk: `InvokeKind::line` reproduces every existing `event workspace_mode
+  result=…` line byte-for-byte (summary with `accepted/rejected/uncertain`,
+  `cancelled reason=…`, `rejected reason=runtime_unavailable|busy|locked`,
+  `rejected reason=runtime_ended detail=…`, `started … seq=…`, `stale seq=…`);
+  `invoke_busy()` is the same `pending_call.is_some() ||
+  !callback_queue.is_empty()` disjunction used at the three former sites;
+  `log_exec_cmd`/`log_dispatch_exec` calls `log_exec_outcome` with identical
+  arguments and prefixes; `shim_eval_line` resolves the eval socket and sends
+  the same request line as the former `shim_eval_ok` call sites. `sorted_windows`
+  yields the identical order: keys include the unique window id, so ordered
+  `BTreeMap` iteration matches the former stable sort by
+  `(workspace, id, key)`. All existing adapter/shim tests pass unchanged except
+  the eval oversize test updated to the unified `MAX_EVAL_REQUEST_BYTES` bound.
+- **Protocol semantics/bounds.** Request classification permits embedded
+  newline/tab only in `dispatch ` payloads. Shared
+  `valid_dispatch_function`: trimmed `function(`..`end` token, printable ASCII
+  plus `\n`/`\t`, ≤512 bytes. Eval request `dispatch_fn <hex>` (closed two-field
+  line, even hex, valid UTF-8, same validator, ≤ `MAX_EVAL_REQUEST_BYTES` =
+  1160). Runtime action `action window alter_zorder <wref> top|bottom`
+  (`require_runtime_fields(5)`, address or `-` focused). Shim restricted
+  environment `{ hl = hl }` only; `window.alter_zorder` limited to
+  `mode`/`window` fields with `top|bottom`; invoke `in_callback` window and
+  `INVOKE_TIMEOUT` unchanged. Hypr adapter locks out the function path with
+  `err locked` before any eval contact.
+- **Non-claims.** No authority/renderer/protocol-global change; only
+  `alter_zorder` added to the closed Lua callback dispatch set; structural
+  validation is not a syntax check; eval call is bounded-synchronous on the
+  request path; no live desktop rebuild or differential capture; no Verified
+  parity claim; `requirements-v3.tsv`, `lab/budgets.env` and ceilings untouched.
