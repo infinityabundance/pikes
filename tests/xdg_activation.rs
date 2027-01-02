@@ -80,7 +80,7 @@ fn window_info(sess: &SessionProc, app_id: &str) -> Option<(String, u64)> {
         .filter_map(|line| line.strip_prefix("window_meta="))
         .find_map(|rest| {
             let fields: Vec<&str> = rest.split(',').collect();
-            (fields.len() == 4 && fields[0] == key)
+            (fields.len() == 5 && fields[0] == key)
                 .then(|| fields[1].parse::<u64>().ok())
                 .flatten()
         })?;

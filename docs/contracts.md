@@ -16932,3 +16932,34 @@ IPC request coverage baseline (D224)
 - **Evidence.** See `docs/evidence.md` D317 and `docs/decisions.md` D317
   (`tests/output_manager.rs` 4 tests, full suite 1,334/0/61, budget PASS,
   audit PASS).
+
+## 160. Independent internal/client fullscreen state and pinned Q54 dispatch (D319)
+
+- **State.** Every tracked WM window carries two independent closed modes:
+  internal layout mode (`fullscreen`, 0 none / 1 maximized / 2 fullscreen) and
+  client xdg mode (`client_fullscreen`, same values). Layout, geometry,
+  stacking, visibility, focus takeover and map policy use the internal mode;
+  xdg-toplevel configure states and JSON/plain `fullscreenClient` use the
+  client mode; `fullscreen` remains the internal value. Single-mode commands
+  (`SetFullscreenMode`, toggles, legacy typed `fullscreen`) sync both axes.
+- **Reducer.** `WmCommand::SetFullscreenState { window, internal, client, action }`
+  implements the pinned `fullscreen_state` semantics in one authority path:
+  `-1` keeps an axis, other values clamp to `0..=2`; the past pair is compared
+  with the clamped requested pair and clears both axes when equal; otherwise
+  `-1` axes keep their old value and requested axes apply; `action` is
+  `toggle` (each matching axis becomes 0, others take the requested value),
+  `set` (no-op when the raw requested pair matches the current pair) or
+  `unset` (acts only when the raw requested pair matches, then clears both).
+  Client xdg requests (`set_fullscreen`, `unset_fullscreen`, maximized)
+  preserve the pinned sync/no-op rules.
+- **Interfaces.** Authority control `omarchy-set-fullscreen-state WINDOW_ID
+  INTERNAL CLIENT toggle|set|unset`; adapter `hl.dsp.window.fullscreen_state`
+  requires integer `internal`/`client`, accepts `action` (default `set`),
+  boolean `layout_aware` (validated; no layout-handler split exists in Pikes)
+  and optional window selector; legacy `fullscreenstate <internal> <client>`
+  uses the pair reducer; `hl.dsp.window.fullscreen` accepts optional
+  `mode`/`action`/`layout_aware`/`window`; authority state wire is the strict
+  five-field `window_meta=<key>,<id>,<floating>,<internal>,<client>`.
+- **Evidence.** See `docs/evidence.md` D319 and `docs/decisions.md` D319
+  (new WM/adapter/integration tests, full suite 1,338/0/61, budget PASS,
+  audit PASS; Q54 Implemented).

@@ -11575,6 +11575,38 @@ fn run_shell_working_day(lines: &mut Vec<String>, lines_static: &mut Vec<String>
         bounded(&fullscreen_reply.stdout),
         bounded(&fullscreen_reply.stderr)
     );
+    // The pinned script dispatches internal=0/client=2: the internal layout
+    // mode stays tiled and only the client xdg fullscreen state changes.
+    sess.wait_status(tiled_two, T, "script sets client fullscreen only");
+    wait_hypr_request_contains(
+        &hypr_adapter,
+        "j/activewindow",
+        "\"fullscreen\":0,\"fullscreenClient\":2",
+        "client fullscreen mode 2 after script",
+    );
+    let client_fs_state = sess.ctl("omarchy-state");
+    assert!(client_fs_state.lines().any(|line| {
+        line.starts_with(&format!("window_meta={second_key},")) && line.ends_with(",0,2")
+    }));
+    // Explicit internal + client fullscreen exercises layout/geometry/recovery.
+    let full_internal_reply = run_ctx_tool(
+        &ctx,
+        &hyprctl,
+        &[
+            "dispatch",
+            "hl.dsp.window.fullscreen_state({ internal = 2, client = 2 })",
+        ],
+        None,
+        Some(HYPR_SIGNATURE),
+    );
+    assert!(
+        full_internal_reply.success
+            && full_internal_reply.stderr.is_empty()
+            && full_internal_reply.stdout.trim() == "ok",
+        "hyprctl internal fullscreen dispatch failed: stdout={:?} stderr={:?}",
+        bounded(&full_internal_reply.stdout),
+        bounded(&full_internal_reply.stderr)
+    );
     let fullscreen_status = sess.wait_status(
         |s| {
             parse_wm_layout(s)
@@ -11597,7 +11629,7 @@ fn run_shell_working_day(lines: &mut Vec<String>, lines_static: &mut Vec<String>
     );
     let fs_state = sess.ctl("omarchy-state");
     assert!(fs_state.lines().any(|line| {
-        line.starts_with(&format!("window_meta={second_key},")) && line.ends_with(",2")
+        line.starts_with(&format!("window_meta={second_key},")) && line.ends_with(",2,2")
     }));
     wait_until(
         || pixel_at(&sess, gap_index).is_some_and(|pixel| pixel != tiled_pixel),
@@ -11638,7 +11670,7 @@ fn run_shell_working_day(lines: &mut Vec<String>, lines_static: &mut Vec<String>
     );
     let fs_state_after = sess.ctl("omarchy-state");
     assert!(fs_state_after.lines().any(|line| {
-        line.starts_with(&format!("window_meta={second_key},")) && line.ends_with(",2")
+        line.starts_with(&format!("window_meta={second_key},")) && line.ends_with(",2,2")
     }));
     wait_hypr_request_contains(
         &hypr_adapter,
@@ -11673,13 +11705,13 @@ fn run_shell_working_day(lines: &mut Vec<String>, lines_static: &mut Vec<String>
     )
     .expect("tiled output pixel restored");
 
-    // 4. fullscreen_state client 1 maximizes to the work area via the shim.
+    // 4. fullscreen_state internal/client 1 maximizes to the work area via the shim.
     let max_reply = run_ctx_tool(
         &ctx,
         &hyprctl,
         &[
             "dispatch",
-            "hl.dsp.window.fullscreen_state({ internal = 0, client = 1 })",
+            "hl.dsp.window.fullscreen_state({ internal = 1, client = 1 })",
         ],
         None,
         Some(HYPR_SIGNATURE),
@@ -11712,7 +11744,7 @@ fn run_shell_working_day(lines: &mut Vec<String>, lines_static: &mut Vec<String>
         "maximized mode 1 after script",
     );
     assert!(sess.ctl("omarchy-state").lines().any(|line| {
-        line.starts_with(&format!("window_meta={second_key},")) && line.ends_with(",1")
+        line.starts_with(&format!("window_meta={second_key},")) && line.ends_with(",1,1")
     }));
     let max_off_reply = run_ctx_tool(
         &ctx,

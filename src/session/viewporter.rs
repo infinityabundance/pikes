@@ -234,14 +234,6 @@ impl ViewporterState {
         ViewportOutcome::Ok
     }
 
-    fn destroy(&mut self, connection: ConnectionId, object: &ObjectId) {
-        match self.records.locate(connection, object) {
-            SurfaceLookup::Live(index) => self.records.detach(index),
-            SurfaceLookup::DeadSurface => self.records.forget_object(connection, object),
-            SurfaceLookup::Missing => {}
-        }
-    }
-
     /// Validate pending state at surface commit. `buffer` is the committed
     /// non-NULL buffer size (source bounds are checked against it).
     fn validate_commit(
@@ -340,7 +332,10 @@ dispatch_request_destroyed!(
                 .viewporter
                 .set_destination(data.connection, &id, (width, height)),
             wp_viewport::Request::Destroy => {
-                state.viewporter.destroy(data.connection, &id);
+                state
+                    .viewporter
+                    .records
+                    .destroy_located(data.connection, &id);
                 return;
             }
             _ => return,
@@ -576,7 +571,7 @@ mod tests {
         // Re-applying the same pending value is not a change.
         assert!(!state.apply_commit(surface, Some((80, 40)), &dh));
         // Destroy is a double-buffered revert applied on the next commit.
-        state.destroy(CONN, &object);
+        state.records.destroy_located(CONN, &object);
         assert_eq!(state.records.committed(surface).destination, Some((40, 20)));
         assert!(state.apply_commit(surface, Some((80, 40)), &dh));
         assert_eq!(state.records.committed(surface), ViewportState::default());
@@ -616,7 +611,7 @@ mod tests {
         // Destroy on a dead surface removes the tombstone silently.
         let mut state = state_with(vec![(CONN, surface, object.clone())]);
         state.records.forget_surface(surface);
-        state.destroy(CONN, &object);
+        state.records.destroy_located(CONN, &object);
         assert!(state.records.entries.is_empty());
         // Untracked objects are inert and disconnect cleanup is bounded.
         let mut state = state_with(vec![

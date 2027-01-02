@@ -52,6 +52,7 @@ struct StateWindow {
     id: u64,
     floating: bool,
     fullscreen: u8,
+    fullscreen_client: u8,
 }
 
 fn parse_flag(value: &str, what: &str) -> bool {
@@ -86,7 +87,7 @@ fn parse_state_windows(response: &str) -> Vec<StateWindow> {
                 panic!("window={key} must be immediately followed by window_meta: {response}")
             });
         let meta_fields: Vec<&str> = meta.split(',').collect();
-        assert_eq!(meta_fields.len(), 4, "malformed window_meta: {meta:?}");
+        assert_eq!(meta_fields.len(), 5, "malformed window_meta: {meta:?}");
         assert_eq!(meta_fields[0], key, "window_meta key mismatch");
         let id = meta_fields[1]
             .parse::<u64>()
@@ -103,6 +104,12 @@ fn parse_state_windows(response: &str) -> Vec<StateWindow> {
                 "1" => 1,
                 "2" => 2,
                 other => panic!("invalid fullscreen mode {other:?}"),
+            },
+            fullscreen_client: match meta_fields[4] {
+                "0" => 0,
+                "1" => 1,
+                "2" => 2,
+                other => panic!("invalid fullscreen client mode {other:?}"),
             },
         });
         index += 2;
@@ -738,6 +745,34 @@ fn omarchy_window_commands_drive_wm_and_reject_invalid_input() {
             "err unknown window",
         ),
         (
+            "omarchy-set-fullscreen-state",
+            "err usage: omarchy-set-fullscreen-state WINDOW_ID INTERNAL CLIENT toggle|set|unset",
+        ),
+        (
+            "omarchy-set-fullscreen-state 1 0 2",
+            "err usage: omarchy-set-fullscreen-state WINDOW_ID INTERNAL CLIENT toggle|set|unset",
+        ),
+        (
+            "omarchy-set-fullscreen-state 1 0 2 set extra",
+            "err usage: omarchy-set-fullscreen-state WINDOW_ID INTERNAL CLIENT toggle|set|unset",
+        ),
+        (
+            "omarchy-set-fullscreen-state abc 0 2 set",
+            "err invalid window id",
+        ),
+        (
+            "omarchy-set-fullscreen-state 1 x 2 set",
+            "err invalid fullscreen state",
+        ),
+        (
+            "omarchy-set-fullscreen-state 1 0 2 bogus",
+            "err invalid fullscreen action",
+        ),
+        (
+            "omarchy-set-fullscreen-state 999999 0 2 set",
+            "err unknown window",
+        ),
+        (
             "omarchy-set-window-opaque",
             "err usage: omarchy-set-window-opaque WINDOW_ID true|false|toggle",
         ),
@@ -821,6 +856,162 @@ fn omarchy_window_commands_drive_wm_and_reject_invalid_input() {
         |entries| entries.len() == 1 && entries[0].key() == key_a && entries[0].focused,
         "a remains after b is destroyed",
     );
+}
+
+#[test]
+fn omarchy_fullscreen_state_command_controls_internal_and_client() {
+    let sess = SessionProc::launch_wm(1000, 3000, None);
+    sess.wait_epoch_running(1, T);
+    let mut a = WmFixtureClient::connect(&sess.socket_path, true).expect("connect a");
+    a.set_title("alpha");
+    a.set_app_id("pikes.alpha");
+    a.commit_solid(COL_A, 320, 240, T).expect("commit a");
+    let one = wait_layout(
+        &sess,
+        |entries| entries.len() == 1 && entries[0].visible,
+        "alpha mapped",
+    );
+    let key_a = one[0].key();
+    let mut b = WmFixtureClient::connect(&sess.socket_path, true).expect("connect b");
+    b.set_title("beta");
+    b.set_app_id("pikes.beta");
+    b.commit_solid(COL_B, 320, 240, T).expect("commit b");
+    let two = wait_layout(
+        &sess,
+        |entries| {
+            entries.len() == 2
+                && entries
+                    .iter()
+                    .all(|entry| entry.visible && entry.tile_w == 160)
+        },
+        "two tiled columns",
+    );
+    let key_b = two
+        .iter()
+        .map(WmLayoutEntry::key)
+        .find(|key| *key != key_a)
+        .expect("beta key");
+    let response = wait_state(
+        &sess,
+        |state| parse_state_windows(state).len() == 2,
+        "two window metadata lines",
+    );
+    let id_b = parse_state_windows(&response)
+        .iter()
+        .find(|window| window.key == key_b)
+        .expect("beta state")
+        .id;
+    let modes = |sess: &SessionProc, expected: (u8, u8), what: &str| {
+        let state = wait_state(
+            sess,
+            |state| {
+                parse_state_windows(state).iter().any(|window| {
+                    window.key == key_b
+                        && window.fullscreen == expected.0
+                        && window.fullscreen_client == expected.1
+                })
+            },
+            what,
+        );
+        let window = parse_state_windows(&state)
+            .into_iter()
+            .find(|window| window.key == key_b)
+            .expect("beta metadata");
+        (window.fullscreen, window.fullscreen_client)
+    };
+    let tiled = |sess: &SessionProc, what: &str| {
+        wait_layout(
+            sess,
+            |entries| {
+                entries.len() == 2
+                    && entries
+                        .iter()
+                        .all(|entry| entry.visible && entry.tile_w == 160)
+            },
+            what,
+        );
+    };
+    let full = |sess: &SessionProc, what: &str| {
+        wait_layout(
+            sess,
+            |entries| {
+                entries.iter().any(|entry| {
+                    entry.key() == key_b
+                        && entry.visible
+                        && entry.x == 0
+                        && entry.y == 0
+                        && entry.tile_w == 320
+                        && entry.tile_h == 240
+                })
+            },
+            what,
+        );
+    };
+    assert_eq!(modes(&sess, (0, 0), "initial fullscreen modes"), (0, 0));
+    let response = ctl_ok(
+        &sess,
+        &format!("omarchy-set-fullscreen-state {id_b} 0 2 set"),
+    );
+    assert_eq!(
+        response.trim_end(),
+        format!("ok wm-set-fullscreen-state {id_b} 0 2 set")
+    );
+    assert_eq!(modes(&sess, (0, 2), "client-only fullscreen"), (0, 2));
+    tiled(&sess, "client-only fullscreen keeps tiled geometry");
+    ctl_ok(
+        &sess,
+        &format!("omarchy-set-fullscreen-state {id_b} 0 2 toggle"),
+    );
+    assert_eq!(modes(&sess, (0, 0), "toggle clears matching pair"), (0, 0));
+    ctl_ok(
+        &sess,
+        &format!("omarchy-set-fullscreen-state {id_b} 0 2 toggle"),
+    );
+    assert_eq!(modes(&sess, (0, 2), "toggle reapplies pair"), (0, 2));
+    ctl_ok(
+        &sess,
+        &format!("omarchy-set-fullscreen-state {id_b} 0 2 unset"),
+    );
+    assert_eq!(modes(&sess, (0, 0), "unset clears matching pair"), (0, 0));
+    ctl_ok(
+        &sess,
+        &format!("omarchy-set-fullscreen-state {id_b} 0 2 unset"),
+    );
+    assert_eq!(modes(&sess, (0, 0), "unset away from pair no-ops"), (0, 0));
+    ctl_ok(
+        &sess,
+        &format!("omarchy-set-fullscreen-state {id_b} -1 2 set"),
+    );
+    assert_eq!(modes(&sess, (0, 2), "keep internal axis"), (0, 2));
+    ctl_ok(
+        &sess,
+        &format!("omarchy-set-fullscreen-state {id_b} 2 2 set"),
+    );
+    assert_eq!(
+        modes(&sess, (2, 2), "internal and client fullscreen"),
+        (2, 2)
+    );
+    full(&sess, "internal fullscreen covers output");
+    ctl_ok(
+        &sess,
+        &format!("omarchy-set-fullscreen-state {id_b} 0 -1 set"),
+    );
+    assert_eq!(modes(&sess, (0, 2), "keep client axis"), (0, 2));
+    tiled(&sess, "clearing internal restores tiled geometry");
+    ctl_ok(
+        &sess,
+        &format!("omarchy-set-fullscreen-state {id_b} 3 -2 set"),
+    );
+    assert_eq!(modes(&sess, (2, 0), "raw values clamp to 0..=2"), (2, 0));
+    full(&sess, "clamped internal fullscreen covers output");
+    ctl_ok(&sess, &format!("omarchy-set-fullscreen {id_b} fullscreen"));
+    assert_eq!(
+        modes(&sess, (2, 2), "legacy single mode syncs both"),
+        (2, 2)
+    );
+    ctl_ok(&sess, &format!("omarchy-set-fullscreen {id_b} none"));
+    assert_eq!(modes(&sess, (0, 0), "legacy clear syncs both"), (0, 0));
+    tiled(&sess, "legacy clear restores tiled geometry");
 }
 
 #[test]
@@ -1105,6 +1296,7 @@ fn omarchy_window_commands_fail_closed_without_wm() {
         "omarchy-toggle-float 1",
         "omarchy-toggle-fullscreen 1",
         "omarchy-set-fullscreen 1 fullscreen",
+        "omarchy-set-fullscreen-state 1 0 2 set",
         "omarchy-set-window-opaque 1 true",
         "omarchy-resize-window 1 -80 0",
         "omarchy-adapter-action universal_paste",
@@ -1166,6 +1358,7 @@ fn omarchy_window_commands_reject_while_locked() {
         format!("omarchy-toggle-float {id}"),
         format!("omarchy-toggle-fullscreen {id}"),
         format!("omarchy-set-fullscreen {id} fullscreen"),
+        format!("omarchy-set-fullscreen-state {id} 0 2 set"),
         format!("omarchy-set-window-opaque {id} true"),
         format!("omarchy-resize-window {id} -80 0"),
         "omarchy-adapter-action universal_paste".to_string(),

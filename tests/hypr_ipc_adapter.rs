@@ -515,6 +515,7 @@ struct StateWin {
     visible: bool,
     floating: bool,
     fullscreen: u8,
+    fullscreen_client: u8,
 }
 
 fn parse_state(response: &str) -> (BTreeMap<String, String>, Vec<StateWin>) {
@@ -545,7 +546,7 @@ fn parse_state(response: &str) -> (BTreeMap<String, String>, Vec<StateWin>) {
                 .and_then(|next| next.strip_prefix("window_meta="))
                 .unwrap_or_else(|| panic!("window missing meta: {line}"));
             let meta_fields: Vec<&str> = meta.split(',').collect();
-            assert_eq!(meta_fields.len(), 4, "window_meta fields: {meta}");
+            assert_eq!(meta_fields.len(), 5, "window_meta fields: {meta}");
             assert_eq!(meta_fields[0], key, "window_meta key mismatch");
             let id: u64 = meta_fields[1].parse().expect("window id");
             windows.push(StateWin {
@@ -556,6 +557,7 @@ fn parse_state(response: &str) -> (BTreeMap<String, String>, Vec<StateWin>) {
                 visible,
                 floating: meta_fields[2] == "1",
                 fullscreen: meta_fields[3].parse().expect("fullscreen mode"),
+                fullscreen_client: meta_fields[4].parse().expect("fullscreen client mode"),
             });
             index += 2;
             continue;
@@ -1373,6 +1375,239 @@ fn hypr_ipc_serves_delayed_and_concurrent_request_writes() {
 }
 
 #[test]
+fn fullscreen_state_distinct_modes_configure_json_and_actions() {
+    let mut sess = SessionProc::launch_wm(1000, 3000, None);
+    sess.wait_epoch_running(1, T);
+    let xdg = create_private_xdg(&sess);
+    let signature = format!("hypr-d319-{}", std::process::id());
+    let adapter = AdapterProc::spawn(&sess, &xdg, &signature);
+    let mut alpha = WmFixtureClient::connect(&sess.socket_path, true).expect("connect alpha");
+    alpha.set_title("alpha-d319");
+    alpha.set_app_id("pikes.alpha");
+    alpha
+        .commit_solid(COL_A, 320, 240, T)
+        .expect("commit alpha");
+    let (_, wins) = wait_authority(
+        &sess,
+        |_, windows| windows.len() == 1 && windows[0].visible,
+        "alpha mapped",
+    );
+    let id_a = wins[0].id;
+    let mut beta = WmFixtureClient::connect(&sess.socket_path, true).expect("connect beta");
+    beta.set_title("beta-d319");
+    beta.set_app_id("pikes.beta");
+    beta.commit_solid(COL_B, 320, 240, T).expect("commit beta");
+    let (_, wins) = wait_authority(
+        &sess,
+        |_, windows| {
+            windows.len() == 2
+                && windows.iter().all(|window| window.visible)
+                && windows.iter().any(|window| window.id != id_a)
+        },
+        "beta mapped",
+    );
+    let id_b = wins
+        .iter()
+        .find(|window| window.id != id_a)
+        .expect("beta id")
+        .id;
+    let addr_b = format!("address:0x{id_b:x}");
+    beta.wait_toplevel_configure_states(160, 240, &[5, 6, 7, 8, 4], T)
+        .expect("beta tiled configure");
+    wait_request_contains(
+        &adapter,
+        "j/activewindow",
+        &format!("\"address\":\"0x{id_b:x}\""),
+        "adapter beta focused",
+    );
+    let expect_win = |sess: &SessionProc, fullscreen: u8, client: u8, what: &str| {
+        wait_authority(
+            sess,
+            |_, windows| {
+                windows.iter().any(|window| {
+                    window.id == id_b
+                        && window.fullscreen == fullscreen
+                        && window.fullscreen_client == client
+                })
+            },
+            what,
+        );
+    };
+    let expect_json = |adapter: &AdapterProc, expected: &str, what: &str| {
+        wait_request_contains(adapter, "j/activewindow", expected, what);
+    };
+    let dispatch = |expression: &str| {
+        let response = adapter.dispatch(expression);
+        assert_eq!(response, "ok", "dispatch {expression:?}");
+    };
+
+    // Client-only fullscreen state keeps internal tiled layout/geometry but
+    // tells the client xdg_toplevel FULLSCREEN while emitting distinct JSON.
+    dispatch(&format!(
+        "hl.dsp.window.fullscreen_state({{ internal = 0, client = 2, window = \"{addr_b}\" }})"
+    ));
+    expect_win(&sess, 0, 2, "client-only fullscreen state");
+    beta.wait_toplevel_configure_states(160, 240, &[5, 6, 7, 8, 2, 4], T)
+        .expect("client-only fullscreen configure keeps tiled size");
+    expect_json(
+        &adapter,
+        "\"fullscreen\":0,\"fullscreenClient\":2",
+        "client-only activewindow JSON",
+    );
+
+    // Internal fullscreen changes layout/geometry and the client configure.
+    dispatch(&format!(
+        "hl.dsp.window.fullscreen_state({{ internal = 2, client = 2, action = \"set\", window = \"{addr_b}\" }})"
+    ));
+    expect_win(&sess, 2, 2, "internal fullscreen state");
+    beta.wait_toplevel_configure_states(320, 240, &[2, 4], T)
+        .expect("internal fullscreen configure");
+    expect_json(
+        &adapter,
+        "\"fullscreen\":2,\"fullscreenClient\":2",
+        "internal fullscreen activewindow JSON",
+    );
+
+    // Keep client (-1) and clear only the internal axis.
+    dispatch(&format!(
+        "hl.dsp.window.fullscreen_state({{ internal = 0, client = -1, action = \"set\", window = \"{addr_b}\" }})"
+    ));
+    expect_win(&sess, 0, 2, "internal cleared with client kept");
+    beta.wait_toplevel_configure_states(160, 240, &[5, 6, 7, 8, 2, 4], T)
+        .expect("client kept while internal returns to tiled");
+    expect_json(
+        &adapter,
+        "\"fullscreen\":0,\"fullscreenClient\":2",
+        "kept client JSON",
+    );
+
+    // Unset away from the exact requested pair is a no-op.
+    let before = beta.toplevel_configures().len();
+    dispatch(&format!(
+        "hl.dsp.window.fullscreen_state({{ internal = 2, client = 2, action = \"unset\", window = \"{addr_b}\" }})"
+    ));
+    expect_win(&sess, 0, 2, "unset away from pair preserves modes");
+    assert_eq!(beta.toplevel_configures().len(), before);
+
+    // Set/toggle/unset on the exact pair and legacy fullscreenstate pairs.
+    dispatch(&format!(
+        "hl.dsp.window.fullscreen_state({{ internal = 2, client = 2, action = \"set\", window = \"{addr_b}\" }})"
+    ));
+    expect_win(&sess, 2, 2, "set exact pair");
+    beta.wait_toplevel_configure_states(320, 240, &[2, 4], T)
+        .expect("set exact pair configure");
+    dispatch(&format!(
+        "hl.dsp.window.fullscreen_state({{ internal = 2, client = 2, action = \"toggle\", window = \"{addr_b}\" }})"
+    ));
+    expect_win(&sess, 0, 0, "toggle matched pair clears both");
+    beta.wait_toplevel_configure_states(160, 240, &[5, 6, 7, 8, 4], T)
+        .expect("toggle off configure");
+    dispatch(&format!(
+        "hl.dsp.window.fullscreen_state({{ internal = 2, client = 2, action = \"toggle\", window = \"{addr_b}\" }})"
+    ));
+    expect_win(&sess, 2, 2, "toggle unmatched pair sets both");
+    beta.wait_toplevel_configure_states(320, 240, &[2, 4], T)
+        .expect("toggle on configure");
+    dispatch(&format!(
+        "hl.dsp.window.fullscreen_state({{ internal = 2, client = 2, action = \"unset\", window = \"{addr_b}\" }})"
+    ));
+    expect_win(&sess, 0, 0, "unset matched pair clears both");
+    beta.wait_toplevel_configure_states(160, 240, &[5, 6, 7, 8, 4], T)
+        .expect("unset configure");
+    assert_eq!(adapter.dispatch("fullscreenstate 1 2"), "ok");
+    expect_win(&sess, 1, 2, "legacy nonzero internal/client pair");
+    beta.wait_toplevel_configure_states(320, 240, &[2, 4], T)
+        .expect("legacy internal maximized configure");
+    expect_json(
+        &adapter,
+        "\"fullscreen\":1,\"fullscreenClient\":2",
+        "legacy pair JSON",
+    );
+    // Legacy `fullscreenstate` calls the pair action directly: repeating the
+    // active pair clears both axes.
+    assert_eq!(adapter.dispatch("fullscreenstate 1 2"), "ok");
+    expect_win(&sess, 0, 0, "legacy exact pair repeat clears both");
+    beta.wait_toplevel_configure_states(160, 240, &[5, 6, 7, 8, 4], T)
+        .expect("legacy repeat clear configure");
+    assert_eq!(adapter.dispatch("fullscreenstate 0 0"), "ok");
+    expect_win(&sess, 0, 0, "legacy clear");
+    beta.wait_toplevel_configure_states(160, 240, &[5, 6, 7, 8, 4], T)
+        .expect("legacy clear configure");
+
+    // Legacy typed `fullscreen [0|1|2]` uses both-axis single-mode semantics.
+    assert_eq!(adapter.dispatch("fullscreen 1"), "ok");
+    expect_win(&sess, 1, 1, "legacy fullscreen 1 maximized pair");
+    beta.wait_toplevel_configure_states(320, 240, &[1, 4], T)
+        .expect("legacy fullscreen 1 configure");
+    assert_eq!(adapter.dispatch("fullscreen 1 unset"), "ok");
+    expect_win(&sess, 0, 0, "legacy fullscreen 1 unset");
+    beta.wait_toplevel_configure_states(160, 240, &[5, 6, 7, 8, 4], T)
+        .expect("legacy fullscreen unset configure");
+    assert_eq!(adapter.dispatch("fullscreen 2"), "ok");
+    expect_win(&sess, 2, 2, "legacy fullscreen 2 toggle pair");
+    beta.wait_toplevel_configure_states(320, 240, &[2, 4], T)
+        .expect("legacy fullscreen 2 configure");
+    assert_eq!(
+        adapter.dispatch("hl.dsp.window.fullscreen({ layout_aware = false })"),
+        "ok"
+    );
+    expect_win(&sess, 0, 0, "typed fullscreen default mode toggle off");
+    beta.wait_toplevel_configure_states(160, 240, &[5, 6, 7, 8, 4], T)
+        .expect("typed fullscreen default mode configure");
+
+    // Real xdg_toplevel client requests still sync internal + client.
+    beta.set_fullscreen_request();
+    expect_win(&sess, 2, 2, "client set_fullscreen request");
+    beta.wait_toplevel_configure_states(320, 240, &[2, 4], T)
+        .expect("client fullscreen request configure");
+    beta.unset_fullscreen_request();
+    expect_win(&sess, 0, 0, "client unset_fullscreen request");
+    beta.wait_toplevel_configure_states(160, 240, &[5, 6, 7, 8, 4], T)
+        .expect("client unset fullscreen request configure");
+    beta.set_maximized_request();
+    expect_win(&sess, 1, 1, "client set_maximized request");
+    beta.wait_toplevel_configure_states(320, 240, &[1, 4], T)
+        .expect("client maximized request configure");
+    beta.unset_maximized_request();
+    expect_win(&sess, 0, 0, "client unset_maximized request");
+    beta.wait_toplevel_configure_states(160, 240, &[5, 6, 7, 8, 4], T)
+        .expect("client unset maximized request configure");
+
+    // A client request that does not act on its client axis is a pinned no-op
+    // and must not collapse a distinct internal mode.
+    assert_eq!(adapter.dispatch("fullscreenstate 1 0"), "ok");
+    expect_win(&sess, 1, 0, "distinct internal maximized client none");
+    beta.wait_toplevel_configure_states(320, 240, &[4], T)
+        .expect("distinct internal max configure");
+    let before = beta.toplevel_configures().len();
+    beta.unset_fullscreen_request();
+    expect_win(
+        &sess,
+        1,
+        0,
+        "client unfullscreen preserves distinct internal",
+    );
+    beta.wait_toplevel_configure_count(before + 1, T)
+        .expect("no-op unfullscreen configure emitted");
+    let last = beta.toplevel_configures().last().expect("configure");
+    assert_eq!((last.width, last.height), (320, 240));
+    assert_eq!(last.states, vec![4]);
+    let before = beta.toplevel_configures().len();
+    beta.unset_maximized_request();
+    expect_win(&sess, 1, 0, "client unmaximize preserves distinct internal");
+    beta.wait_toplevel_configure_count(before + 1, T)
+        .expect("no-op unmaximize configure emitted");
+    let last = beta.toplevel_configures().last().expect("configure");
+    assert_eq!((last.width, last.height), (320, 240));
+    assert_eq!(last.states, vec![4]);
+    beta.set_maximized_request();
+    expect_win(&sess, 1, 1, "client maximize resyncs both axes");
+    beta.wait_toplevel_configure_states(320, 240, &[1, 4], T)
+        .expect("client resync maximize configure");
+    sess.quit();
+}
+
+#[test]
 fn hypr_ipc_dispatch_fullscreen_state_resize_and_focused_defaults() {
     let sess = SessionProc::launch_wm(1000, 3000, None);
     sess.wait_epoch_running(1, T);
@@ -1451,25 +1686,35 @@ fn hypr_ipc_dispatch_fullscreen_state_resize_and_focused_defaults() {
     wait_authority(
         &sess,
         |_, windows| {
-            windows
-                .iter()
-                .any(|window| window.id == id_b && window.fullscreen == 2)
+            windows.iter().any(|window| {
+                window.id == id_b && window.fullscreen == 0 && window.fullscreen_client == 2
+            })
         },
-        "beta fullscreen via fullscreen_state",
+        "beta client fullscreen via fullscreen_state",
     );
     wait_request_contains(
         &adapter,
         "j/activewindow",
-        "\"fullscreen\":2,\"fullscreenClient\":2",
+        "\"fullscreen\":0,\"fullscreenClient\":2",
         "activewindow fullscreenClient 2",
+    );
+    assert_eq!(adapter.dispatch("fullscreenstate 2 2"), "ok");
+    wait_authority(
+        &sess,
+        |_, windows| {
+            windows.iter().any(|window| {
+                window.id == id_b && window.fullscreen == 2 && window.fullscreen_client == 2
+            })
+        },
+        "beta synced fullscreen via legacy fullscreenstate",
     );
     assert_eq!(adapter.dispatch("fullscreenstate 0 0"), "ok");
     wait_authority(
         &sess,
         |_, windows| {
-            windows
-                .iter()
-                .any(|window| window.id == id_b && window.fullscreen == 0)
+            windows.iter().any(|window| {
+                window.id == id_b && window.fullscreen == 0 && window.fullscreen_client == 0
+            })
         },
         "beta fullscreen cleared via legacy fullscreenstate",
     );
@@ -1482,16 +1727,16 @@ fn hypr_ipc_dispatch_fullscreen_state_resize_and_focused_defaults() {
     wait_authority(
         &sess,
         |_, windows| {
-            windows
-                .iter()
-                .any(|window| window.id == id_b && window.fullscreen == 1)
+            windows.iter().any(|window| {
+                window.id == id_b && window.fullscreen == 0 && window.fullscreen_client == 1
+            })
         },
-        "beta maximized mode flag",
+        "beta client maximized mode flag",
     );
     wait_request_contains(
         &adapter,
         "j/activewindow",
-        "\"fullscreen\":1,\"fullscreenClient\":1",
+        "\"fullscreen\":0,\"fullscreenClient\":1",
         "activewindow maximized mode 1",
     );
     assert_eq!(
@@ -1501,9 +1746,9 @@ fn hypr_ipc_dispatch_fullscreen_state_resize_and_focused_defaults() {
     wait_authority(
         &sess,
         |_, windows| {
-            windows
-                .iter()
-                .any(|window| window.id == id_b && window.fullscreen == 0)
+            windows.iter().any(|window| {
+                window.id == id_b && window.fullscreen == 0 && window.fullscreen_client == 0
+            })
         },
         "beta none via fullscreen_state",
     );
@@ -1559,10 +1804,10 @@ fn hypr_ipc_dispatch_fullscreen_state_resize_and_focused_defaults() {
         "hl.dsp.window.resize({ x = 0, y = 0, relative = true })".to_string(),
         "hl.dsp.window.resize({ x = 1.5, y = 0, relative = true })".to_string(),
         "hl.dsp.window.resize({ x = 2147483648, y = 0, relative = true })".to_string(),
-        "hl.dsp.window.fullscreen_state({ internal = 1, client = 2 })".to_string(),
-        "hl.dsp.window.fullscreen_state({ internal = 0, client = 3 })".to_string(),
-        "fullscreenstate 1 2".to_string(),
-        "fullscreenstate 0 3".to_string(),
+        "hl.dsp.window.fullscreen_state({ internal = 0, client = 2, action = \"bogus\" })"
+            .to_string(),
+        "hl.dsp.window.fullscreen_state({ internal = 0, client = \"2\" })".to_string(),
+        "fullscreenstate 0".to_string(),
         "resizeactive 0 0".to_string(),
         "resizewindowpixel exact 0 10,address:0x1a".to_string(),
         "moveactive 10".to_string(),
@@ -4765,21 +5010,21 @@ fn hyprctl_reports_authority_pids_config_keymap_devices_and_fullscreen_modes() {
         );
         wait_authority(
             &sess,
-            |_, windows| windows[0].fullscreen == expected as u8,
-            "fullscreen mode applied",
+            |_, windows| {
+                windows[0].fullscreen == 0 && windows[0].fullscreen_client == expected as u8
+            },
+            "fullscreen client mode applied",
         );
         let active = wait_request_contains(
             &adapter,
             "j/activewindow",
-            &format!("\"fullscreen\":{expected},\"fullscreenClient\":{expected}"),
+            &format!("\"fullscreen\":0,\"fullscreenClient\":{expected}"),
             "activewindow fullscreen mode",
         );
         assert!(active.contains(&format!("\"pid\":{test_pid}")), "{active}");
         let clients = adapter.request("j/clients", false);
         assert!(
-            clients.contains(&format!(
-                "\"fullscreen\":{expected},\"fullscreenClient\":{expected}"
-            )),
+            clients.contains(&format!("\"fullscreen\":0,\"fullscreenClient\":{expected}")),
             "clients fullscreen mode {expected}: {clients}"
         );
     }
@@ -6574,7 +6819,7 @@ fn selector_authority_state(locked: bool) -> String {
     let app_c = hex_lower(b"other");
     let title_c = hex_lower(b"Other");
     format!(
-        "ok\nv=1\nsession_id=0123456789abcdef\npid=1000\nwl_socket=wayland-0\nsession_time=1700000000\noutput_name=HEADLESS-1\noutput_width=320\noutput_height=240\noutput_scale=1\nwm=1\nworkspace=1\nworkspace_count=1\nworkspace_entry=1,1,3\nfocus_key=1:11\nfocus_app_hex=\nfocus_title_hex=\npointer_x=-1\npointer_y=-1\nlocked={}\nlock_phase={}\ndpms_status=1\nbackend=error\nwm_layout=dwindle\nwm_gaps_in=0\nwm_gaps_out=0\nwm_border_size=0\ndecoration_rounding=0\nanimations_enabled=0\ndecoration_blur=0\ndecoration_shadow=0\nmisc_disable_autoreload=1\ndebug_suppress_errors=0\nkeymap_layout=us\nkeymap_variant=\nusable_area=0,0,320,240\nwindow=1:10,1,0,0,160,240,0,1,{app_a},{title_a}\nwindow_meta=1:10,26,0,0\nwindow_tags=1:10,portal\nwindow_pin=1:10,0\nwindow_pid=1:10,77\nwindow=1:11,1,0,0,160,240,1,1,{app_b},{title_b}\nwindow_meta=1:11,27,1,0\nwindow_tags=1:11,terminal*\nwindow_pin=1:11,0\nwindow_pid=1:11,78\nwindow=1:12,1,0,0,160,240,0,1,{app_c},{title_c}\nwindow_meta=1:12,28,0,0\nwindow_pin=1:12,0\nwindow_pid=1:12,79\nwindows_total=3\nwindows_emitted=3\ntruncated=0\nend\n",
+        "ok\nv=1\nsession_id=0123456789abcdef\npid=1000\nwl_socket=wayland-0\nsession_time=1700000000\noutput_name=HEADLESS-1\noutput_width=320\noutput_height=240\noutput_scale=1\nwm=1\nworkspace=1\nworkspace_count=1\nworkspace_entry=1,1,3\nfocus_key=1:11\nfocus_app_hex=\nfocus_title_hex=\npointer_x=-1\npointer_y=-1\nlocked={}\nlock_phase={}\ndpms_status=1\nbackend=error\nwm_layout=dwindle\nwm_gaps_in=0\nwm_gaps_out=0\nwm_border_size=0\ndecoration_rounding=0\nanimations_enabled=0\ndecoration_blur=0\ndecoration_shadow=0\nmisc_disable_autoreload=1\ndebug_suppress_errors=0\nkeymap_layout=us\nkeymap_variant=\nusable_area=0,0,320,240\nwindow=1:10,1,0,0,160,240,0,1,{app_a},{title_a}\nwindow_meta=1:10,26,0,0,0\nwindow_tags=1:10,portal\nwindow_pin=1:10,0\nwindow_pid=1:10,77\nwindow=1:11,1,0,0,160,240,1,1,{app_b},{title_b}\nwindow_meta=1:11,27,1,0,0\nwindow_tags=1:11,terminal*\nwindow_pin=1:11,0\nwindow_pid=1:11,78\nwindow=1:12,1,0,0,160,240,0,1,{app_c},{title_c}\nwindow_meta=1:12,28,0,0,0\nwindow_pin=1:12,0\nwindow_pid=1:12,79\nwindows_total=3\nwindows_emitted=3\ntruncated=0\nend\n",
         u8::from(locked),
         if locked { "locked" } else { "unlocked" },
     )
@@ -6594,7 +6839,7 @@ fn full_window_set_authority_state(locked: bool) -> String {
         let focused = u8::from(id == 1);
         let pid = id + 100;
         state.push_str(&format!(
-            "window=1:{id},1,0,0,160,240,{focused},1,{app},{title}\nwindow_meta=1:{id},{id},0,0\nwindow_pid=1:{id},{pid}\n"
+            "window=1:{id},1,0,0,160,240,{focused},1,{app},{title}\nwindow_meta=1:{id},{id},0,0,0\nwindow_pid=1:{id},{pid}\n"
         ));
     }
     state.push_str("windows_total=32\nwindows_emitted=32\ntruncated=0\nend\n");

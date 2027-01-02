@@ -22279,3 +22279,49 @@ no host devices, no Python). Artifacts are fresh under `lab/artifacts/`.
 - **Non-claims.** No code/test change; no full differential parity, Xwayland,
   visual/performance certification or physical hardware claim; comparison
   reference/harness images unchanged.
+
+## D319 — Complete pinned Q54 fullscreen_state with dual internal/client authority modes
+
+- **Implementation evidence.** `src/core/wm.rs` adds independent
+  `WindowMeta.client_fullscreen`, `FullscreenStateAction` and
+  `WmCommand::SetFullscreenState`/`Wm::set_fullscreen_state`; layout uses the
+  internal mode and xdg configure/JSON use the client mode. `src/session/wm.rs`
+  configures client states from `client_fullscreen` while geometry/tiled state
+  comes from the internal mode; client `set_fullscreen`/`set_maximized` follow
+  pinned no-op/sync semantics. `src/session/control.rs` adds
+  `omarchy-set-fullscreen-state`; `src/session/status.rs` emits the five-field
+  `window_meta`; `src/compat_adapter/state.rs` and
+  `src/compat_adapter/hypr_ipc.rs` parse/emit the distinct modes and accept the
+  complete Q54 table (`internal`, `client`, `action`, `layout_aware`, `window`)
+  plus legacy `fullscreenstate`/`fullscreen`. Genuine consolidations
+  (`BindingAction::is_native`, `apply_scene_layers`, `seat_binding`,
+  `live_tracked_pointer`, `report_keymap`, `wm_configure_target`,
+  `pending_fullscreen_mode`, `rect_contains`, `destroy_located`, shared
+  snapshot copy/fill helpers) kept the authority at 53,291/53,300 and adapter
+  at 13,796/13,800.
+- **Tests added/updated.** Core:
+  `dual_fullscreen_modes_internal_layout_client_state_and_actions`. Adapter:
+  `fullscreen_state_distinct_modes_configure_json_and_actions` and updated
+  parsing/action tests. Integration:
+  `omarchy_fullscreen_state_command_controls_internal_and_client` and updated
+  wire/working-day/usability/lua-court fixtures.
+- **Verification (bounded lab).** `./lab/run fmt` PASS (`fmt-1798893340`);
+  focused (`shell-1798893351`) 150 passed / 0 failed across architecture
+  budget, authority boundary, foreign_toplevel, hypr_ipc_adapter,
+  hyprland_mapping, omarchy_commands, wm, xdg_activation and the new WM unit;
+  full `./lab/run test` (`test-1798893408`) 1,338 passed / 0 failed / 61
+  ignored; `./lab/run budget` (`budget-1798893544`) `budget_verdict=PASS`:
+  authority 53,291/53,300, renderer 2,399/2,400, nested presenter 1,339/1,365,
+  adapter Rust 13,796/13,800, Lua shim 2,343/2,345, deployment 73,999/74,050,
+  client presentation 3,174/3,300, authority stripped 4,392,576/4,700,000 B,
+  Lua adapter 1,081,408/1,220,000 B, Hypr adapter 675,192/695,800 B, deployment
+  stripped 6,149,176/6,650,000 B, ready RSS 5,544/6,656 KiB, idle 0 ns / 0
+  context switches; consumer audit (`shell-1798893787`) PASS rows=107
+  citations=188 content_matches=107 citation_matches=188 evidence_symbols=56
+  uncovered_dynamic=0 uncovered_companion=0; Q54 inventory row moved
+  Partial -> Implemented.
+- **Non-claims.** `layout_aware` is accepted/validated as a no-op because Pikes
+  has one fullscreen handler; no Lua window-object `fullscreen_client` property;
+  no fresh live deployment/oracle/comparison run or differential parity claim;
+  heavy ignored `working_day_court` not re-run to completion (subagent observed
+  a pre-existing unrelated D210 malformed-eval failure at line 9419).

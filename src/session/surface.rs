@@ -2193,12 +2193,7 @@ impl SessionState {
             self.deny_popup_grab(key);
             return Ok(());
         }
-        let seat = self
-            .seat_bindings
-            .iter()
-            .find(|(id, _, _)| *id == seat_id)
-            .map(|(_, owner, token)| (*owner, *token));
-        let Some((seat_owner, seat_token)) = seat else {
+        let Some((seat_owner, seat_token)) = self.seat_binding(&seat_id) else {
             self.deny_popup_grab(key);
             return Ok(());
         };

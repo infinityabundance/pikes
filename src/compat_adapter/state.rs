@@ -55,8 +55,10 @@ pub struct WindowEntry {
     pub app_id: String,
     pub title: String,
     pub floating: bool,
-    /// Hyprland fullscreen mode: 0 none, 1 maximized, 2 fullscreen.
+    /// Hyprland internal layout fullscreen mode: 0 none, 1 maximized, 2 fullscreen.
     pub fullscreen: u8,
+    /// Hyprland client xdg fullscreen mode: 0 none, 1 maximized, 2 fullscreen.
+    pub fullscreen_client: u8,
     pub pinned: bool,
     /// Verified peer process id for the owning connection (0 unknown).
     pub pid: u32,
@@ -1228,6 +1230,7 @@ fn parse_state_response_inner(response: &str) -> Result<Snapshot, StateError> {
                     title,
                     floating: false,
                     fullscreen: 0,
+                    fullscreen_client: 0,
                     pinned: false,
                     pid: 0,
                     tags: Vec::new(),
@@ -1241,7 +1244,7 @@ fn parse_state_response_inner(response: &str) -> Result<Snapshot, StateError> {
                 let Some((pending_key, index)) = pending_meta.take() else {
                     return Err(StateError::fixed("window_meta without window"));
                 };
-                let fields = split_fields(value, 4, "window_meta")?;
+                let fields = split_fields(value, 5, "window_meta")?;
                 if fields[0] != pending_key {
                     return Err(StateError::fixed("window_meta key mismatch"));
                 }
@@ -1253,6 +1256,8 @@ fn parse_state_response_inner(response: &str) -> Result<Snapshot, StateError> {
                 window.id = id;
                 window.floating = parse_bool01(fields[2], "window floating")?;
                 window.fullscreen = parse_u32_digits(fields[3], 2, "window fullscreen mode")? as u8;
+                window.fullscreen_client =
+                    parse_u32_digits(fields[4], 2, "window fullscreen client mode")? as u8;
                 post_meta = Some(index);
             }
             "window_tags" => {

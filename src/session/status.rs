@@ -356,7 +356,11 @@ impl SessionState {
                 let id = self.window_id_for(*key).unwrap_or(0);
                 let floating = u8::from(self.wm.is_floating(*key));
                 let fs = self.wm.fullscreen_mode(*key) as u8;
-                let _ = writeln!(scratch, "window_meta={c}:{s},{id},{floating},{fs}");
+                let fs_client = self.wm.client_fullscreen_mode(*key) as u8;
+                let _ = writeln!(
+                    scratch,
+                    "window_meta={c}:{s},{id},{floating},{fs},{fs_client}"
+                );
                 let tags = self.wm.window_tags(*key);
                 if !tags.is_empty() {
                     let _ = write!(scratch, "window_tags={}:{}", key.connection.0, key.surface);

@@ -959,15 +959,7 @@ impl AdapterBridge {
         let native = ready
             .records
             .iter()
-            .filter(|r| {
-                matches!(
-                    r.action,
-                    BindingAction::Native(_)
-                        | BindingAction::NativeSequence(_)
-                        | BindingAction::WindowDrag
-                        | BindingAction::WindowResize
-                )
-            })
+            .filter(|r| r.action.is_native())
             .count();
         let aliases = ready
             .records
@@ -2102,15 +2094,7 @@ impl SessionState {
         let Some((action, options)) = self.adapter.match_binding(keycode, depressed) else {
             return false;
         };
-        if options & BINDING_OPTION_LOCKED == 0
-            || matches!(
-                action,
-                BindingAction::Native(_)
-                    | BindingAction::NativeSequence(_)
-                    | BindingAction::WindowDrag
-                    | BindingAction::WindowResize
-            )
-        {
+        if options & BINDING_OPTION_LOCKED == 0 || action.is_native() {
             return false;
         }
         self.dispatch_matched_binding(keycode, depressed, action, options, true)
@@ -2144,13 +2128,7 @@ impl SessionState {
             };
             if options & BINDING_OPTION_REPEATING == 0
                 || (locked && options & BINDING_OPTION_LOCKED == 0)
-                || matches!(
-                    action,
-                    BindingAction::Native(_)
-                        | BindingAction::NativeSequence(_)
-                        | BindingAction::WindowDrag
-                        | BindingAction::WindowResize
-                )
+                || action.is_native()
             {
                 self.adapter
                     .repeat

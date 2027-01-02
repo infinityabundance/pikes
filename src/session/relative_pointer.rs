@@ -60,7 +60,7 @@ use wayland_protocols::wp::relative_pointer::zv1::server::zwp_relative_pointer_v
     self, ZwpRelativePointerV1,
 };
 
-use super::{connection_capacity_allowed, resource_alive_for_client, SessionState};
+use super::{connection_capacity_allowed, SessionState};
 use crate::core::ConnectionId;
 
 pub(super) const RELATIVE_POINTER_MANAGER_VERSION: u32 = 1;
@@ -130,14 +130,7 @@ impl SessionState {
         client: &Client,
         connection: ConnectionId,
     ) {
-        if !relative.is_alive() || !resource_alive_for_client(pointer, client) {
-            return;
-        }
-        if !self
-            .pointers
-            .iter()
-            .any(|record| record.id == pointer.id() && record.connection == connection)
-        {
+        if !relative.is_alive() || !self.live_tracked_pointer(pointer, client, connection) {
             return;
         }
         if !connection_capacity_allowed(

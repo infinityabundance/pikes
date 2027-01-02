@@ -526,6 +526,20 @@ impl SessionState {
         self.sync_layer_input();
     }
 
+    fn wm_configure_target(
+        &self,
+        wm: &Wm,
+        key: SurfaceKey,
+        output: TileRect,
+        area: TileRect,
+    ) -> Option<(u32, u32, bool)> {
+        let rect = wm
+            .rect_for(key, output, area)
+            .filter(|rect| !rect.is_empty())?;
+        let tiled = wm.fullscreen_mode(key) == FullscreenMode::None && !wm.is_floating(key);
+        Some((rect.width, rect.height, tiled))
+    }
+
     pub(super) fn wm_sync_configures(&mut self) {
         if !self.config.wm_enabled {
             return;
@@ -534,19 +548,11 @@ impl SessionState {
         let (output, area) = self.wm_geometry();
         let mut desired = Vec::new();
         for key in self.wm.visible_windows() {
-            if let Some(rect) = self.wm.rect_for(key, output, area) {
-                if !rect.is_empty() {
-                    let fullscreen = self.wm.fullscreen_mode(key);
-                    let tiled = fullscreen == FullscreenMode::None && !self.wm.is_floating(key);
-                    desired.push((
-                        key,
-                        rect.width,
-                        rect.height,
-                        focus == Some(key),
-                        fullscreen,
-                        tiled,
-                    ));
-                }
+            if let Some((width, height, tiled)) =
+                self.wm_configure_target(&self.wm, key, output, area)
+            {
+                let fullscreen = self.wm.client_fullscreen_mode(key);
+                desired.push((key, width, height, focus == Some(key), fullscreen, tiled));
             }
         }
         for (key, width, height, active, fullscreen, tiled) in desired {
@@ -1936,15 +1942,21 @@ impl SessionState {
         self.discard_pending_map(pending);
     }
 
-    fn wm_pending_mode(&self, key: SurfaceKey) -> FullscreenMode {
-        let Some(id) = self.surfaces.get(&key).map(|surface| surface.id()) else {
-            return FullscreenMode::None;
-        };
-        match self.xdg_records.get(&id).map(|record| record.pending_mode) {
-            Some(1) => FullscreenMode::Maximized,
-            Some(2) => FullscreenMode::Fullscreen,
+    fn pending_fullscreen_mode(raw: u8) -> FullscreenMode {
+        match raw {
+            1 => FullscreenMode::Maximized,
+            2 => FullscreenMode::Fullscreen,
             _ => FullscreenMode::None,
         }
+    }
+
+    fn wm_pending_mode(&self, key: SurfaceKey) -> FullscreenMode {
+        self.surfaces
+            .get(&key)
+            .and_then(|surface| self.xdg_records.get(&surface.id()))
+            .map_or(FullscreenMode::None, |record| {
+                Self::pending_fullscreen_mode(record.pending_mode)
+            })
     }
 
     fn wm_take_pending_mode(&mut self, key: SurfaceKey) -> FullscreenMode {
@@ -1954,11 +1966,7 @@ impl SessionState {
         let Some(record) = self.xdg_records.get_mut(&id) else {
             return FullscreenMode::None;
         };
-        let mode = match record.pending_mode {
-            1 => FullscreenMode::Maximized,
-            2 => FullscreenMode::Fullscreen,
-            _ => FullscreenMode::None,
-        };
+        let mode = Self::pending_fullscreen_mode(record.pending_mode);
         record.pending_mode = 0;
         mode
     }
@@ -1988,11 +1996,11 @@ impl SessionState {
     fn wm_client_mode(&self, key: SurfaceKey) -> FullscreenMode {
         if let Some(pending) = self.pending_target.as_ref() {
             if pending.wm.contains(key) {
-                return pending.wm.fullscreen_mode(key);
+                return pending.wm.client_fullscreen_mode(key);
             }
         }
         if self.wm.contains(key) {
-            return self.wm.fullscreen_mode(key);
+            return self.wm.client_fullscreen_mode(key);
         }
         self.wm_pending_mode(key)
     }
@@ -2007,15 +2015,10 @@ impl SessionState {
     fn wm_configure_for_key(&mut self, key: SurfaceKey) -> bool {
         if self.wm.contains(key) {
             let (output, area) = self.wm_geometry();
-            let fullscreen = self.wm.fullscreen_mode(key);
-            let (width, height, tiled) = match self.wm.rect_for(key, output, area) {
-                Some(rect) if !rect.is_empty() => (
-                    rect.width,
-                    rect.height,
-                    fullscreen == FullscreenMode::None && !self.wm.is_floating(key),
-                ),
-                _ => (0, 0, false),
-            };
+            let (width, height, tiled) = self
+                .wm_configure_target(&self.wm, key, output, area)
+                .unwrap_or((0, 0, false));
+            let fullscreen = self.wm.client_fullscreen_mode(key);
             return self.wm_send_configure(
                 key,
                 width,
@@ -2028,11 +2031,11 @@ impl SessionState {
         self.wm_send_configure(key, 0, 0, false, self.wm_pending_mode(key), false)
     }
 
-    /// Apply a client-requested mode through the shared reducer when it changes
-    /// authoritative state, then guarantee the xdg-shell configure response
-    /// for repeated, policy-rejected, pre-map and locked requests without
-    /// bypassing lock isolation.
-    fn wm_client_set_mode(&mut self, key: SurfaceKey, mode: FullscreenMode) {
+    /// Apply a client-requested mode through the shared reducer when the
+    /// pinned request changes the pair, then guarantee the xdg-shell configure
+    /// response for repeated, policy-rejected, no-op, pre-map and locked
+    /// requests without bypassing lock isolation.
+    fn wm_client_set_mode(&mut self, key: SurfaceKey, mode: Option<FullscreenMode>) {
         let tracked = self.wm.contains(key)
             || self
                 .pending_target
@@ -2040,11 +2043,9 @@ impl SessionState {
                 .is_some_and(|pending| pending.wm.contains(key));
         let locked = self.core.lock_active;
         if !tracked {
-            if self.config.wm_enabled && !locked {
-                let Some(id) = self.surfaces.get(&key).map(|surface| surface.id()) else {
-                    return;
-                };
-                if let Some(record) = self.xdg_records.get_mut(&id) {
+            if let (Some(mode), true) = (mode, self.config.wm_enabled && !locked) {
+                let id = self.surfaces.get(&key).map(|surface| surface.id());
+                if let Some(record) = id.and_then(|id| self.xdg_records.get_mut(&id)) {
                     record.pending_mode = mode as u8;
                 }
             }
@@ -2052,7 +2053,7 @@ impl SessionState {
             return;
         }
         let before = self.wm_configure_serial(key);
-        if self.config.wm_enabled && !locked && self.wm_client_mode(key) != mode {
+        if let (Some(mode), true) = (mode, self.config.wm_enabled && !locked) {
             self.wm_handle_command(WmCommand::SetFullscreenMode {
                 window: Some(key),
                 mode,
@@ -2064,16 +2065,15 @@ impl SessionState {
     }
 
     /// Client-requested `xdg_toplevel.set_fullscreen`/`unset_fullscreen` mapped
-    /// onto the shared reducer; unfullscreen preserves a maximized mode and
-    /// every request still receives an xdg-shell configure response.
+    /// onto the pinned synced pair: `set` always requests fullscreen on both
+    /// axes, `unset` acts only when the client axis is fullscreen, and every
+    /// request still receives an xdg-shell configure response.
     pub(super) fn wm_client_set_fullscreen(&mut self, key: SurfaceKey, fullscreen: bool) {
         let current = self.wm_client_mode(key);
-        let mode = if fullscreen {
-            FullscreenMode::Fullscreen
-        } else if current == FullscreenMode::Fullscreen {
-            FullscreenMode::None
-        } else {
-            current
+        let mode = match (fullscreen, current) {
+            (true, _) => Some(FullscreenMode::Fullscreen),
+            (false, FullscreenMode::Fullscreen) => Some(FullscreenMode::None),
+            _ => None,
         };
         self.wm_client_set_mode(key, mode);
     }
@@ -2085,16 +2085,11 @@ impl SessionState {
     /// configure response.
     pub(super) fn wm_client_set_maximized(&mut self, key: SurfaceKey, maximized: bool) {
         let current = self.wm_client_mode(key);
-        let mode = if maximized {
-            if current == FullscreenMode::None {
-                FullscreenMode::Maximized
-            } else {
-                current
-            }
-        } else if current == FullscreenMode::Maximized {
-            FullscreenMode::None
-        } else {
-            current
+        let mode = match (maximized, current) {
+            (true, FullscreenMode::Fullscreen) => None,
+            (true, _) => Some(FullscreenMode::Maximized),
+            (false, FullscreenMode::Maximized) => Some(FullscreenMode::None),
+            _ => None,
         };
         self.wm_client_set_mode(key, mode);
     }

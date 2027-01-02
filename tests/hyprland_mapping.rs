@@ -455,7 +455,7 @@ fn window_meta_by_title(sess: &SessionProc, title: &str) -> (u64, bool) {
             .and_then(|line| line.strip_prefix("window_meta="))
             .expect("window_meta follows window line");
         let meta_fields: Vec<&str> = meta.split(',').collect();
-        assert_eq!(meta_fields.len(), 4);
+        assert_eq!(meta_fields.len(), 5);
         let id = meta_fields[1]
             .parse::<u64>()
             .unwrap_or_else(|_| panic!("bad window id in {meta:?}"));

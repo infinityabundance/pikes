@@ -24346,3 +24346,82 @@ Omarchy edit, no diagnose schema change (`field_count=76`), no minification.
   Xwayland/legacy DISPLAY fabrication; single TCG run is not latency/performance
   certification; reference/harness images were not rebuilt (candidate only
   changed); no physical GPU/DRM/seat claim.
+
+## D319 — Complete pinned Q54 fullscreen_state with dual internal/client authority modes
+
+- **Decision.** Implement the pinned Hyprland 0.57.2 `hl.dsp.window.fullscreen_state`
+  contract (`LuaBindingsDispatchers.cpp:533-564`, `hlWindowFullscreenState`
+  `:708-792`), the legacy `fullscreenstate <internal> <client>` pair and the
+  legacy typed `fullscreen` form by modelling the internal layout mode and the
+  client xdg mode independently in the authority. `ConfigActions::fullscreenWindow`
+  (`src/config/shared/actions/ConfigActions.cpp:354-380`) keeps `-1` axes,
+  clamps others to `0..=2`, clears both axes when the clamped past pair equals
+  the requested pair, disables sync for the operation, and otherwise applies
+  the requested axes; `FullscreenController::setFullscreenMode`
+  (`FullscreenController.cpp:293-425`) and `CWindow::requestClientFullscreen`
+  (`Window.cpp:857-910`) define the client-request and sync behaviour.
+  `Commands.cpp:480-527` distinguishes `fullscreen` (internal) from
+  `fullscreenClient` (client) in JSON and plain output.
+- **Authority.** `WindowMeta` now carries `fullscreen` (internal layout mode)
+  and `client_fullscreen` (client xdg mode). `FullscreenStateAction`
+  (`Toggle`/`Set`/`Unset`) and `WmCommand::SetFullscreenState` route through
+  one `Wm::set_fullscreen_state` reducer implementing the pinned raw-pair
+  comparison, keep/clamp, past-equals-new clearing and action gating. Layout,
+  geometry, stacking, focus takeover, map policy and visibility continue to use
+  the internal mode; xdg-toplevel configure states and the `fullscreenClient`
+  wire use the client mode. Existing single-mode commands and toggles sync both
+  axes; client `set_fullscreen`/`set_maximized` requests follow pinned
+  `requestClientFullscreen`, preserving distinct internal state on no-op client
+  requests. `control.rs` adds one bounded `omarchy-set-fullscreen-state WINDOW_ID
+  INTERNAL CLIENT toggle|set|unset` command; the authority->adapter state wire
+  is `window_meta=<key>,<id>,<floating>,<internal>,<client>` (strict five
+  fields).
+- **Adapter.** `state.rs` parses the strict five-field `window_meta` and exposes
+  `WindowEntry.fullscreen_client`; `hypr_ipc.rs` emits distinct `fullscreen`
+  and `fullscreenClient` in JSON and plain `activewindow`/`clients`.
+  `hl.dsp.window.fullscreen_state` now accepts required checked integer
+  `internal`/`client`, optional `action` (`toggle`/`set`/`unset`, default
+  `set`), optional boolean `layout_aware` (validated; Pikes has one fullscreen
+  handler, so no layout-specific split exists) and optional window selector
+  (focused default). Legacy `fullscreenstate` uses the same atomic pair path;
+  legacy `fullscreen [0|1|2] [toggle|set|unset]` uses pinned single-mode
+  semantics. `hl.dsp.window.fullscreen` accepts the pinned optional
+  `mode`/`action`/`layout_aware`/`window` fields.
+- **Consolidation for budget.** To fund the authority/adapter growth without
+  compressing code or moving logic across measured boundaries: shared
+  `BindingAction::is_native`, `SessionCore::apply_scene_layers`,
+  `SessionState::seat_binding`/`live_tracked_pointer`/`report_keymap`,
+  `SessionState::wm_configure_target`/`pending_fullscreen_mode`,
+  `Wm::rect_contains`, `SurfaceObjectTable::destroy_located`, a shared
+  snapshot copy/fill closure and `solid_storage` reuse replaced duplicated
+  copies of the same logic. No behaviour changes intended.
+- **Acceptance.** New unit/integration coverage:
+  `core::wm::tests::dual_fullscreen_modes_internal_layout_client_state_and_actions`,
+  `tests/hypr_ipc_adapter.rs::fullscreen_state_distinct_modes_configure_json_and_actions`,
+  `tests/omarchy_commands.rs::omarchy_fullscreen_state_command_controls_internal_and_client`,
+  plus updated state-wire fixtures and the pinned working-day script scenario
+  (`internal=0, client=2` now leaves the internal layout tiled while the
+  client xdg state becomes fullscreen, matching pinned Hyprland). Fresh bounded
+  lab: fmt PASS (`fmt-1798893340`); focused (`shell-1798893351`) architecture
+  budget 6/0, authority boundary 15/0, foreign_toplevel 8/0, hypr_ipc_adapter
+  59/0, hyprland_mapping 6/0, omarchy_commands 16/0, wm 33/0, xdg_activation
+  7/0 and the new core WM unit 1/0; full `./lab/run test` (`test-1798893408`)
+  1,338 passed / 0 failed / 61 ignored; budget (`budget-1798893544`)
+  `budget_verdict=PASS`: authority 53,291/53,300, renderer 2,399/2,400,
+  nested presenter 1,339/1,365, adapter Rust 13,796/13,800, Lua shim
+  2,343/2,345, deployment 73,999/74,050, client presentation 3,174/3,300,
+  authority stripped 4,392,576/4,700,000 B, Lua adapter 1,081,408/1,220,000 B,
+  Hypr adapter 675,192/695,800 B, deployment stripped 6,149,176/6,650,000 B,
+  ready RSS 5,544/6,656 KiB, idle 0/0; consumer audit (`shell-1798893787`)
+  PASS rows=107 citations=188 content_matches=107 citation_matches=188
+  evidence_symbols=56 uncovered 0/0; Q54 reclassified Partial -> Implemented in
+  the inventory with that note.
+- **Non-claims.** `layout_aware` is validated but Pikes has no separate
+  layout-managed fullscreen handler (dwindle/scrolling both use the single
+  default handler); Lua window-object `fullscreen_client` property/events are
+  not added; no differential oracle/comparison refresh, Verified parity, live
+  deployment refresh or physical/visual claim. Heavy ignored
+  `working_day_court` is not part of the default suite; a subagent run observed
+  a pre-existing failure at the unrelated D210 malformed-eval assertion
+  (`tests/working_day_court.rs:9419`) before reaching the D319 scenario, not
+  fixed here.

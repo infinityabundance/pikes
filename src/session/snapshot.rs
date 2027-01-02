@@ -355,12 +355,12 @@ impl SessionState {
                 if live_bytes.saturating_add(snap_len as u64) > budget_bytes {
                     return Err("aggregate snapshot budget exceeded");
                 }
-                let copied = if snapshots_in_memory {
+                let copy_rows = || {
                     let mut snap = vec![0u8; snap_len];
                     // SAFETY: `ptr` is valid for `len` bytes for the duration of
-                    // this closure (Smithay contract) and the source bounds were
-                    // checked above; `snap` is a distinct allocation of snap_len
-                    // bytes; volatile accesses allow concurrent client mutation.
+                    // this closure (Smithay contract), source bounds were checked
+                    // above and `snap` is a distinct allocation of snap_len bytes;
+                    // volatile accesses allow concurrent client mutation.
                     unsafe {
                         copy_rows_volatile(
                             ptr,
@@ -371,7 +371,10 @@ impl SessionState {
                             height as usize,
                         );
                     }
-                    CopiedSnapshot::Memory(snap)
+                    snap
+                };
+                let copied = if snapshots_in_memory {
+                    CopiedSnapshot::Memory(copy_rows())
                 } else if transport == SnapshotTransport::Arena {
                     let Some(arena) = self.arena.as_mut() else {
                         return Err("snapshot arena missing");
@@ -411,19 +414,7 @@ impl SessionState {
                         snap_len,
                     )?)
                 } else {
-                    let mut snap = vec![0u8; snap_len];
-                    // SAFETY: same validated bounds as above; distinct Vec.
-                    unsafe {
-                        copy_rows_volatile(
-                            ptr,
-                            snap.as_mut_ptr(),
-                            offset,
-                            stride,
-                            row,
-                            height as usize,
-                        );
-                    }
-                    CopiedSnapshot::Copy(snap)
+                    CopiedSnapshot::Copy(copy_rows())
                 };
                 Ok((copied, width, height, format))
             },
@@ -731,17 +722,16 @@ impl SessionState {
         let row = (width as usize)
             .checked_mul(4)
             .ok_or_else(|| "internal row overflow".to_string())?;
-        if self.config.in_process_presenter {
-            let mut pixels = vec![0u8; len];
+        let fill_solid = |mut pixels: Vec<u8>| {
             for chunk in pixels.as_chunks_mut::<4>().0 {
                 chunk.copy_from_slice(&color);
             }
-            Ok(SnapshotStorage::Memory(pixels))
+            pixels
+        };
+        if self.config.in_process_presenter {
+            Ok(SnapshotStorage::Memory(fill_solid(vec![0u8; len])))
         } else if self.config.snapshot_transport == SnapshotTransport::Arena {
-            let mut row_pixels = vec![0u8; row];
-            for chunk in row_pixels.as_chunks_mut::<4>().0 {
-                chunk.copy_from_slice(&color);
-            }
+            let row_pixels = fill_solid(vec![0u8; row]);
             let Some(arena) = self.arena.as_mut() else {
                 return Err("snapshot arena missing".to_string());
             };
@@ -771,10 +761,7 @@ impl SessionState {
             let chunk_len = row
                 .checked_mul(chunk_rows)
                 .ok_or_else(|| "internal chunk overflow".to_string())?;
-            let mut chunk = vec![0u8; chunk_len];
-            for pixel in chunk.as_chunks_mut::<4>().0 {
-                pixel.copy_from_slice(&color);
-            }
+            let chunk = fill_solid(vec![0u8; chunk_len]);
             let fd = memfd_create(
                 "pikes-solid-snapshot",
                 MemfdFlags::CLOEXEC | MemfdFlags::ALLOW_SEALING,

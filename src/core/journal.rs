@@ -24,69 +24,49 @@ pub const JOURNAL_CAPACITY: usize = 128;
 /// Maximum number of records returned by one snapshot read.
 pub const MAX_SNAPSHOT_RECORDS: usize = 64;
 
-macro_rules! journal_kinds {
-    ($($variant:ident => $label:literal,)*) => {
-        /// Closed set of journal event kinds. Adding a variant is a schema change.
-        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-        #[repr(u8)]
-        pub enum JournalKind {
-            $($variant,)*
-        }
-
-        impl JournalKind {
-            /// Bounded static label used by the control-socket snapshot formatter.
-            #[inline(never)]
-            pub fn label(self) -> &'static str {
-                match self {
-                    $(Self::$variant => $label,)*
-                }
-            }
-
-            pub const ALL: &'static [JournalKind] = &[$(Self::$variant,)*];
-        }
-    };
-}
-
-journal_kinds! {
-    ClientConnected => "client_connected",
-    ClientDisconnected => "client_disconnected",
-    WorkerSpawnScheduled => "worker_spawn_scheduled",
-    WorkerSpawned => "worker_spawned",
-    WorkerSpawnFailed => "worker_spawn_failed",
-    WorkerSpawnRefused => "worker_spawn_refused",
-    WorkerReady => "worker_ready",
-    WorkerFailed => "worker_failed",
-    WorkerRetired => "worker_retired",
-    EpochAdvanced => "epoch_advanced",
-    RestorationStarted => "restoration_started",
-    RestorationCompleted => "restoration_completed",
-    OutputEstablishFailed => "output_establish_failed",
-    OutputInvalidated => "output_invalidated",
-    StaleRejected => "stale_rejected",
-    DuplicateIgnored => "duplicate_ignored",
-    SnapshotRejected => "snapshot_rejected",
-    SnapshotBudgetRefused => "snapshot_budget_refused",
-    CommitRejected => "commit_rejected",
-    IpcRejected => "ipc_rejected",
-    OutboundQueueFull => "outbound_queue_full",
-    OutboundQueueDropped => "outbound_queue_dropped",
-    WorkerFaultInjected => "worker_fault_injected",
-    FaultReleased => "fault_released",
-    InputFocusChanged => "input_focus_changed",
-    InputInjection => "input_injection",
-    InputRejected => "input_rejected",
-    InputSource => "input_source",
-    SeatLifecycle => "seat_lifecycle",
-    WmSceneTransaction => "wm_scene_transaction",
-    SessionLock => "session_lock",
-    PresenterFallback => "presenter_fallback",
-    ControlTransaction => "control_transaction",
-    ControlRollback => "control_rollback",
-    ControlTransactionPresented => "control_transaction_presented",
-    ControlTransactionPresentationSuperseded => "control_transaction_presentation_superseded",
-    BindingTable => "binding_table",
-    Capture => "capture",
-    AgentInput => "agent_input",
+label_enum! {
+    /// Closed set of journal event kinds. Adding a variant is a schema change.
+    pub enum JournalKind {
+        ClientConnected => "client_connected",
+        ClientDisconnected => "client_disconnected",
+        WorkerSpawnScheduled => "worker_spawn_scheduled",
+        WorkerSpawned => "worker_spawned",
+        WorkerSpawnFailed => "worker_spawn_failed",
+        WorkerSpawnRefused => "worker_spawn_refused",
+        WorkerReady => "worker_ready",
+        WorkerFailed => "worker_failed",
+        WorkerRetired => "worker_retired",
+        EpochAdvanced => "epoch_advanced",
+        RestorationStarted => "restoration_started",
+        RestorationCompleted => "restoration_completed",
+        OutputEstablishFailed => "output_establish_failed",
+        OutputInvalidated => "output_invalidated",
+        StaleRejected => "stale_rejected",
+        DuplicateIgnored => "duplicate_ignored",
+        SnapshotRejected => "snapshot_rejected",
+        SnapshotBudgetRefused => "snapshot_budget_refused",
+        CommitRejected => "commit_rejected",
+        IpcRejected => "ipc_rejected",
+        OutboundQueueFull => "outbound_queue_full",
+        OutboundQueueDropped => "outbound_queue_dropped",
+        WorkerFaultInjected => "worker_fault_injected",
+        FaultReleased => "fault_released",
+        InputFocusChanged => "input_focus_changed",
+        InputInjection => "input_injection",
+        InputRejected => "input_rejected",
+        InputSource => "input_source",
+        SeatLifecycle => "seat_lifecycle",
+        WmSceneTransaction => "wm_scene_transaction",
+        SessionLock => "session_lock",
+        PresenterFallback => "presenter_fallback",
+        ControlTransaction => "control_transaction",
+        ControlRollback => "control_rollback",
+        ControlTransactionPresented => "control_transaction_presented",
+        ControlTransactionPresentationSuperseded => "control_transaction_presentation_superseded",
+        BindingTable => "binding_table",
+        Capture => "capture",
+        AgentInput => "agent_input",
+    }
 }
 
 /// Closed output-establishment failure stage codes.

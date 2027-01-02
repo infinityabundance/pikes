@@ -4882,6 +4882,35 @@ claim without evidence. Keep classifications honest and the authority razor-thin
   uncovered 0/0). Remaining limitations: cursor image rendering, single-pixel
   lock/screencopy destination restrictions, software-headless path only, no
   fresh differential protocol run.
+  **D319 complete pinned Q54 `fullscreen_state` (internal/client split):**
+  pinned Hyprland 0.57.2 `dsp_fullscreenState`/`hlWindowFullscreenState`
+  (`LuaBindingsDispatchers.cpp`), `ConfigActions::fullscreenWindow`
+  (`ConfigActions.cpp`), `FullscreenController::setFullscreenMode` and
+  `CWindow::requestClientFullscreen` (`Window.cpp`) establish independent
+  internal layout and client xdg fullscreen modes with `action`
+  toggle/set/unset, `-1` keep, clamped `0..=2`, past-equals-new clearing and
+  distinct JSON `fullscreen`/`fullscreenClient`. Authority `WindowMeta` now
+  tracks `fullscreen` + `client_fullscreen`; `WmCommand::SetFullscreenState`
+  is the single reducer; layout/geometry use internal and xdg configure/JSON
+  use client; `omarchy-set-fullscreen-state WINDOW_ID INTERNAL CLIENT
+  toggle|set|unset` is the control primitive; the state wire is strict
+  five-field `window_meta`. Adapter parses the complete Q54 table (validated
+  `layout_aware`; no layout-handler split in Pikes), legacy `fullscreenstate`
+  pairs and legacy `fullscreen`; pinned stock
+  `omarchy-hyprland-window-tiled-fullscreen-toggle` (`internal=0, client=2`)
+  now truthfully leaves the internal layout tiled while setting client
+  fullscreen 2, matching Hyprland. Genuine consolidation funded the budget:
+  authority 53,291/53,300, adapter Rust 13,796/13,800, deployment
+  73,999/74,050, renderer 2,399/2,400, Lua shim 2,343/2,345, mod.rs raw
+  7,000/7,130; fresh gates: fmt PASS (`fmt-1798893340`), focused
+  `shell-1798893351` 150/0, full `test-1798893408` 1,338/0/61, budget
+  `budget-1798893544` PASS (stripped authority 4,392,576/4,700,000 B,
+  deployment 6,149,176/6,650,000 B, RSS 5,544/6,656 KiB, idle 0/0), audit
+  `shell-1798893787` PASS rows=107 citations=188 evidence_symbols=56 uncovered 0/0.
+  Inventory Q54
+  Partial -> Implemented. Non-claims: `layout_aware` has one fullscreen
+  handler; no Lua window-object `fullscreen_client` property; no fresh
+  differential/live run or Verified parity.
 - [ ] **Full-resolution real applications and capture.** Prove at 1440p, 4K and
   5K with real full-screen GTK, Qt, Chromium, wallpaper layer surfaces and
   multiple tiled/overlapping windows, plus capture, resizing, renderer recovery

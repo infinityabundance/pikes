@@ -659,7 +659,7 @@ fn state_windows(state: &str) -> BTreeMap<u64, StateWin> {
     for line in state.lines() {
         if let Some(rest) = line.strip_prefix("window_meta=") {
             let f: Vec<&str> = rest.split(',').collect();
-            if f.len() == 4 {
+            if f.len() == 5 {
                 if let (Ok(id), Some(floating), Some(fullscreen)) =
                     (f[1].parse::<u64>(), Some(f[2] == "1"), Some(f[3] != "0"))
                 {

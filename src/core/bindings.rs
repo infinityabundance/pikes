@@ -52,6 +52,17 @@ pub const MAX_ALIAS_BYTES: usize = 64;
 /// Bounded global-shortcut target (`app_id:name`) length and part limits.
 pub const MAX_GLOBAL_TARGET_BYTES: usize = MAX_GLOBAL_TARGET_PART_BYTES * 2 + 1;
 pub const MAX_GLOBAL_TARGET_PART_BYTES: usize = 128;
+impl BindingAction {
+    /// Whether this is an authority-native action (WM command, ordered chord
+    /// sequence, or interactive pointer drag/resize), not an adapter alias.
+    pub fn is_native(&self) -> bool {
+        matches!(
+            self,
+            Self::Native(_) | Self::NativeSequence(_) | Self::WindowDrag | Self::WindowResize
+        )
+    }
+}
+
 /// Bounded per-binding display metadata (never command/expression text).
 pub const MAX_BIND_LABEL_BYTES: usize = 64;
 pub const MAX_BIND_DESCRIPTION_BYTES: usize = 256;
@@ -565,18 +576,7 @@ impl BindingTable {
         self.check(&records)?;
         let mut records = records;
         sort::sort_by_key(&mut records, |r| packed_key(r.keycode, r.modifiers));
-        let native = records
-            .iter()
-            .filter(|r| {
-                matches!(
-                    r.action,
-                    BindingAction::Native(_)
-                        | BindingAction::NativeSequence(_)
-                        | BindingAction::WindowDrag
-                        | BindingAction::WindowResize
-                )
-            })
-            .count();
+        let native = records.iter().filter(|r| r.action.is_native()).count();
         let aliases = records
             .iter()
             .filter(|r| matches!(r.action, BindingAction::DispatchAlias(_)))

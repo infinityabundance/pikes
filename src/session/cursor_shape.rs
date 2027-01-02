@@ -48,7 +48,7 @@ use wayland_protocols::wp::cursor_shape::v1::server::wp_cursor_shape_manager_v1:
     self, WpCursorShapeManagerV1,
 };
 
-use super::{connection_capacity_allowed, resource_alive_for_client, SessionState};
+use super::{connection_capacity_allowed, SessionState};
 use crate::core::ConnectionId;
 
 pub(super) const CURSOR_SHAPE_MANAGER_VERSION: u32 = 2;
@@ -158,11 +158,7 @@ impl SessionState {
         connection: ConnectionId,
     ) {
         if !device.is_alive()
-            || !resource_alive_for_client(pointer, client)
-            || !self
-                .pointers
-                .iter()
-                .any(|record| record.id == pointer.id() && record.connection == connection)
+            || !self.live_tracked_pointer(pointer, client, connection)
             || !connection_capacity_allowed(
                 self.cursor_shape.devices.iter(),
                 connection,

@@ -487,11 +487,10 @@ dispatch_request_destroyed!(
                 if !seat.is_alive() {
                     return;
                 }
-                let valid_seat = state
-                    .seat_bindings
-                    .iter()
-                    .any(|(id, connection, _)| *id == seat.id() && *connection == data.connection);
-                if !valid_seat {
+                if !state
+                    .seat_binding(&seat.id())
+                    .is_some_and(|(owner, _)| owner == data.connection)
+                {
                     return;
                 }
                 state.wm_handle_command(WmCommand::FocusWindow(data.key));

@@ -2139,8 +2139,9 @@ fn everyday_real_application_usability_court_summary() {
     assert!(hypr_probe
         .request("j/devices")
         .contains("\"layout\":\"us\""));
-    // Exact fullscreen mode mapping 1/2/0 on a real GTK3 window via the
-    // authority-backed adapter dispatch and activewindow JSON.
+    // Exact client fullscreen mode mapping 1/2/0 (with internal layout mode
+    // unchanged at 0) on a real GTK3 window via the authority-backed adapter
+    // dispatch and activewindow JSON.
     let gtk_addr = format!("0x{gtk_id:x}");
     for (client_mode, expected) in [(1, 1), (2, 2), (0, 0)] {
         assert_eq!(
@@ -2151,7 +2152,7 @@ fn everyday_real_application_usability_court_summary() {
         );
         hypr_probe.wait_contains(
             "j/activewindow",
-            &format!("\"fullscreen\":{expected},\"fullscreenClient\":{expected}"),
+            &format!("\"fullscreen\":0,\"fullscreenClient\":{expected}"),
             "real GTK fullscreen mode",
         );
     }

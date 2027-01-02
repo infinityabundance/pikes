@@ -19,9 +19,9 @@ use crate::core::bindings::{
     is_pointer_pseudo_keycode, supported_keycode, validate_global_target, MOD_ALLOWED_MASK,
 };
 use crate::core::wm::{
-    valid_window_tag, Direction, FullscreenMode, SpecialWorkspaceName, WorkspaceLayout,
-    MAX_FLOAT_COORD, MAX_FLOAT_DIMENSION, MAX_FLOAT_REL_STEP, MAX_GROUP_MEMBERS, MAX_RESIZE_PIXELS,
-    MAX_SPECIAL_WORKSPACES,
+    valid_window_tag, Direction, FullscreenMode, FullscreenStateAction, SpecialWorkspaceName,
+    WorkspaceLayout, MAX_FLOAT_COORD, MAX_FLOAT_DIMENSION, MAX_FLOAT_REL_STEP, MAX_GROUP_MEMBERS,
+    MAX_RESIZE_PIXELS, MAX_SPECIAL_WORKSPACES,
 };
 use adapter_ipc::{AdapterAction, AdapterKeyRequest};
 use std::fmt::Write as _;
@@ -805,6 +805,32 @@ impl SessionState {
                     mode,
                 });
                 format!("ok wm-set-fullscreen {id} {label}\n")
+            }
+            Some("omarchy-set-fullscreen-state") => {
+                let [id, internal, client, action] = required_args::<4>(
+                    &mut parts,
+                    "err usage: omarchy-set-fullscreen-state WINDOW_ID INTERNAL CLIENT toggle|set|unset\n",
+                )?;
+                let id = parse_window_id(id)?;
+                let (Ok(internal), Ok(client)) = (internal.parse::<i32>(), client.parse::<i32>())
+                else {
+                    return Err("err invalid fullscreen state\n".into());
+                };
+                let label = action;
+                let action = match action {
+                    "toggle" => FullscreenStateAction::Toggle,
+                    "set" => FullscreenStateAction::Set,
+                    "unset" => FullscreenStateAction::Unset,
+                    _ => return Err("err invalid fullscreen action\n".into()),
+                };
+                let key = self.ready_wm_window(id)?;
+                self.wm_handle_command(WmCommand::SetFullscreenState {
+                    window: Some(key),
+                    internal,
+                    client,
+                    action,
+                });
+                format!("ok wm-set-fullscreen-state {id} {internal} {client} {label}\n")
             }
             Some("omarchy-adapter-action") => {
                 let [action] = required_args::<1>(

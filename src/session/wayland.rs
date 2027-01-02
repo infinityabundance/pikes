@@ -460,6 +460,28 @@ impl SessionState {
         surface.is_alive().then_some(surface)
     }
 
+    pub(super) fn seat_binding(&self, seat: &ObjectId) -> Option<(ConnectionId, u32)> {
+        self.seat_bindings
+            .iter()
+            .find(|(id, _, _)| id == seat)
+            .map(|(_, owner, token)| (*owner, *token))
+    }
+
+    /// A live same-connection pointer tracked by this authority seat.
+    pub(super) fn live_tracked_pointer(
+        &self,
+        pointer: &wl_pointer::WlPointer,
+        client: &Client,
+        connection: ConnectionId,
+    ) -> bool {
+        super::resource_alive_for_client(pointer, client)
+            && self.pointers.iter().any(|record| {
+                record.id == pointer.id()
+                    && record.connection == connection
+                    && record.pointer.is_alive()
+            })
+    }
+
     pub(super) fn note_serial(
         &mut self,
         serial: u32,
@@ -467,12 +489,7 @@ impl SessionState {
         seat: ObjectId,
         provenance: SerialProvenance,
     ) {
-        let Some(token) = self
-            .seat_bindings
-            .iter()
-            .find(|(id, _, _)| *id == seat)
-            .map(|(_, _, token)| *token)
-        else {
+        let Some((_, token)) = self.seat_binding(&seat) else {
             return;
         };
         self.input.grant_serial(serial, surface, token, provenance);
@@ -488,12 +505,7 @@ impl SessionState {
         keycode: u32,
         pressed: bool,
     ) {
-        let Some(token) = self
-            .seat_bindings
-            .iter()
-            .find(|(id, _, _)| *id == seat)
-            .map(|(_, _, token)| *token)
-        else {
+        let Some((_, token)) = self.seat_binding(&seat) else {
             return;
         };
         self.input
@@ -568,12 +580,8 @@ impl SessionState {
         Ok(())
     }
 
-    fn send_keymap_descriptor(
-        &mut self,
-        keyboard: &wl_keyboard::WlKeyboard,
-        descriptor: &super::keymap::KeymapDescriptor,
-    ) -> bool {
-        match Self::post_keymap(keyboard, descriptor) {
+    fn report_keymap(&mut self, result: Result<(), String>) -> bool {
+        match result {
             Ok(()) => true,
             Err(error) => {
                 self.set_last_error(error);
@@ -582,18 +590,21 @@ impl SessionState {
         }
     }
 
+    fn send_keymap_descriptor(
+        &mut self,
+        keyboard: &wl_keyboard::WlKeyboard,
+        descriptor: &super::keymap::KeymapDescriptor,
+    ) -> bool {
+        let result = Self::post_keymap(keyboard, descriptor);
+        self.report_keymap(result)
+    }
+
     fn send_keymap(&mut self, keyboard: &wl_keyboard::WlKeyboard) -> bool {
         let result = match self.keymap.descriptor() {
             Some(descriptor) => Self::post_keymap(keyboard, descriptor),
             None => Err("keymap descriptor unavailable".to_string()),
         };
-        match result {
-            Ok(()) => true,
-            Err(error) => {
-                self.set_last_error(error);
-                false
-            }
-        }
+        self.report_keymap(result)
     }
 
     /// Stock `input:numlock_by_default=true`: set the active keymap's NumLock
@@ -628,14 +639,7 @@ impl SessionState {
 
     fn send_keyboard_modifiers(&mut self, keyboard: &wl_keyboard::WlKeyboard) {
         let modifiers = self.input.modifiers;
-        let serial = self.input.next_serial();
-        keyboard.modifiers(
-            serial,
-            modifiers.depressed,
-            modifiers.latched,
-            modifiers.locked,
-            modifiers.group,
-        );
+        self.send_keyboard_modifiers_values(keyboard, modifiers);
     }
 
     fn sync_new_keyboard(

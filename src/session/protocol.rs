@@ -549,4 +549,14 @@ impl<T: Copy + PartialEq> SurfaceObjectTable<T> {
     pub(crate) fn forget_connection(&mut self, connection: ConnectionId) {
         retain_other_connections(&mut self.entries, connection);
     }
+
+    /// Destroy semantics shared by per-surface protocols: detach a live
+    /// object, forget a dead-surface tombstone, or ignore a stale object.
+    pub(crate) fn destroy_located(&mut self, connection: ConnectionId, object: &ObjectId) {
+        match self.locate(connection, object) {
+            SurfaceLookup::Live(index) => self.detach(index),
+            SurfaceLookup::DeadSurface => self.forget_object(connection, object),
+            SurfaceLookup::Missing => {}
+        }
+    }
 }

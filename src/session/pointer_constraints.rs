@@ -423,14 +423,7 @@ impl SessionState {
         kind: ConstraintKind,
         resource: ConstraintResource,
     ) {
-        if !resource.is_alive() || !resource_alive_for_client(pointer, client) {
-            return;
-        }
-        if !self.pointers.iter().any(|record| {
-            record.id == pointer.id()
-                && record.connection == connection
-                && record.pointer.is_alive()
-        }) {
+        if !resource.is_alive() || !self.live_tracked_pointer(pointer, client, connection) {
             return;
         }
         let Some(surface_key) = self.client_surface_key(surface, client, connection) else {

@@ -81,12 +81,24 @@
 //!   field-bearing `hl.dsp.window.drag({...})` is rejected)
 //! * `hl.dsp.window.float({ action = "toggle"|"on"|"off",
 //!   window = <window ref> })` (`window` optional: focused snapshot window)
-//! * `hl.dsp.window.fullscreen({ mode = "fullscreen",
-//!   window = <window ref> })` (`window` optional: focused snapshot window)
-//! * `hl.dsp.window.fullscreen_state({ internal = 0, client = 0|1|2,
-//!   window = <window ref> })` and legacy `fullscreenstate 0 0|1|2`
-//!   (`internal` must be `0`; `window` optional; client 2/1/0 maps to
-//!   fullscreen/maximized/none)
+//! * `hl.dsp.window.fullscreen({ mode = "fullscreen"|"0"|"maximized"|"1",
+//!   action = "toggle"|"set"|"unset", layout_aware = true|false,
+//!   window = <window ref> })` (all fields optional: mode defaults to
+//!   fullscreen, action to toggle, window to the focused snapshot window;
+//!   single-mode actions route through the authority's synced both-axis
+//!   fullscreen pair; `layout_aware` is validated and otherwise no-op because
+//!   Pikes has no layout-specific fullscreen handler)
+//! * `hl.dsp.window.fullscreen_state({ internal = <int>, client = <int>,
+//!   action = "toggle"|"set"|"unset", layout_aware = true|false,
+//!   window = <window ref> })` (internal/client required checked i32 values;
+//!   `-1` keeps an axis, other values clamp 0..=2 in the authority; action
+//!   defaults to set, window to the focused snapshot window; `layout_aware`
+//!   is validated and otherwise no-op; pinned toggle/set/unset and
+//!   past-equals-new pair semantics are applied atomically in the authority)
+//!   and legacy `fullscreenstate <internal> <client>` (same pair action with
+//!   focused window; `fullscreen [0|1|2] [toggle|set|unset]` uses the pinned
+//!   single-mode toggle/set/unset semantics, mode 1 maximized and others
+//!   fullscreen)
 //! * `hl.dsp.window.resize({ x = <int>, y = <int>, relative = true,
 //!   window = <window ref> })` (`relative` must be `true`, non-zero dx/dy
 //!   within +/-1024, `window` optional; only the focused tiled window)
@@ -155,8 +167,7 @@
 //! accepted; `special:<name>` is accepted only by the two commands above;
 //! `hl.dsp.focus` still rejects it; no named/empty workspaces, monitor-relative
 //! difference across outputs or Hyprland >10 workspace creation),
-//! `maximized` as a
-//! `fullscreen` mode, unknown/extra/duplicate fields, malformed/overflowing
+//! unknown/extra/duplicate fields, malformed/overflowing
 //! integers, escapes, control characters, multiline non-function
 //! expressions, other
 //! `hl.dsp.layout` actions, other `hl.dsp.global` spellings, `hl.dsp.exec_cmd` option
@@ -323,6 +334,12 @@ pub enum DispatchAction {
         window: u64,
         mode: &'static str,
     },
+    SetFullscreenState {
+        window: u64,
+        internal: i32,
+        client: i32,
+        action: &'static str,
+    },
     ResizeWindow {
         window: u64,
         x: i32,
@@ -442,6 +459,14 @@ impl DispatchAction {
             DispatchAction::SetFullscreen { window, mode } => {
                 Some(format!("omarchy-set-fullscreen {window} {mode}"))
             }
+            DispatchAction::SetFullscreenState {
+                window,
+                internal,
+                client,
+                action,
+            } => Some(format!(
+                "omarchy-set-fullscreen-state {window} {internal} {client} {action}"
+            )),
             DispatchAction::ResizeWindow { window, x, y } => {
                 Some(format!("omarchy-resize-window {window} {x} {y}"))
             }
@@ -875,8 +900,8 @@ pub fn active_window_plain(snapshot: &Snapshot) -> String {
         bounded_clean_text(&window.title, MAX_LABEL_BYTES, false),
         window.pid,
         u8::from(window.pinned),
-        u8::from(window.fullscreen != 0),
-        window.fullscreen
+        window.fullscreen,
+        window.fullscreen_client
     )
 }
 
@@ -1052,7 +1077,7 @@ fn push_window_json(
             window.height,
             window.floating,
             window.fullscreen,
-            window.fullscreen,
+            window.fullscreen_client,
             window.pinned,
     );
     for (index, tag) in window.tags.iter().enumerate() {
@@ -1979,11 +2004,21 @@ fn parse_sendshortcut(rest: &str) -> Result<DispatchAction, &'static str> {
     Ok(DispatchAction::SendShortcut { mods, keycode })
 }
 
-fn fullscreen_state_action(window: u64, client: i32) -> Result<DispatchAction, &'static str> {
-    let mode = match client {
-        0 => "none",
-        1 => "maximized",
-        2 => "fullscreen",
+fn fullscreen_dispatch(
+    snapshot: &Snapshot,
+    window: u64,
+    mode: u8,
+    action: Option<&str>,
+) -> Result<DispatchAction, &'static str> {
+    if action.is_none() && mode == 2 {
+        return Ok(DispatchAction::ToggleFullscreen(window));
+    }
+    let current = window_entry(snapshot, window).ok_or(ERR_UNSUPPORTED)?;
+    let label = if mode == 1 { "maximized" } else { "fullscreen" };
+    let mode = match (action.unwrap_or("toggle"), current.fullscreen == mode) {
+        ("toggle", true) | ("unset", true) => "none",
+        ("toggle", false) | ("set", false) => label,
+        ("set", true) | ("unset", false) => return Ok(DispatchAction::Noop),
         _ => return Err(ERR_UNSUPPORTED),
     };
     Ok(DispatchAction::SetFullscreen { window, mode })
@@ -2096,11 +2131,35 @@ pub fn parse_dispatch(
         let mut tokens = rest.split(' ');
         let internal = parse_int_token(tokens.next().ok_or(ERR_UNSUPPORTED)?)?;
         let client = parse_int_token(tokens.next().ok_or(ERR_UNSUPPORTED)?)?;
-        if tokens.next().is_some() || internal != 0 {
+        if tokens.next().is_some() {
             return Err(ERR_UNSUPPORTED);
         }
         let window = focus_window_id(snapshot).ok_or(ERR_UNSUPPORTED)?;
-        return fullscreen_state_action(window, client);
+        let current = window_entry(snapshot, window).ok_or(ERR_UNSUPPORTED)?;
+        // Pinned legacy `fullscreenstate` calls the pair action directly, so
+        // an exact non-zero pair repeats as set/unset to clear both axes.
+        let pair = (
+            i32::from(current.fullscreen),
+            i32::from(current.fullscreen_client),
+        );
+        let clears = pair != (0, 0) && pair == (internal, client);
+        let action = if clears { "unset" } else { "set" };
+        return Ok(DispatchAction::SetFullscreenState {
+            window,
+            internal,
+            client,
+            action,
+        });
+    }
+    if trimmed == "fullscreen" || trimmed.starts_with("fullscreen ") {
+        let mut tokens = trimmed.strip_prefix("fullscreen ").unwrap_or("").split(' ');
+        let mode = if tokens.next() == Some("1") { 1u8 } else { 2u8 };
+        let action = tokens.next();
+        if tokens.next().is_some() {
+            return Err(ERR_UNSUPPORTED);
+        }
+        let window = focus_window_id(snapshot).ok_or(ERR_UNSUPPORTED)?;
+        return fullscreen_dispatch(snapshot, window, mode, action);
     }
     if let Some(rest) = trimmed.strip_prefix("resizewindowpixel ") {
         let (dims, window) = split_exact_pair(rest)?;
@@ -2462,47 +2521,39 @@ pub fn parse_dispatch(
             }
         }
         ["window", "fullscreen"] => {
-            require_fields(&fields, &["mode"], &["mode", "window", "action"])?;
-            let mode = expect_str(&fields["mode"])?;
+            require_fields(&fields, &[], &["mode", "window", "action", "layout_aware"])?;
+            let mode = match fields.get("mode").map(expect_str).transpose()? {
+                None | Some("fullscreen" | "0") => 2u8,
+                Some("maximized" | "1") => 1u8,
+                Some(_) => return Err(ERR_UNSUPPORTED),
+            };
             let action = fields.get("action").map(expect_str).transpose()?;
+            let _ = fields.get("layout_aware").map(expect_bool).transpose()?;
             let window = resolve_window_field(&fields, snapshot)?;
-            if action.is_none() && mode == "fullscreen" {
-                return Ok(DispatchAction::ToggleFullscreen(window));
-            }
-            let current = window_entry(snapshot, window)
-                .ok_or(ERR_UNSUPPORTED)?
-                .fullscreen;
-            let target = match mode {
-                "fullscreen" => 2u8,
-                "maximized" => 1u8,
-                _ => return Err(ERR_UNSUPPORTED),
-            };
-            let want = match action.unwrap_or("toggle") {
-                "toggle" => current != target,
-                "set" => true,
-                "unset" => false,
-                _ => return Err(ERR_UNSUPPORTED),
-            };
-            let mode = match (want, target) {
-                (false, _) => "none",
-                (true, 1) => "maximized",
-                (true, 2) => "fullscreen",
-                _ => return Err(ERR_UNSUPPORTED),
-            };
-            Ok(DispatchAction::SetFullscreen { window, mode })
+            fullscreen_dispatch(snapshot, window, mode, action.as_deref())
         }
         ["window", "fullscreen_state"] => {
             require_fields(
                 &fields,
                 &["internal", "client"],
-                &["internal", "client", "window"],
+                &["internal", "client", "window", "action", "layout_aware"],
             )?;
-            if expect_int(&fields["internal"])? != 0 {
-                return Err(ERR_UNSUPPORTED);
-            }
+            let internal = expect_int(&fields["internal"])?;
             let client = expect_int(&fields["client"])?;
+            let action = match fields.get("action").map(expect_str).transpose()? {
+                None | Some("set") => "set",
+                Some("toggle") => "toggle",
+                Some("unset") => "unset",
+                Some(_) => return Err(ERR_UNSUPPORTED),
+            };
+            let _ = fields.get("layout_aware").map(expect_bool).transpose()?;
             let window = resolve_window_field(&fields, snapshot)?;
-            fullscreen_state_action(window, client)
+            Ok(DispatchAction::SetFullscreenState {
+                window,
+                internal,
+                client,
+                action,
+            })
         }
         ["window", "resize"] => {
             let relative = fields
@@ -2705,10 +2756,11 @@ mod tests {
                 hex_encode(window.title)
             ));
             out.push_str(&format!(
-                "window_meta={},{},{},{}\n",
+                "window_meta={},{},{},{},{}\n",
                 window.key,
                 window.id,
                 u8::from(window.floating),
+                window.fullscreen,
                 window.fullscreen
             ));
             out.push_str(&format!("window_pin={},0\n", window.key));
@@ -2745,6 +2797,7 @@ mod tests {
             title: title.to_string(),
             floating,
             fullscreen: if fullscreen { 2 } else { 0 },
+            fullscreen_client: if fullscreen { 2 } else { 0 },
             pinned: false,
             pid: 0,
             tags: Vec::new(),
@@ -2918,6 +2971,7 @@ mod tests {
         assert_eq!(snapshot.windows[1].id, 0x1a);
         assert_eq!(snapshot.windows[1].title, "beta,title");
         assert_eq!(snapshot.windows[1].fullscreen, 2);
+        assert_eq!(snapshot.windows[1].fullscreen_client, 2);
         assert_eq!(snapshot.windows[1].pid, 77);
         assert_eq!(snapshot.wm_gaps_out, 0);
         assert_eq!(snapshot.keymap_layout.as_deref(), Some("us"));
@@ -2946,8 +3000,8 @@ mod tests {
             }],
         );
         let tagged = base.replace(
-            "window_meta=1:10,7,0,0\n",
-            "window_meta=1:10,7,0,0\nwindow_tags=1:10,terminal*,rule-float*\n",
+            "window_meta=1:10,7,0,0,0\n",
+            "window_meta=1:10,7,0,0,0\nwindow_tags=1:10,terminal*,rule-float*\n",
         );
         let snapshot = parse_ok(&tagged);
         assert_eq!(
@@ -3013,9 +3067,17 @@ mod tests {
             parse_state_response(&base.replace("window_meta=1:10,1,", "window_meta=1:10,0,"))
                 .is_err()
         );
-        // Fullscreen mode is strictly 0/1/2; lock/keymap consistency holds.
+        // Fullscreen modes are strictly 0/1/2; lock/keymap consistency holds.
         assert!(parse_state_response(
-            &base.replace("window_meta=1:10,1,0,0", "window_meta=1:10,1,0,3")
+            &base.replace("window_meta=1:10,1,0,0,0", "window_meta=1:10,1,0,3,0")
+        )
+        .is_err());
+        assert!(parse_state_response(
+            &base.replace("window_meta=1:10,1,0,0,0", "window_meta=1:10,1,0,0,3")
+        )
+        .is_err());
+        assert!(parse_state_response(
+            &base.replace("window_meta=1:10,1,0,0,0", "window_meta=1:10,1,0,0")
         )
         .is_err());
         assert!(
@@ -3140,6 +3202,7 @@ mod tests {
         snapshot.workspace = 1;
         snapshot.windows[0].pid = 4321;
         snapshot.windows[2].fullscreen = 1;
+        snapshot.windows[2].fullscreen_client = 1;
         let clients = clients_json(&snapshot);
         assert!(clients.contains("\"pid\":4321"));
         assert!(clients.contains("\"fullscreen\":1,\"fullscreenClient\":1"));
@@ -3170,6 +3233,9 @@ mod tests {
         let pos2 = clients.find("\"address\":\"0x2\"").unwrap();
         let pos3 = clients.find("\"address\":\"0x3\"").unwrap();
         assert!(pos1 < pos2 && pos2 < pos3);
+        snapshot.windows[2].fullscreen = 2;
+        snapshot.windows[2].fullscreen_client = 0;
+        assert!(clients_json(&snapshot).contains("\"fullscreen\":2,\"fullscreenClient\":0"));
         snapshot.windows[2].fullscreen = 0;
 
         // activewindow is the exact focused client object, or `{}`.
@@ -3682,6 +3748,10 @@ mod tests {
                 Some("omarchy-toggle-fullscreen 26"),
             ),
             (
+                "hl.dsp.window.fullscreen({ window = \"address:0x1a\", layout_aware = false })",
+                Some("omarchy-toggle-fullscreen 26"),
+            ),
+            (
                 "hl.dsp.window.float({ action = \"on\" })",
                 Some("omarchy-toggle-float 26"),
             ),
@@ -3690,33 +3760,67 @@ mod tests {
                 "hl.dsp.window.fullscreen({ mode = \"fullscreen\" })",
                 Some("omarchy-toggle-fullscreen 26"),
             ),
+            ("fullscreen", Some("omarchy-toggle-fullscreen 26")),
+            ("fullscreen 0", Some("omarchy-toggle-fullscreen 26")),
+            ("fullscreen 2", Some("omarchy-toggle-fullscreen 26")),
+            (
+                "fullscreen 1",
+                Some("omarchy-set-fullscreen 26 maximized"),
+            ),
+            (
+                "fullscreen 1 set",
+                Some("omarchy-set-fullscreen 26 maximized"),
+            ),
+            ("fullscreen 1 unset", None),
+            ("fullscreen 0 set", Some("omarchy-set-fullscreen 26 fullscreen")),
+            ("fullscreen 0 unset", None),
             (
                 "hl.dsp.window.fullscreen_state({ internal = 0, client = 0 })",
-                Some("omarchy-set-fullscreen 26 none"),
+                Some("omarchy-set-fullscreen-state 26 0 0 set"),
             ),
             (
                 "hl.dsp.window.fullscreen_state({ internal = 0, client = 1 })",
-                Some("omarchy-set-fullscreen 26 maximized"),
+                Some("omarchy-set-fullscreen-state 26 0 1 set"),
             ),
             (
                 "hl.dsp.window.fullscreen_state({ internal = 0, client = 2 })",
-                Some("omarchy-set-fullscreen 26 fullscreen"),
+                Some("omarchy-set-fullscreen-state 26 0 2 set"),
             ),
             (
-                "hl.dsp.window.fullscreen_state({ internal = 0, client = 2, window = \"address:0x1a\" })",
-                Some("omarchy-set-fullscreen 26 fullscreen"),
+                "hl.dsp.window.fullscreen_state({ internal = 2, client = 2, action = \"set\", window = \"address:0x1a\" })",
+                Some("omarchy-set-fullscreen-state 26 2 2 set"),
+            ),
+            (
+                "hl.dsp.window.fullscreen_state({ internal = 1, client = 0, action = \"toggle\", layout_aware = false })",
+                Some("omarchy-set-fullscreen-state 26 1 0 toggle"),
+            ),
+            (
+                "hl.dsp.window.fullscreen_state({ internal = 0, client = -1, action = \"unset\", layout_aware = true })",
+                Some("omarchy-set-fullscreen-state 26 0 -1 unset"),
+            ),
+            (
+                "hl.dsp.window.fullscreen_state({ internal = 3, client = -2, action = \"set\" })",
+                Some("omarchy-set-fullscreen-state 26 3 -2 set"),
             ),
             (
                 "fullscreenstate 0 0",
-                Some("omarchy-set-fullscreen 26 none"),
+                Some("omarchy-set-fullscreen-state 26 0 0 set"),
             ),
             (
                 "fullscreenstate 0 1",
-                Some("omarchy-set-fullscreen 26 maximized"),
+                Some("omarchy-set-fullscreen-state 26 0 1 set"),
             ),
             (
                 "fullscreenstate 0 2",
-                Some("omarchy-set-fullscreen 26 fullscreen"),
+                Some("omarchy-set-fullscreen-state 26 0 2 set"),
+            ),
+            (
+                "fullscreenstate 2 1",
+                Some("omarchy-set-fullscreen-state 26 2 1 set"),
+            ),
+            (
+                "fullscreenstate -1 2",
+                Some("omarchy-set-fullscreen-state 26 -1 2 set"),
             ),
             (
                 "hl.dsp.window.resize({ x = -80, y = 0, relative = true })",
@@ -4106,7 +4210,7 @@ mod tests {
             ),
             (
                 "hl.dsp.window.fullscreen_state({ internal = 0, client = 2, window = \"address:0x1b\" })",
-                "omarchy-set-fullscreen 27 fullscreen",
+                "omarchy-set-fullscreen-state 27 0 2 set",
             ),
             (
                 "hl.dsp.window.float({ action = \"on\", window = \"address:0x1b\" })",
@@ -4149,9 +4253,6 @@ mod tests {
             "hl.dsp.window.resize({ x = 10, y = 0, relative = true, extra = 1 })",
             "hl.dsp.window.resize({ x = 10, y = 0, relative = true, window = \"address:0x1b\" })",
             "hl.dsp.window.resize({ x = 10, y = 0, relative = true, window = true })",
-            "hl.dsp.window.fullscreen_state({ internal = 1, client = 2 })",
-            "hl.dsp.window.fullscreen_state({ internal = 0, client = -1 })",
-            "hl.dsp.window.fullscreen_state({ internal = 0, client = 3 })",
             "hl.dsp.window.fullscreen_state({ internal = 0, client = \"2\" })",
             "hl.dsp.window.fullscreen_state({ internal = 0, client = 2147483648 })",
             "hl.dsp.window.fullscreen_state({ internal = \"0\", client = 2 })",
@@ -4159,11 +4260,14 @@ mod tests {
             "hl.dsp.window.fullscreen_state({ internal = 0 })",
             "hl.dsp.window.fullscreen_state({ internal = 0, client = 2, extra = 1 })",
             "hl.dsp.window.fullscreen_state({ internal = 0, client = 2, window = 1 })",
+            "hl.dsp.window.fullscreen_state({ internal = 0, client = 2, action = \"bogus\" })",
+            "hl.dsp.window.fullscreen_state({ internal = 0, client = 2, action = 1 })",
+            "hl.dsp.window.fullscreen_state({ internal = 0, client = 2, layout_aware = \"true\" })",
+            "hl.dsp.window.fullscreen_state({ internal = 0, client = 2, layout_aware = 1 })",
+            "hl.dsp.window.fullscreen_state({ internal = 2147483648, client = 2 })",
+            "hl.dsp.window.fullscreen_state({ internal = 0, client = 2, window = \"address:0xdeadbeef\" })",
             "fullscreenstate 0",
             "fullscreenstate 0 2 0",
-            "fullscreenstate 1 2",
-            "fullscreenstate 0 3",
-            "fullscreenstate 0 -1",
             "fullscreenstate  0 2",
             "fullscreenstate 0 x",
             "fullscreenstate 0 99999999999",
@@ -4523,7 +4627,10 @@ mod tests {
             "hl.dsp.window.float({ window = \"address:0x1a\" })",
             "hl.dsp.window.float({ action = \"on\", window = \"address:0x1a\", extra = true })",
             "hl.dsp.window.fullscreen({ mode = \"maximized\", action = \"bogus\", window = \"address:0x1a\" })",
-            "hl.dsp.window.fullscreen({ window = \"address:0x1a\" })",
+            "hl.dsp.window.fullscreen({ layout_aware = 1, window = \"address:0x1a\" })",
+            "hl.dsp.window.fullscreen({ mode = \"side\", window = \"address:0x1a\" })",
+            "fullscreen 1 bogus",
+            "fullscreen 0 set extra",
             "hl.dsp.window.set_prop({ prop = \"border\", value = \"1\", window = \"address:0x1a\" })",
             "hl.dsp.window.set_prop({ prop = \"no_anim\", value = \"0\", window = \"address:0x1a\" })",
             "hl.dsp.window.set_prop({ prop = \"no_anim\", value = \"1\", window = \"address:0x1a\", extra = true })",
@@ -4800,6 +4907,136 @@ mod tests {
         }
         assert!(parse_state_response(&base.replace("pid=1000", "pid=0")).is_err());
         assert!(parse_state_response(&base.replace("pid=1000", "pid=+1")).is_err());
+    }
+
+    #[test]
+    fn fullscreen_state_and_typed_action_semantics_are_pinned() {
+        let mut window = win(0x1a, "1:10", 1, "foot", "term", false, false);
+        window.fullscreen = 1;
+        window.fullscreen_client = 0;
+        let snapshot = snap("s1", 1, Some("1:10"), vec![window.clone()]);
+        let line = |expression: &str, snapshot: &Snapshot| {
+            parse_dispatch(expression, snapshot)
+                .unwrap_or_else(|err| panic!("{expression:?} rejected: {err}"))
+                .authority_line()
+        };
+        assert_eq!(
+            line(
+                "hl.dsp.window.fullscreen({ mode = \"maximized\", action = \"set\", window = \"address:0x1a\" })",
+                &snapshot
+            )
+            .as_deref(),
+            None,
+            "set at the current internal mode is a no-op"
+        );
+        assert_eq!(
+            line(
+                "hl.dsp.window.fullscreen({ mode = \"maximized\", action = \"unset\", window = \"address:0x1a\" })",
+                &snapshot
+            )
+            .as_deref(),
+            Some("omarchy-set-fullscreen 26 none")
+        );
+        let mut tiled = snapshot.clone();
+        tiled.windows[0].fullscreen = 0;
+        assert_eq!(
+            line(
+                "hl.dsp.window.fullscreen({ mode = \"maximized\", action = \"unset\", window = \"address:0x1a\" })",
+                &tiled
+            ),
+            None,
+            "unset away from the current mode is a no-op"
+        );
+        assert_eq!(
+            line("hl.dsp.window.fullscreen({ mode = \"1\", action = \"set\", window = \"address:0x1a\" })", &tiled)
+                .as_deref(),
+            Some("omarchy-set-fullscreen 26 maximized")
+        );
+        assert_eq!(
+            line("hl.dsp.window.fullscreen({ mode = \"0\", action = \"set\", window = \"address:0x1a\" })", &tiled)
+                .as_deref(),
+            Some("omarchy-set-fullscreen 26 fullscreen")
+        );
+        assert_eq!(
+            line(
+                "hl.dsp.window.fullscreen({ window = \"address:0x1a\", layout_aware = false })",
+                &tiled
+            )
+            .as_deref(),
+            Some("omarchy-toggle-fullscreen 26"),
+            "pinned default mode and layout_aware are accepted"
+        );
+        assert_eq!(
+            line("fullscreen", &tiled).as_deref(),
+            Some("omarchy-toggle-fullscreen 26")
+        );
+        assert_eq!(
+            line("fullscreen 1", &tiled).as_deref(),
+            Some("omarchy-set-fullscreen 26 maximized")
+        );
+        assert_eq!(
+            line("fullscreen 1 unset", &snapshot).as_deref(),
+            Some("omarchy-set-fullscreen 26 none")
+        );
+        assert_eq!(
+            line("fullscreen 0 unset", &tiled),
+            None,
+            "legacy fullscreen unset away from fullscreen is a no-op"
+        );
+        assert_eq!(
+            line("fullscreenstate 1 0", &snapshot).as_deref(),
+            Some("omarchy-set-fullscreen-state 26 1 0 unset")
+        );
+        let mut split = snapshot;
+        split.windows[0].fullscreen = 2;
+        split.windows[0].fullscreen_client = 1;
+        assert_eq!(
+            line("fullscreenstate 2 1", &split).as_deref(),
+            Some("omarchy-set-fullscreen-state 26 2 1 unset")
+        );
+        assert_eq!(
+            line("fullscreenstate 0 2", &split).as_deref(),
+            Some("omarchy-set-fullscreen-state 26 0 2 set")
+        );
+        assert_eq!(
+            line("fullscreen 0 unset", &split).as_deref(),
+            Some("omarchy-set-fullscreen 26 none"),
+            "legacy single-mode unset uses the internal mode"
+        );
+        assert_eq!(
+            line("fullscreen 1 unset", &split),
+            None,
+            "legacy single-mode unset ignores a distinct client mode"
+        );
+        assert!(clients_json(&split).contains("\"fullscreen\":2,\"fullscreenClient\":1"));
+        let active = active_window_json(&split);
+        assert!(active.contains("\"fullscreen\":2,\"fullscreenClient\":1"));
+        let plain = active_window_plain(&split);
+        assert!(plain.contains("\tfullscreen: 2\n"), "{plain}");
+        assert!(plain.contains("\tfullscreenClient: 1\n"), "{plain}");
+        let parsed = parse_ok(
+            &state_text(
+                "0123456789abcdef",
+                1,
+                Some("1:10"),
+                false,
+                (0, 0, 320, 240),
+                &[StateWin {
+                    key: "1:10",
+                    id: 0x1a,
+                    ws: 1,
+                    focused: true,
+                    visible: true,
+                    app: "foot",
+                    title: "foot",
+                    floating: false,
+                    fullscreen: 2,
+                }],
+            )
+            .replace("window_meta=1:10,26,0,2,2", "window_meta=1:10,26,0,2,1"),
+        );
+        assert_eq!(parsed.windows[0].fullscreen, 2);
+        assert_eq!(parsed.windows[0].fullscreen_client, 1);
     }
 
     #[test]

@@ -4552,7 +4552,7 @@ fn parse_court_windows(response: &str) -> Vec<CourtWindow> {
             .and_then(|line| line.strip_prefix("window_meta="))
             .unwrap_or_else(|| panic!("window missing window_meta: {response}"));
         let meta_fields: Vec<&str> = meta.split(',').collect();
-        assert_eq!(meta_fields.len(), 4, "window_meta fields: {meta:?}");
+        assert_eq!(meta_fields.len(), 5, "window_meta fields: {meta:?}");
         assert_eq!(meta_fields[0], fields[0], "window_meta key mismatch");
         out.push(CourtWindow {
             key: fields[0].to_string(),

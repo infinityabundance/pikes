@@ -5042,7 +5042,7 @@ fn window_id_for_key(sess: &SessionProc, key: &str) -> u64 {
             continue;
         };
         let fields: Vec<&str> = rest.split(',').collect();
-        if fields.len() == 4 && fields[0] == key {
+        if fields.len() == 5 && fields[0] == key {
             return fields[1].parse().expect("window_meta id");
         }
     }

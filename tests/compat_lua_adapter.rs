@@ -8805,6 +8805,7 @@ fn test_window(
         title: title.to_string(),
         floating,
         fullscreen: if fullscreen { 2 } else { 0 },
+        fullscreen_client: if fullscreen { 2 } else { 0 },
         pinned,
         pid: 0,
         tags: tags.iter().map(|tag| tag.to_string()).collect(),

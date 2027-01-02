@@ -140,6 +140,14 @@ pub enum FullscreenMode {
     Maximized = 1,
     Fullscreen = 2,
 }
+
+/// Action of the pinned `hl.dsp.window.fullscreen_state` dispatcher.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FullscreenStateAction {
+    Toggle,
+    Set,
+    Unset,
+}
 /// Deterministic floating-window cascade offset per floating index (pixels).
 pub const FLOATING_CASCADE: i32 = 16;
 /// Bounded rule-derived window tag limits (count, per-tag bytes, total bytes).
@@ -909,6 +917,12 @@ pub enum WmCommand {
         window: Option<SurfaceKey>,
         mode: FullscreenMode,
     },
+    SetFullscreenState {
+        window: Option<SurfaceKey>,
+        internal: i32,
+        client: i32,
+        action: FullscreenStateAction,
+    },
     SetWorkspaceLayout {
         workspace: usize,
         layout: WorkspaceLayout,
@@ -1070,6 +1084,7 @@ struct WindowMeta {
     floating: bool,
     pinned: bool,
     fullscreen: FullscreenMode,
+    client_fullscreen: FullscreenMode,
     tags: Vec<String>,
     float_size: Option<(u32, u32)>,
     float_move: Option<(i32, i32)>,
@@ -2189,11 +2204,19 @@ impl Wm {
         self.fullscreen_mode(surface) != FullscreenMode::None
     }
 
-    /// Fullscreen state of a tracked window (`None`, `Maximized`, `Fullscreen`).
+    /// Internal layout fullscreen state (`None`, `Maximized`, `Fullscreen`).
     pub fn fullscreen_mode(&self, surface: SurfaceKey) -> FullscreenMode {
         self.windows
             .get(&surface)
             .map(|meta| meta.fullscreen)
+            .unwrap_or_default()
+    }
+
+    /// Client xdg fullscreen state tracked separately from the internal mode.
+    pub fn client_fullscreen_mode(&self, surface: SurfaceKey) -> FullscreenMode {
+        self.windows
+            .get(&surface)
+            .map(|meta| meta.client_fullscreen)
             .unwrap_or_default()
     }
 
@@ -2291,18 +2314,7 @@ impl Wm {
     }
 
     fn covers(outer: TileRect, inner: TileRect) -> bool {
-        if outer.is_empty() || inner.is_empty() {
-            return false;
-        }
-        let ox0 = i64::from(outer.x);
-        let oy0 = i64::from(outer.y);
-        let ox1 = ox0.saturating_add(i64::from(outer.width));
-        let oy1 = oy0.saturating_add(i64::from(outer.height));
-        let ix0 = i64::from(inner.x);
-        let iy0 = i64::from(inner.y);
-        let ix1 = ix0.saturating_add(i64::from(inner.width));
-        let iy1 = iy0.saturating_add(i64::from(inner.height));
-        ox0 <= ix0 && oy0 <= iy0 && ox1 >= ix1 && oy1 >= iy1
+        Self::rect_contains(outer, inner)
     }
 
     /// Compute one workspace layout from current state without consulting the
@@ -2454,19 +2466,23 @@ impl Wm {
         f(layout)
     }
 
-    fn presentable(rect: TileRect, output: TileRect) -> bool {
-        if rect.is_empty() || output.is_empty() {
+    fn rect_contains(outer: TileRect, inner: TileRect) -> bool {
+        if outer.is_empty() || inner.is_empty() {
             return false;
         }
-        let x0 = i64::from(rect.x);
-        let y0 = i64::from(rect.y);
-        let x1 = x0.saturating_add(i64::from(rect.width));
-        let y1 = y0.saturating_add(i64::from(rect.height));
-        let ox0 = i64::from(output.x);
-        let oy0 = i64::from(output.y);
-        let ox1 = ox0.saturating_add(i64::from(output.width));
-        let oy1 = oy0.saturating_add(i64::from(output.height));
-        x0 >= ox0 && y0 >= oy0 && x1 <= ox1 && y1 <= oy1
+        let ox0 = i64::from(outer.x);
+        let oy0 = i64::from(outer.y);
+        let ox1 = ox0.saturating_add(i64::from(outer.width));
+        let oy1 = oy0.saturating_add(i64::from(outer.height));
+        let ix0 = i64::from(inner.x);
+        let iy0 = i64::from(inner.y);
+        let ix1 = ix0.saturating_add(i64::from(inner.width));
+        let iy1 = iy0.saturating_add(i64::from(inner.height));
+        ox0 <= ix0 && oy0 <= iy0 && ox1 >= ix1 && oy1 >= iy1
+    }
+
+    fn presentable(rect: TileRect, output: TileRect) -> bool {
+        Self::rect_contains(output, rect)
     }
 
     fn layout_rect_in(
@@ -2577,14 +2593,7 @@ impl Wm {
             .copied()
             .map_or(FullscreenMode::Fullscreen, |key| self.fullscreen_mode(key));
         let mut trial = self.clone();
-        for key in &targets {
-            if let Some(meta) = trial.windows.get_mut(key) {
-                meta.fullscreen = FullscreenMode::None;
-            }
-        }
-        if let Some(meta) = trial.windows.get_mut(&surface) {
-            meta.fullscreen = mode;
-        }
+        trial.assign_fullscreen_targets(surface, &targets, mode);
         trial.note_layout_intent();
         trial
             .is_focusable_in(surface, workspace, output, area)
@@ -2639,10 +2648,12 @@ impl Wm {
         for key in targets {
             if let Some(meta) = self.windows.get_mut(key) {
                 meta.fullscreen = FullscreenMode::None;
+                meta.client_fullscreen = FullscreenMode::None;
             }
         }
         if let Some(meta) = self.windows.get_mut(&surface) {
             meta.fullscreen = mode;
+            meta.client_fullscreen = mode;
         }
         self.invalidate_layout_cache();
     }
@@ -2717,9 +2728,7 @@ impl Wm {
 
     /// Focused window of the displayed workspace, if any.
     pub fn focused(&self) -> Option<SurfaceKey> {
-        let ws = self.workspaces.get(self.effective_workspace())?;
-        let focused = ws.focused?;
-        ws.order.contains(&focused).then_some(focused)
+        self.focused_in(self.effective_workspace())
     }
 
     /// Focused window remembered for an arbitrary workspace.
@@ -3246,6 +3255,7 @@ impl Wm {
                 floating: policy.floating,
                 pinned: policy.pinned && policy.floating,
                 fullscreen: FullscreenMode::None,
+                client_fullscreen: FullscreenMode::None,
                 tags,
                 float_size: policy.size,
                 float_move: policy.move_to,
@@ -3264,17 +3274,13 @@ impl Wm {
         );
         self.note_layout_intent();
         if policy.fullscreen != FullscreenMode::None {
-            for key in self.workspace_windows(workspace).to_vec() {
-                if key != surface {
-                    if let Some(meta) = self.windows.get_mut(&key) {
-                        meta.fullscreen = FullscreenMode::None;
-                    }
-                }
-            }
-            if let Some(meta) = self.windows.get_mut(&surface) {
-                meta.fullscreen = policy.fullscreen;
-            }
-            self.invalidate_layout_cache();
+            let targets: Vec<SurfaceKey> = self
+                .workspace_windows(workspace)
+                .iter()
+                .copied()
+                .filter(|key| *key != surface)
+                .collect();
+            self.assign_fullscreen_targets(surface, &targets, policy.fullscreen);
         } else {
             let takeover = if self.take_over_fullscreen_for_map(surface, workspace, output, area) {
                 Some(true)
@@ -4256,7 +4262,29 @@ impl Wm {
         }
     }
 
-    /// Set an explicit fullscreen mode on an explicit or focused window.
+    fn set_fullscreen_pair(
+        &mut self,
+        surface: SurfaceKey,
+        internal: FullscreenMode,
+        client: FullscreenMode,
+    ) -> bool {
+        let Some(meta) = self.windows.get_mut(&surface) else {
+            return false;
+        };
+        if meta.fullscreen == internal && meta.client_fullscreen == client {
+            return false;
+        }
+        let internal_changed = meta.fullscreen != internal;
+        meta.fullscreen = internal;
+        meta.client_fullscreen = client;
+        if internal_changed {
+            self.note_layout_intent();
+        }
+        true
+    }
+
+    /// Set a synced fullscreen mode on an explicit or focused window (the
+    /// pinned single-mode `fullscreen` action with default sync semantics).
     pub fn set_fullscreen_mode(
         &mut self,
         window: Option<SurfaceKey>,
@@ -4265,15 +4293,54 @@ impl Wm {
         let Some(surface) = self.resolve_target(window) else {
             return false;
         };
-        let Some(meta) = self.windows.get_mut(&surface) else {
+        self.set_fullscreen_pair(surface, mode, mode)
+    }
+
+    /// Pinned `fullscreen_state` two-axis transition: `-1` keeps an axis,
+    /// other values clamp to 0..=2, matching the full past pair toggles both
+    /// axes off, and unset/set compare the raw requested pair. Pikes has one
+    /// fullscreen handler, so `layout_aware` does not alter this transition.
+    pub fn set_fullscreen_state(
+        &mut self,
+        window: Option<SurfaceKey>,
+        internal: i32,
+        client: i32,
+        action: FullscreenStateAction,
+    ) -> bool {
+        let Some(surface) = self.resolve_target(window) else {
             return false;
         };
-        if meta.fullscreen == mode {
+        let Some(meta) = self.windows.get(&surface) else {
             return false;
+        };
+        let (old_internal, old_client) = (meta.fullscreen, meta.client_fullscreen);
+        let matches = |mode: FullscreenMode, raw: i32| i32::from(mode as u8) == raw;
+        let at_desired = matches(old_internal, internal) && matches(old_client, client);
+        let toggle = |mode: FullscreenMode, raw: i32| if matches(mode, raw) { 0 } else { raw };
+        let (want_internal, want_client) = match action {
+            FullscreenStateAction::Toggle => {
+                (toggle(old_internal, internal), toggle(old_client, client))
+            }
+            FullscreenStateAction::Set if !at_desired => (internal, client),
+            FullscreenStateAction::Unset if at_desired => (internal, client),
+            _ => return false,
+        };
+        let clamp = |raw: i32| match raw.clamp(0, 2) {
+            0 => FullscreenMode::None,
+            1 => FullscreenMode::Maximized,
+            _ => FullscreenMode::Fullscreen,
+        };
+        let desired = (clamp(want_internal), clamp(want_client));
+        if (old_internal, old_client) == desired {
+            return self.set_fullscreen_pair(surface, FullscreenMode::None, FullscreenMode::None);
         }
-        meta.fullscreen = mode;
-        self.note_layout_intent();
-        true
+        let keep =
+            |raw: i32, old: FullscreenMode, new: FullscreenMode| if raw == -1 { old } else { new };
+        let next = (
+            keep(want_internal, old_internal, desired.0),
+            keep(want_client, old_client, desired.1),
+        );
+        self.set_fullscreen_pair(surface, next.0, next.1)
     }
 
     fn toggle_fullscreen_mode(&mut self, window: Option<SurfaceKey>, mode: FullscreenMode) -> bool {
@@ -4539,6 +4606,12 @@ impl Wm {
             WmCommand::SetFullscreenMode { window, mode } => {
                 outcome(self.set_fullscreen_mode(window, mode))
             }
+            WmCommand::SetFullscreenState {
+                window,
+                internal,
+                client,
+                action,
+            } => outcome(self.set_fullscreen_state(window, internal, client, action)),
             WmCommand::SetWorkspaceLayout { workspace, layout } => {
                 outcome(self.set_workspace_layout_in(workspace, layout, area))
             }
@@ -8846,5 +8919,134 @@ mod tests {
             assert_eq!(wm.layout_version, before_layout_version);
             assert_eq!(wm.current, 0);
         }
+    }
+
+    #[test]
+    fn dual_fullscreen_modes_internal_layout_client_state_and_actions() {
+        let output = TileRect::new(0, 0, 320, 240);
+        let mut wm = Wm::new();
+        assert!(wm.map_window_in(key(1), output, output));
+        assert!(wm.map_window_in(key(2), output, output));
+        let tiled_two = wm.rect_for(key(2), output, output).expect("tiled rect");
+        let modes = |wm: &Wm, surface| {
+            (
+                wm.fullscreen_mode(surface),
+                wm.client_fullscreen_mode(surface),
+            )
+        };
+        assert_eq!(
+            modes(&wm, key(2)),
+            (FullscreenMode::None, FullscreenMode::None)
+        );
+
+        // Client-only fullscreen leaves the internal layout tiled.
+        assert!(wm.set_fullscreen_state(Some(key(2)), 0, 2, FullscreenStateAction::Set));
+        assert_eq!(
+            modes(&wm, key(2)),
+            (FullscreenMode::None, FullscreenMode::Fullscreen)
+        );
+        assert_eq!(wm.rect_for(key(2), output, output), Some(tiled_two));
+        assert!(!wm.is_fullscreen(key(2)));
+
+        // Keep client (-1) while changing the internal layout mode.
+        assert!(wm.set_fullscreen_state(Some(key(2)), 2, -1, FullscreenStateAction::Set));
+        assert_eq!(
+            modes(&wm, key(2)),
+            (FullscreenMode::Fullscreen, FullscreenMode::Fullscreen)
+        );
+        assert_eq!(wm.rect_for(key(2), output, output), Some(output));
+
+        // Keep client and clear only the internal axis.
+        assert!(wm.set_fullscreen_state(Some(key(2)), 0, -1, FullscreenStateAction::Set));
+        assert_eq!(
+            modes(&wm, key(2)),
+            (FullscreenMode::None, FullscreenMode::Fullscreen)
+        );
+        assert_eq!(wm.rect_for(key(2), output, output), Some(tiled_two));
+
+        // Unset away from the exact raw pair is a no-op; unset on the exact
+        // pair matches past == new and clears both axes.
+        assert!(!wm.set_fullscreen_state(Some(key(2)), 2, -1, FullscreenStateAction::Unset));
+        assert!(wm.set_fullscreen_state(Some(key(2)), 0, 2, FullscreenStateAction::Unset));
+        assert_eq!(
+            modes(&wm, key(2)),
+            (FullscreenMode::None, FullscreenMode::None)
+        );
+
+        // Raw -1 keep and raw clamp equality use the pre-clamp requested pair.
+        assert!(wm.set_fullscreen_state(Some(key(2)), -1, 2, FullscreenStateAction::Set));
+        assert_eq!(
+            modes(&wm, key(2)),
+            (FullscreenMode::None, FullscreenMode::Fullscreen)
+        );
+        assert!(wm.set_fullscreen_state(Some(key(2)), -1, 2, FullscreenStateAction::Set));
+        assert_eq!(
+            modes(&wm, key(2)),
+            (FullscreenMode::None, FullscreenMode::None)
+        );
+        assert!(wm.set_fullscreen_state(Some(key(2)), 3, 3, FullscreenStateAction::Set));
+        assert_eq!(
+            modes(&wm, key(2)),
+            (FullscreenMode::Fullscreen, FullscreenMode::Fullscreen)
+        );
+        assert_eq!(wm.rect_for(key(2), output, output), Some(output));
+        assert!(!wm.set_fullscreen_state(Some(key(2)), 2, 2, FullscreenStateAction::Set));
+        assert!(wm.set_fullscreen_state(Some(key(2)), 2, 2, FullscreenStateAction::Toggle));
+        assert_eq!(
+            modes(&wm, key(2)),
+            (FullscreenMode::None, FullscreenMode::None)
+        );
+        assert_eq!(wm.rect_for(key(2), output, output), Some(tiled_two));
+
+        // Legacy single-mode set/toggle syncs both axes through the reducer.
+        assert!(wm
+            .apply_command_in(
+                WmCommand::SetFullscreenMode {
+                    window: Some(key(2)),
+                    mode: FullscreenMode::Maximized,
+                },
+                output,
+                output,
+            )
+            .changed());
+        assert_eq!(
+            modes(&wm, key(2)),
+            (FullscreenMode::Maximized, FullscreenMode::Maximized)
+        );
+        assert!(wm
+            .apply_command_in(WmCommand::ToggleFullscreen(Some(key(2))), output, output)
+            .changed());
+        assert_eq!(
+            modes(&wm, key(2)),
+            (FullscreenMode::Fullscreen, FullscreenMode::Fullscreen)
+        );
+
+        // Map takeover transfers both axes and clears both on the old window.
+        assert!(wm.map_window_in(key(3), output, output));
+        assert_eq!(
+            modes(&wm, key(2)),
+            (FullscreenMode::None, FullscreenMode::None)
+        );
+        assert_eq!(
+            modes(&wm, key(3)),
+            (FullscreenMode::Fullscreen, FullscreenMode::Fullscreen)
+        );
+        let state_window = key(3);
+        assert!(wm
+            .apply_command_in(
+                WmCommand::SetFullscreenState {
+                    window: Some(state_window),
+                    internal: 0,
+                    client: 2,
+                    action: FullscreenStateAction::Set,
+                },
+                output,
+                output,
+            )
+            .changed());
+        assert_eq!(
+            modes(&wm, state_window),
+            (FullscreenMode::None, FullscreenMode::Fullscreen)
+        );
     }
 }

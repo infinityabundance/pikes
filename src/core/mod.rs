@@ -1143,6 +1143,27 @@ impl SessionCore {
         }
     }
 
+    fn apply_scene_layers(
+        &mut self,
+        remove: impl IntoIterator<Item = SurfaceKey>,
+        layers: impl IntoIterator<Item = Layer>,
+    ) -> BTreeSet<SnapshotId> {
+        let mut old_snapshots = BTreeSet::new();
+        for surface in remove {
+            if let Some(old) = self.scene.remove(&surface) {
+                old_snapshots.insert(old.snapshot);
+            }
+        }
+        for layer in layers {
+            if let Some(old) = self.scene.insert(layer.surface, layer) {
+                if old.snapshot != layer.snapshot {
+                    old_snapshots.insert(old.snapshot);
+                }
+            }
+        }
+        old_snapshots
+    }
+
     fn record_committed_callback(
         &mut self,
         effects: &mut Vec<Effect>,
@@ -1845,26 +1866,19 @@ impl SessionCore {
         }
 
         // All-or-nothing state mutation begins after admission succeeded.
-        let mut old_snapshots = BTreeSet::new();
-        for surface in remove {
-            if let Some(old) = self.scene.remove(&surface) {
-                old_snapshots.insert(old.snapshot);
-            }
-            self.visible.remove(&surface);
-            self.restore_synth.remove(&surface);
-            self.restore_removes.retain_compact(|s| *s != surface);
+        for surface in &remove {
+            self.visible.remove(surface);
+            self.restore_synth.remove(surface);
+            self.restore_removes.retain_compact(|s| *s != *surface);
         }
         for layer in &commits {
-            let old = self.scene.insert(layer.surface, *layer);
             self.commits = self.commits.saturating_add(1);
             self.restore_synth.remove(&layer.surface);
-            if let Some(old) = old {
-                old_snapshots.insert(old.snapshot);
-            }
         }
-        for layer in &visible {
-            self.scene.insert(layer.surface, *layer);
-        }
+        let old_snapshots = self.apply_scene_layers(
+            remove.iter().copied(),
+            commits.iter().copied().chain(visible.iter().copied()),
+        );
         self.visible = desired_keys;
         self.visible_order = desired_order;
         if visible_changed && !blanked {
@@ -1992,29 +2006,14 @@ impl SessionCore {
         }
         let mut carried_callbacks = self.take_override_callbacks(visible_changed);
 
-        let mut candidate_snapshots = BTreeSet::new();
-        let old_lock_keys = self.lock_keys.clone();
-        for key in old_lock_keys.iter() {
-            if !desired_keys.contains(key) {
-                if let Some(old) = self.scene.remove(key) {
-                    candidate_snapshots.insert(old.snapshot);
-                }
-            }
-        }
-        if let Some(layer) = commit {
-            if let Some(old) = self.scene.insert(layer.surface, layer) {
-                if old.snapshot != layer.snapshot {
-                    candidate_snapshots.insert(old.snapshot);
-                }
-            }
-        }
-        for layer in &visible {
-            if let Some(old) = self.scene.insert(layer.surface, *layer) {
-                if old.snapshot != layer.snapshot {
-                    candidate_snapshots.insert(old.snapshot);
-                }
-            }
-        }
+        let remove: Vec<SurfaceKey> = self
+            .lock_keys
+            .iter()
+            .copied()
+            .filter(|key| !desired_keys.contains(key))
+            .collect();
+        let layers = commit.into_iter().chain(visible.iter().copied());
+        let candidate_snapshots = self.apply_scene_layers(remove, layers);
         self.visible = desired_keys.clone();
         self.visible_order = desired_order;
         self.lock_keys = desired_keys;
@@ -2098,20 +2097,8 @@ impl SessionCore {
             return Err(StateError::SequenceExhausted);
         }
         let mut carried_callbacks = self.take_override_callbacks(visible_changed);
-        let mut candidate_snapshots = BTreeSet::new();
         let old_lock_keys = std::mem::take(&mut self.lock_keys);
-        for key in old_lock_keys {
-            if let Some(old) = self.scene.remove(&key) {
-                candidate_snapshots.insert(old.snapshot);
-            }
-        }
-        for layer in &visible {
-            if let Some(old) = self.scene.insert(layer.surface, *layer) {
-                if old.snapshot != layer.snapshot {
-                    candidate_snapshots.insert(old.snapshot);
-                }
-            }
-        }
+        let candidate_snapshots = self.apply_scene_layers(old_lock_keys, visible.iter().copied());
         self.visible = desired_keys;
         self.visible_order = desired_order;
         self.lock_active = false;

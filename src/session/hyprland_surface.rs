@@ -209,14 +209,6 @@ impl HyprlandSurfaceState {
         entry.pending.visible_overflow = overflow;
         SurfaceObjectOutcome::Ok
     }
-
-    fn destroy(&mut self, connection: ConnectionId, object: &ObjectId) {
-        match self.records.locate(connection, object) {
-            SurfaceLookup::Live(index) => self.records.detach(index),
-            SurfaceLookup::DeadSurface => self.records.forget_object(connection, object),
-            SurfaceLookup::Missing => {}
-        }
-    }
 }
 
 authority_global!(HyprlandSurfaceManagerV1, HYPRLAND_SURFACE_VERSION);
@@ -246,7 +238,10 @@ dispatch_request_destroyed!(
                 .hyprland_surface
                 .set_visible_region(data.connection, &id, region.as_ref(), client),
             hyprland_surface_v1::Request::Destroy => {
-                state.hyprland_surface.destroy(data.connection, &id);
+                state
+                    .hyprland_surface
+                    .records
+                    .destroy_located(data.connection, &id);
                 return;
             }
         };
@@ -334,7 +329,7 @@ mod tests {
         );
         assert_eq!(state.records.entries[0].pending.opacity_factor, 0x8000_0000);
         // destroy is a double-buffered revert to default.
-        state.destroy(ConnectionId(1), &object);
+        state.records.destroy_located(ConnectionId(1), &object);
         assert_eq!(state.records.committed(surface).opacity_factor, 0x8000_0000);
         assert!(state.apply_commit(surface));
         assert_eq!(state.records.committed(surface).opacity_factor, u32::MAX);
@@ -366,7 +361,7 @@ mod tests {
             Err(SurfaceObjectOutcome::DeadSurface)
         );
         assert_eq!(state.records.entries.len(), 1);
-        state.destroy(ConnectionId(1), &object);
+        state.records.destroy_located(ConnectionId(1), &object);
         assert!(state.records.entries.is_empty());
     }
 
